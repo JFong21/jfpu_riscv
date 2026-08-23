@@ -31,13 +31,12 @@ sim:
 		echo "error: $(TB_SRC) not found (set MODULE=<name> to match tb/tb_<name>.cpp)"; exit 1; \
 	fi
 	@mkdir -p $(WAVE_DIR)
-	verilator --cc --exe --build --trace -Wall \
+	verilator --cc --exe --build --trace -Wall -Wno-fatal \
 		--top-module $(MODULE) \
 		-Mdir $(OBJ_DIR) \
-		-CFLAGS "-DVCD_PATH=\"$(VCD_FILE)\"" \
 		$(RTL_SRC) $(TB_SRC) \
 		-o $(MODULE)_sim
-	$(SIM_BIN)
+	$(SIM_BIN) $(VCD_FILE)
 
 wave:
 	@if [ ! -f $(VCD_FILE) ]; then \

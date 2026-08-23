@@ -12,10 +12,6 @@
 #include <verilated_vcd_c.h>
 #include "Valu.h"
 
-#ifndef VCD_PATH
-#define VCD_PATH "waves/alu.vcd"
-#endif
-
 static int pass_count = 0;
 static int fail_count = 0;
 static vluint64_t sim_time = 0;
@@ -42,10 +38,12 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Verilated::traceEverOn(true);
 
+    const char* vcd_path = (argc > 1) ? argv[1] : "waves/alu.vcd";
+
     Valu* dut = new Valu;
     VerilatedVcdC* tfp = new VerilatedVcdC;
     dut->trace(tfp, 99);
-    tfp->open(VCD_PATH);
+    tfp->open(vcd_path);
 
     // --- Directed test vectors -------------------------------------
     // TODO: fill in real vectors once alu_op encoding is finalized in

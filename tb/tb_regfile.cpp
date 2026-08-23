@@ -11,10 +11,6 @@
 #include <verilated_vcd_c.h>
 #include "Vregfile.h"
 
-#ifndef VCD_PATH
-#define VCD_PATH "waves/regfile.vcd"
-#endif
-
 static int pass_count = 0;
 static int fail_count = 0;
 static vluint64_t sim_time = 0;
@@ -37,10 +33,12 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Verilated::traceEverOn(true);
 
+    const char* vcd_path = (argc > 1) ? argv[1] : "waves/regfile.vcd";
+
     Vregfile* dut = new Vregfile;
     VerilatedVcdC* tfp = new VerilatedVcdC;
     dut->trace(tfp, 99);
-    tfp->open(VCD_PATH);
+    tfp->open(vcd_path);
 
     // Reset
     dut->rst_n = 0;
