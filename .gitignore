@@ -1,0 +1,32 @@
+# Verilator / simulation build output
+sim/
+*.o
+*.d
+obj_dir/
+*_obj/
+
+# Waveforms
+waves/
+*.vcd
+*.fst
+*.fst.hier
+
+# GTKWave save files (keep .sav out unless you want to commit view state)
+*.gtkw.bak
+
+# Editor/OS cruft
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Vivado (once constraints/synthesis work starts)
+*.jou
+*.log
+.Xil/
+vivado_project/
+*.cache/
+*.hw/
+*.runs/
+*.sim/
+*.srcs/backup/
