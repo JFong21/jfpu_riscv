@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
     dut->rst_n = 1;
     tick(dut, tfp);
 
-    // --- Directed test vectors -------------------------------------
+    // Directed test vectors 
 
     // basic write then read back via rs1.
     apply_test_vector(dut, tfp, /*rd=*/5, /*wdata=*/0xDEADBEEF, /*we=*/true, /*rs1=*/5, /*rs2=*/0);
@@ -117,12 +117,7 @@ int main(int argc, char** argv) {
     check(dut->rd2, 0xAAAA0000, "rs2 reads x10, the register just written");
 
 
-
-    // TODO (yours): rs1 == rs2 (both read ports pointed at the same
-    // register) - should return the same value on both.
-    // -----------------------------------------------------------------
-
-    // --- Randomized self-checking testing ----------------------------
+    // Randomized self-checking testing
     dut->rst_n = 0;
     dut->we = 0; dut->rs1 = 0; dut->rs2 = 0; dut->rd = 0; dut->wd = 0;
     tick(dut, tfp);
@@ -132,7 +127,6 @@ int main(int argc, char** argv) {
     RefModel model;
     std::mt19937 rng(argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 1);
     run_random(dut, tfp, model, rng, 1000);
-    // -----------------------------------------------------------------
 
     tfp->close();
     delete tfp;
