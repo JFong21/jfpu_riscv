@@ -3,13 +3,15 @@
 // regfile.sv is clocked (synchronous write), so this testbench toggles a
 // mock clock and applies reset before driving vectors.
 //
-// rtl/regfile.sv is currently an empty stub, so vectors below are
-// placeholders that will fail until real register-file logic is written.
+// Write your own directed test vectors in main() below using
+// apply_test_vector() + check().
 
 #include <cstdio>
+#include <cstdlib>
 #include <verilated.h>
 #include <verilated_vcd_c.h>
 #include "Vregfile.h"
+#include "regfile_model.hpp"
 
 static int pass_count = 0;
 static int fail_count = 0;
@@ -26,6 +28,50 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
     } else {
         fail_count++;
         printf("FAIL [%s]: got=0x%08x expected=0x%08x\n", name, got, expected);
+    }
+}
+
+// Drives one write cycle (rd_addr/wdata, gated by we) through a clock
+// edge via tick(), then sets rs1/rs2 to the given read addresses and
+// re-evaluates combinationally so the caller can read dut->rd1/dut->rd2
+// afterward. Deliberately has no built-in expectations - call check()
+// yourself after this returns, so it works equally for a directed vector
+// or a randomized one.
+static void apply_test_vector(Vregfile* dut, VerilatedVcdC* tfp,
+                               uint32_t rd_addr, uint32_t wdata, bool we,
+                               uint32_t rs1_addr, uint32_t rs2_addr) {
+    dut->we = we;
+    dut->rd = rd_addr;
+    dut->wd = wdata;
+    tick(dut, tfp);            // one clock edge: write (if we) commits here
+
+    dut->we  = 0;               // stop writing so the read reflects committed state only
+    dut->rs1 = rs1_addr;
+    dut->rs2 = rs2_addr;
+    dut->eval();                 // re-evaluate the combinational read logic
+    tfp->dump(sim_time++);
+}
+
+static void check_all(Vregfile* dut, const RefModel& model, int iter) {
+    for (uint32_t addr = 0; addr < 32; addr++) {
+        dut->rs1 = addr;
+        dut->rs2 = addr;
+        dut->eval();
+        char label[40];
+        snprintf(label, sizeof(label), "rand[%d] sweep x%u rd1", iter, addr);
+        check(dut->rd1, model.read(addr), label);
+        snprintf(label, sizeof(label), "rand[%d] sweep x%u rd2", iter, addr);
+        check(dut->rd2, model.read(addr), label);
+    }
+}
+
+static void run_random(Vregfile* dut, VerilatedVcdC* tfp, RefModel& model,
+                        std::mt19937& rng, int iterations) {
+    for (int i = 0; i < iterations; i++) {
+        Txn t = gen_txn(rng);
+        apply_test_vector(dut, tfp, t.rd, t.wdata, t.we, t.rs1, t.rs2);
+        if (t.we) model.write(t.rd, t.wdata);
+        check_all(dut, model, i);
     }
 }
 
@@ -48,13 +94,44 @@ int main(int argc, char** argv) {
     tick(dut, tfp);
 
     // --- Directed test vectors -------------------------------------
-    // TODO: fill in real vectors once regfile.sv is implemented, e.g.:
-    // dut->we = 1; dut->rd = 5; dut->wd = 0xdeadbeef; tick(dut, tfp);
-    // dut->we = 0; dut->rs1 = 5; dut->eval();
-    // check(dut->rd1, 0xdeadbeef, "write x5 then read via rs1");
-    // dut->rs1 = 0; dut->eval();
-    // check(dut->rd1, 0, "x0 hardwired to zero");
-    check(dut->rd1, dut->rd1, "placeholder (no-op)");
+
+    // basic write then read back via rs1.
+    apply_test_vector(dut, tfp, /*rd=*/5, /*wdata=*/0xDEADBEEF, /*we=*/true, /*rs1=*/5, /*rs2=*/0);
+    check(dut->rd1, 0xDEADBEEF, "write x5=0xDEADBEEF then read via rs1");
+
+    // x0 must stay zero
+    apply_test_vector(dut, tfp, /*rd=*/0, /*wdata=*/0xFFFFFFFF, /*we=*/true, /*rs1=*/0, /*rs2=*/0);
+    check(dut->rd1, 0, "x0 stays zero even with we=1, wd=0xFFFFFFFF");
+
+    // write-enable gating
+    apply_test_vector(dut, tfp, /*rd=*/7, /*wdata=*/0x11111111, /*we=*/true, /*rs1=*/7, /*rs2=*/0);
+    check(dut->rd1, 0x11111111, "x7 written = 0x11111111");
+
+    apply_test_vector(dut, tfp, /*rd=*/7, /*wdata=*/0x22222222, /*we=*/false, /*rs1=*/7, /*rs2=*/0);
+    check(dut->rd1, 0x11111111, "we=0 write is ignored, x7 unchanged");
+
+    // dual read ports in the same cycle - rs1 and rs2 pointing
+    // at two different registers (x7 from above, and a freshly-written x10).
+    apply_test_vector(dut, tfp, /*rd=*/10, /*wdata=*/0xAAAA0000, /*we=*/true, /*rs1=*/7, /*rs2=*/10);
+    check(dut->rd1, 0x11111111, "rs1 still reads x7, unaffected by this write");
+    check(dut->rd2, 0xAAAA0000, "rs2 reads x10, the register just written");
+
+
+
+    // TODO (yours): rs1 == rs2 (both read ports pointed at the same
+    // register) - should return the same value on both.
+    // -----------------------------------------------------------------
+
+    // --- Randomized self-checking testing ----------------------------
+    dut->rst_n = 0;
+    dut->we = 0; dut->rs1 = 0; dut->rs2 = 0; dut->rd = 0; dut->wd = 0;
+    tick(dut, tfp);
+    dut->rst_n = 1;
+    tick(dut, tfp);
+
+    RefModel model;
+    std::mt19937 rng(argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 1);
+    run_random(dut, tfp, model, rng, 1000);
     // -----------------------------------------------------------------
 
     tfp->close();

@@ -1,9 +1,6 @@
 // alu.sv - RV32I Arithmetic Logic Unit
 //
-// alu_op encoding (suggested, finalize when control_unit.sv is written):
-//   0000 ADD   0001 SUB    0010 SLL   0011 SLT
-//   0100 SLTU  0101 XOR    0110 SRL   0111 SRA
-//   1000 OR    1001 AND
+// alu_op encoding:
 
 `define ADD     4'b0000
 `define SUB     4'b0001
@@ -24,12 +21,7 @@ module alu (
     output logic        zero
 );
 
-    // Computed as a separate assign so the arithmetic (sign-extending)
-    // shift is evaluated in its own self-contained signed context.
-    // Inlined directly into the ternary chain below, `$signed(a) >>> ...`
-    // silently loses its sign extension because the chain's overall
-    // result type gets unified as unsigned (most other branches are
-    // plain unsigned arithmetic) - a classic SystemVerilog gotcha.
+    // Computed sperate due to SV inline casting behaviour
     logic [31:0] sra_result;
     assign sra_result = $signed(a) >>> b[4:0];
 

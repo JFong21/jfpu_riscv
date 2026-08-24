@@ -68,8 +68,6 @@ int main(int argc, char** argv) {
     dut->trace(tfp, 99);
     tfp->open(vcd_path);
 
-    // --- Directed test vectors -------------------------------------
-
     // ADD
     check(dut, tfp, 5, 3, OP_ADD, 8, "ADD basic");
     check(dut, tfp, 0xFFFFFFFF, 1, OP_ADD, 0, "ADD wraps to zero (tests zero flag)");
@@ -110,8 +108,6 @@ int main(int argc, char** argv) {
     // AND
     check(dut, tfp, 0xFF00FF00, 0x0FF00FF0, OP_AND, 0x0F000F00, "AND basic");
     check(dut, tfp, 0xAAAAAAAA, 0x55555555, OP_AND, 0, "AND disjoint bits -> zero");
-
-    // -----------------------------------------------------------------
 
     tfp->close();
     delete tfp;
