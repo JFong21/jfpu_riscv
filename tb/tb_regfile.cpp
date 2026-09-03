@@ -1,10 +1,4 @@
 // tb_regfile.cpp - Verilator testbench for rtl/regfile.sv
-//
-// regfile.sv is clocked (synchronous write), so this testbench toggles a
-// mock clock and applies reset before driving vectors.
-//
-// Write your own directed test vectors in main() below using
-// apply_test_vector() + check().
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,12 +25,7 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
     }
 }
 
-// Drives one write cycle (rd_addr/wdata, gated by we) through a clock
-// edge via tick(), then sets rs1/rs2 to the given read addresses and
-// re-evaluates combinationally so the caller can read dut->rd1/dut->rd2
-// afterward. Deliberately has no built-in expectations - call check()
-// yourself after this returns, so it works equally for a directed vector
-// or a randomized one.
+// Drives one write cycle through a clock edge
 static void apply_test_vector(Vregfile* dut, VerilatedVcdC* tfp,
                                uint32_t rd_addr, uint32_t wdata, bool we,
                                uint32_t rs1_addr, uint32_t rs2_addr) {

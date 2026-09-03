@@ -1,7 +1,7 @@
 // tb_control_unit.cpp - Verilator testbench for rtl/control_unit.sv
-// Combinational module, no clock needed. Table-driven: one row per
-// instruction from docs/control_unit_spec.md's tables, checked against
-// every output signal, not just the ones that change between rows.
+//
+// Table-driven: one row per instruction from docs/control_unit_spec.md,
+// checked against every output signal, not just the ones that change.
 
 #include <cstdio>
 #include <verilated.h>

@@ -20,8 +20,7 @@ static int32_t sign_extend(uint32_t v, int width) {
     return (int32_t)((v ^ m) - m);
 }
 
-// Independent reference implementation - deliberately not derived from the
-// RTL's bit-slicing, so it acts as a real oracle.
+// Independent reference impl, not derived from the RTL's bit-slicing - a real oracle.
 static uint32_t ref_imm(uint32_t instr, uint32_t format) {
     switch (format) {
     case ITYPE:

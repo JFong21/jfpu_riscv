@@ -16,7 +16,7 @@ module regfile #(
     output logic [31:0]  rd2        // read data 2
 );
 
-    logic [WIDTH-1:0] reg_list [1:DEPTH-1];
+    logic [WIDTH-1:0] reg_list [1:DEPTH-1] /* verilator public */;
 
     always_ff @(posedge clk) begin
         if(!rst_n) begin

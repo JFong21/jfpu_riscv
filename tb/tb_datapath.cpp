@@ -1,13 +1,4 @@
-// tb_datapath.cpp - Verilator testbench for rtl/datapath.sv
-//
-// datapath.sv is the integration point for pc_reg/alu/regfile/imm_gen/
-// control_unit and is clocked, so this testbench toggles a mock clock.
-//
-// rtl/datapath.sv is currently an empty stub with no submodules wired up,
-// so this just exercises reset + a few free-running cycles. Once the
-// individual modules are implemented and integrated (see README.md build
-// order), feed a hand-assembled instruction stream via imem_rdata and add
-// directed checks against dmem_addr/dmem_wdata/dmem_we.
+// tb_datapath.cpp - Verilator testbench for datapath.sv
 
 #include <cstdio>
 #include <verilated.h>
@@ -41,15 +32,11 @@ int main(int argc, char** argv) {
     tick(dut, tfp);
     dut->rst_n = 1;
 
-    // --- Directed test program ---------------------------------------
-    // TODO: once datapath.sv is implemented, load a hand-assembled hex
-    // program (see tests/hand_asm/) into a mock imem, step the clock, and
-    // check register/memory state after each instruction retires.
+
     for (int i = 0; i < 10; i++) {
         tick(dut, tfp);
     }
     pass_count++;  // placeholder: ran without crashing
-    // -------------------------------------------------------------------
 
     tfp->close();
     delete tfp;

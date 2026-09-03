@@ -1,0 +1,44 @@
+00500093 // addi x1, x0, 5
+00500113 // addi x2, x0, 5
+002081b3 // add  x3, x1, x2   x3 = 10
+00302023 // sw   x3, 0(x0)    mem[0] = 10
+00002203 // lw   x4, 0(x0)    x4 = 10
+00208463 // beq  x1, x2, 8    taken (5==5), skips next instr
+06300293 // addi x5, x0, 99   skipped
+02a00313 // addi x6, x0, 42   branch target
+00300393 // addi x7, x0, 3
+00700413 // addi x8, x0, 7
+00839463 // bne  x7, x8, 8    taken (3!=7), skips next instr
+06f00493 // addi x9, x0, 111  skipped
+0de00493 // addi x9, x0, 222  bne target
+00100513 // addi x10, x0, 1
+00200593 // addi x11, x0, 2
+00b54463 // blt  x10, x11, 8  taken (1<2), skips next instr
+06f00613 // addi x12, x0, 111 skipped
+00500613 // addi x12, x0, 5   blt target
+00a5d463 // bge  x11, x10, 8  taken (2>=1), skips next instr
+06f00693 // addi x13, x0, 111 skipped
+00600693 // addi x13, x0, 6   bge target
+fff00713 // addi x14, x0, -1  x14 = 0xffffffff
+00100793 // addi x15, x0, 1
+00f76463 // bltu x14, x15, 8  NOT taken - unsigned 0xffffffff is not < 1
+04d00813 // addi x16, x0, 77  falls through, confirms bltu not taken
+00f77463 // bgeu x14, x15, 8  taken (unsigned 0xffffffff >= 1), skips next
+06f00893 // addi x17, x0, 111 skipped
+05800893 // addi x17, x0, 88  bgeu target
+0080096f // jal  x18, 8       x18 = return addr, skips next instr
+06f00993 // addi x19, x0, 111 skipped
+03700a13 // addi x20, x0, 55  jal target
+08900a93 // addi x21, x0, 0x89  base addr, LSB set to test jalr's clear
+000a8b67 // jalr x22, x21, 0  target = (0x89+0) & ~1 = 0x88, skips next
+06f00b93 // addi x23, x0, 111 skipped
+04200c13 // addi x24, x0, 66  jalr target
+12345cb7 // lui  x25, 0x12345 x25 = 0x12345000
+00001d17 // auipc x26, 1      x26 = pc + 0x1000
+0ab00d93 // addi x27, x0, 0xab  0xab has bit 7 set, tests sign vs zero extend
+01b00423 // sb   x27, 8(x0)
+00800e03 // lb   x28, 8(x0)   sign-extends -> 0xffffffab
+00804e83 // lbu  x29, 8(x0)   zero-extends -> 0x000000ab
+00008f37 // lui  x30, 8       x30 = 0x00008000
+01e01623 // sh   x30, 12(x0)
+00c01f83 // lh   x31, 12(x0)  sign-extends -> 0xffff8000

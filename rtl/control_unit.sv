@@ -1,12 +1,20 @@
 // control_unit.sv - RV32I single-cycle main control unit
 //
-// Decodes opcode/funct3/funct7 into every control signal the datapath
-// needs. Pure combinational logic. Signal names/widths/encodings match
-// docs/control_unit_spec.md exactly.
-//
-// Takes opcode/funct3/funct7 as separate fields rather than the full
-// instr word - this module only needs those three, and it keeps the
-// testbench vectors direct field values instead of full 32-bit encodings.
+// Decodes opcode/funct3/funct7 into every control signal the datapath needs.
+
+
+
+`define OP_RTYPE   7'b0110011
+`define OP_ITYPE   7'b0010011
+`define OP_LOAD    7'b0000011
+`define OP_STORE   7'b0100011
+`define OP_BRANCH  7'b1100011
+`define OP_JAL     7'b1101111
+`define OP_JALR    7'b1100111
+`define OP_LUI     7'b0110111
+`define OP_AUIPC   7'b0010111
+`define OP_FENCE   7'b0001111
+`define OP_SYSTEM  7'b1110011
 
 module control_unit (
     input  logic [6:0] opcode,
@@ -26,23 +34,8 @@ module control_unit (
     output logic       JumpSrc
 );
 
-    localparam logic [6:0] OP_RTYPE  = 7'b0110011;
-    localparam logic [6:0] OP_ITYPE  = 7'b0010011;
-    localparam logic [6:0] OP_LOAD   = 7'b0000011;
-    localparam logic [6:0] OP_STORE  = 7'b0100011;
-    localparam logic [6:0] OP_BRANCH = 7'b1100011;
-    localparam logic [6:0] OP_JAL    = 7'b1101111;
-    localparam logic [6:0] OP_JALR   = 7'b1100111;
-    localparam logic [6:0] OP_LUI    = 7'b0110111;
-    localparam logic [6:0] OP_AUIPC  = 7'b0010111;
-    localparam logic [6:0] OP_FENCE  = 7'b0001111;
-    localparam logic [6:0] OP_SYSTEM = 7'b1110011;
 
     always_comb begin
-        // Defaults cover every unassigned path: unrecognized opcodes,
-        // fence, ecall/ebreak, and every "x = don't care" cell in the
-        // spec's table. Each case below only overrides what its row
-        // actually changes from these.
         ALUOp    = 4'b0000;
         ALUSrcA  = 1'b0;
         ALUSrcB  = 1'b0;
@@ -56,7 +49,7 @@ module control_unit (
         JumpSrc  = 1'b0;
 
         case (opcode)
-            OP_RTYPE: begin
+            `OP_RTYPE: begin
                 RegWrite = 1'b1;
                 case (funct3)
                     3'b000:  ALUOp = (funct7 == 7'b0100000) ? 4'b0001 : 4'b0000; // sub : add
@@ -71,7 +64,7 @@ module control_unit (
                 endcase
             end
 
-            OP_ITYPE: begin
+            `OP_ITYPE: begin
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 case (funct3)
@@ -87,20 +80,20 @@ module control_unit (
                 endcase
             end
 
-            OP_LOAD: begin
+            `OP_LOAD: begin
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 MemRead  = 1'b1;
                 WBSel    = 2'b01;
             end
 
-            OP_STORE: begin
+            `OP_STORE: begin
                 ALUSrcB  = 1'b1;
                 imm_fmt  = 3'b001;
                 MemWrite = 1'b1;
             end
 
-            OP_BRANCH: begin
+            `OP_BRANCH: begin
                 imm_fmt = 3'b010;
                 Branch  = 1'b1;
                 case (funct3)
@@ -114,14 +107,14 @@ module control_unit (
                 endcase
             end
 
-            OP_JAL: begin
+            `OP_JAL: begin
                 imm_fmt  = 3'b100;
                 RegWrite = 1'b1;
                 WBSel    = 2'b10;
                 Jump     = 1'b1;
             end
 
-            OP_JALR: begin
+            `OP_JALR: begin
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 WBSel    = 2'b10;
@@ -129,20 +122,20 @@ module control_unit (
                 JumpSrc  = 1'b1;
             end
 
-            OP_LUI: begin
+            `OP_LUI: begin
                 imm_fmt  = 3'b011;
                 RegWrite = 1'b1;
                 WBSel    = 2'b11;
             end
 
-            OP_AUIPC: begin
+            `OP_AUIPC: begin
                 ALUSrcA  = 1'b1;
                 ALUSrcB  = 1'b1;
                 imm_fmt  = 3'b011;
                 RegWrite = 1'b1;
             end
 
-            OP_FENCE, OP_SYSTEM: ; // fence / ecall / ebreak: no-op, defaults already inactive
+            `OP_FENCE, `OP_SYSTEM: ; // fence / ecall / ebreak: no-op, defaults already inactive
 
             default: ; // unrecognized opcode: defaults already inactive
         endcase
