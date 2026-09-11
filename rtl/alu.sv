@@ -1,6 +1,4 @@
-// alu.sv - RV32I Arithmetic Logic Unit
-//
-// alu_op encoding:
+// rv32i alu. op encoding below - control_unit has to agree with it
 
 `define ADD     4'b0000
 `define SUB     4'b0001

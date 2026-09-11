@@ -1,12 +1,8 @@
-// tb_data_mem.cpp - Verilator testbench for rtl/data_mem.sv
+// wraps base_mem, so same read-latency deal - SYNCHRONOUS goes in as argv[2] ("0"/"1"),
+// tb_base_mem.cpp says why. kDepthWords has to match data_mem's DEPTH, 1024
 //
-// data_mem wraps base_mem, so same read-latency deal - pass SYNCHRONOUS
-// as argv[2] ("0"/"1"), see tb_base_mem.cpp for why. kDepthWords must
-// match data_mem's DEPTH (1024 by default).
-//
-// Heads up: MemRead is never actually used in data_mem.sv - read_data
-// comes from the funct3 decode regardless. Tested as written, with one
-// vector below that makes the quirk visible instead of just matching it.
+// heads up: MemRead is dead in data_mem.sv, read_data falls out of the funct3 decode either way.
+// tested as written, with a vector below that makes the quirk visible instead of quietly matching it
 
 #include <cstdio>
 #include <cstdlib>
@@ -35,8 +31,7 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
     }
 }
 
-// Sets addr/funct3 for a load and samples read_data - one eval for
-// async, one extra clock edge for sync (mirrors base_mem's read_addr).
+// one eval for async, one extra clock edge for sync. same shape as base_mem's read_addr
 static uint32_t read_word(Vdata_mem* dut, VerilatedVcdC* tfp, bool sync,
                            uint32_t addr, uint32_t funct3) {
     dut->MemWrite = 0;
@@ -52,8 +47,7 @@ static uint32_t read_word(Vdata_mem* dut, VerilatedVcdC* tfp, bool sync,
     return dut->read_data;
 }
 
-// Drives one store cycle through a clock edge. No built-in expectations
-// - caller reads back via read_word() and checks itself.
+// no expectations in here, the caller reads back with read_word()
 static void apply_write(Vdata_mem* dut, VerilatedVcdC* tfp,
                          uint32_t addr, uint32_t data, uint32_t funct3) {
     dut->MemWrite   = 1;
@@ -65,7 +59,7 @@ static void apply_write(Vdata_mem* dut, VerilatedVcdC* tfp,
     dut->MemWrite = 0;
 }
 
-// Full-word sweep across every word-aligned address, via LW.
+// LW sweep over every word-aligned address
 static void check_all(Vdata_mem* dut, VerilatedVcdC* tfp, bool sync,
                        const RefModel& model, int iter) {
     for (uint32_t w = 0; w < kDepthWords; w++) {
@@ -88,8 +82,7 @@ static void run_random(Vdata_mem* dut, VerilatedVcdC* tfp, bool sync,
 
         char label[48];
         snprintf(label, sizeof(label), "rand[%d] addr %u f3=%u", i, t.addr, t.funct3);
-        // SB/SH/SW share numeric codes with LB/LH/LW of the same width, so
-        // t.funct3 reads back at the right width no matter which op it was.
+        // SB/SH/SW share codes with LB/LH/LW of the same width, so t.funct3 reads back right either way
         check(read_word(dut, tfp, sync, t.addr, t.funct3), model.read(t.addr, t.funct3), label);
 
         if (i % sweep_every == 0) check_all(dut, tfp, sync, model, i);
@@ -116,35 +109,34 @@ int main(int argc, char** argv) {
     apply_write(dut, tfp, /*addr=*/40, /*data=*/0xCAFEBABE, f3::SW);
     check(read_word(dut, tfp, sync, 40, f3::LW), 0xCAFEBABE, "SW then LW at addr 40");
 
-    // Byte writes at all 4 offsets of one word - confirms the RMW merge
-    // only touches the intended byte, others in the word are preserved.
+    // all four byte offsets of one word - the other lanes have to survive each one
     apply_write(dut, tfp, /*addr=*/44, 0x000000AA, f3::SB);
     apply_write(dut, tfp, /*addr=*/45, 0x000000BB, f3::SB);
     apply_write(dut, tfp, /*addr=*/46, 0x000000CC, f3::SB);
     apply_write(dut, tfp, /*addr=*/47, 0x000000DD, f3::SB);
     check(read_word(dut, tfp, sync, 44, f3::LW), 0xDDCCBBAA, "4 independent byte writes assemble into one word");
 
-    // Halfword writes at offset 0 and offset 2 of one word.
+    // halfwords, offset 0 and offset 2
     apply_write(dut, tfp, /*addr=*/48, 0x00001234, f3::SH);
     apply_write(dut, tfp, /*addr=*/50, 0x00005678, f3::SH);
     check(read_word(dut, tfp, sync, 48, f3::LW), 0x56781234, "SH at offset 0 and offset 2 assemble into one word");
 
-    // Sign extension: byte with high bit set.
+    // high bit set
     apply_write(dut, tfp, /*addr=*/52, 0x000000FF, f3::SB);
     check(read_word(dut, tfp, sync, 52, f3::LB), 0xFFFFFFFF, "LB sign-extends 0xFF to 0xFFFFFFFF");
     check(read_word(dut, tfp, sync, 52, f3::LBU), 0x000000FF, "LBU zero-extends 0xFF to 0x000000FF");
 
-    // Sign extension: halfword with high bit set.
+    // same again for a halfword
     apply_write(dut, tfp, /*addr=*/56, 0x00008000, f3::SH);
     check(read_word(dut, tfp, sync, 56, f3::LH), 0xFFFF8000, "LH sign-extends 0x8000 to 0xFFFF8000");
     check(read_word(dut, tfp, sync, 56, f3::LHU), 0x00008000, "LHU zero-extends 0x8000 to 0x00008000");
 
-    // funct3=110 is unrecognized - read must default to 0, write must no-op.
+    // funct3=110 is nothing - read gives 0, write does nothing
     check(read_word(dut, tfp, sync, 40, 0b110), 0, "unrecognized funct3 on read -> read_data = 0");
     apply_write(dut, tfp, /*addr=*/40, 0xFFFFFFFF, 0b111);
     check(read_word(dut, tfp, sync, 40, f3::LW), 0xCAFEBABE, "unrecognized funct3 on write -> memory unchanged");
 
-    // Confirms the MemRead quirk from the header note directly.
+    // the MemRead quirk from up top, straight
     dut->MemRead = 0;
     dut->MemWrite = 0;
     dut->addr = 40;
@@ -153,8 +145,7 @@ int main(int argc, char** argv) {
     tfp->dump(sim_time++);
     check(dut->read_data, 0xCAFEBABE, "MemRead=0 does not suppress read_data (MemRead is unused in the RTL)");
 
-    // Random self-check. No reset here, so seed the model to match what
-    // the directed vectors above already left behind.
+    // random self-check. no reset, so seed the model with what the directed vectors left
     RefModel model(kDepthWords);
     model.write(40, 0xCAFEBABE, f3::SW);
     model.write(44, 0xAA, f3::SB);

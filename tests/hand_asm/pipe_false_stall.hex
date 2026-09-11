@@ -1,0 +1,7 @@
+10000093 // addi x1, x0, 256
+0000af83 // lw   x31, 0(x1)      x31 = 0
+000f8137 // lui  x2, 0xF8        rs1 field reads x31, but lui has no rs1
+00100193 // addi x3, x0, 1       must commit with no stall ahead of it
+0000af03 // lw   x30, 0(x1)      x30 = 0
+000f0217 // auipc x4, 0xF0       rs1 field reads x30, same story
+00200293 // addi x5, x0, 2       must commit with no stall ahead of it

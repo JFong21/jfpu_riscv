@@ -1,8 +1,6 @@
-// base_mem_model.hpp - software reference model for rtl/base_mem.sv
-//
-// Stored byte-wise so partial writes (byte_we != 4'b1111) are correct by
-// construction, no merge logic to get wrong. Doesn't model SYNCHRONOUS -
-// the testbench handles that latency difference itself (tick count).
+// reference model for base_mem. stored byte-wise, so partial writes come out right by
+// construction and there's no merge logic to get wrong
+// doesn't model SYNCHRONOUS at all, the tb handles that latency itself
 
 #pragma once
 

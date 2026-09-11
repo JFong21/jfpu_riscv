@@ -1,4 +1,4 @@
-// tb_regfile.cpp - Verilator testbench for rtl/regfile.sv
+// regfile tb
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +38,18 @@ static void apply_test_vector(Vregfile* dut, VerilatedVcdC* tfp,
     dut->rs1 = rs1_addr;
     dut->rs2 = rs2_addr;
     dut->eval();                 // re-evaluate the combinational read logic
+    tfp->dump(sim_time++);
+}
+
+// drives a write and a read in the same cycle, before any clock edge
+static void check_bypass(Vregfile* dut, VerilatedVcdC* tfp,
+                         uint32_t rd_addr, uint32_t wdata, uint32_t rs_addr) {
+    dut->we  = 1;
+    dut->rd  = rd_addr;
+    dut->wd  = wdata;
+    dut->rs1 = rs_addr;
+    dut->rs2 = rs_addr;
+    dut->eval();
     tfp->dump(sim_time++);
 }
 
@@ -104,6 +116,28 @@ int main(int argc, char** argv) {
     apply_test_vector(dut, tfp, /*rd=*/10, /*wdata=*/0xAAAA0000, /*we=*/true, /*rs1=*/7, /*rs2=*/10);
     check(dut->rd1, 0x11111111, "rs1 still reads x7, unaffected by this write");
     check(dut->rd2, 0xAAAA0000, "rs2 reads x10, the register just written");
+
+
+    // write-first bypass: a read in the same cycle as the write has to see
+    // the new value, not the old contents
+    check_bypass(dut, tfp, /*rd=*/7, /*wdata=*/0x5A5A5A5A, /*rs=*/7);
+    check(dut->rd1, 0x5A5A5A5A, "same-cycle write x7 bypasses to rd1");
+    check(dut->rd2, 0x5A5A5A5A, "same-cycle write x7 bypasses to rd2");
+    tick(dut, tfp);
+    dut->we = 0; dut->eval();
+    check(dut->rd1, 0x5A5A5A5A, "x7 holds the bypassed value after the edge");
+
+    // bypass must not fire for an unrelated source register
+    check_bypass(dut, tfp, /*rd=*/9, /*wdata=*/0xC0DEC0DE, /*rs=*/7);
+    check(dut->rd1, 0x5A5A5A5A, "write to x9 does not bypass into a read of x7");
+
+    // x0 is never bypassed, even with we=1 and rd=0
+    check_bypass(dut, tfp, /*rd=*/0, /*wdata=*/0xFFFFFFFF, /*rs=*/0);
+    check(dut->rd1, 0, "same-cycle write to x0 still reads as zero");
+
+    dut->we = 0; dut->rd = 7; dut->wd = 0xDEADDEAD;
+    dut->rs1 = 7; dut->rs2 = 7; dut->eval(); tfp->dump(sim_time++);
+    check(dut->rd1, 0x5A5A5A5A, "we=0 does not bypass");
 
 
     // Randomized self-checking testing

@@ -1,0 +1,20 @@
+02900093 // addi x1, x0, 41
+00000013 // nop
+00000013 // nop
+00008233 // add  x4, x1, x0      x4 = 41, WB and ID in the same cycle
+06400293 // addi x5, x0, 100
+00000013 // nop
+00000013 // nop
+00128313 // addi x6, x5, 1       x6 = 101, same three-apart case
+0c800393 // addi x7, x0, 200
+00000013 // nop
+00000013 // nop
+00000013 // nop
+00138413 // addi x8, x7, 1       x8 = 201, four apart, plain read
+00700113 // addi x2, x0, 7
+00000013 // nop
+00000013 // nop
+00202023 // sw   x2, 0(x0)       mem[0] = 7, bypass on the store data
+00000013 // nop
+00000013 // nop
+00002183 // lw   x3, 0(x0)       x3 = 7

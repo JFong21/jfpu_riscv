@@ -1,8 +1,6 @@
-// data_mem_model.hpp - software reference model for rtl/data_mem.sv
-//
-// Byte-addressable (unlike base_mem_model's word array), and reimplements
-// the strobing/sign-extension independently rather than mirroring
-// data_mem.sv's approach - keeps it a real oracle, not a mirror.
+// reference model for data_mem. byte-addressable, unlike base_mem_model's word array
+// strobing and sign extension are written out independently in here - a mirror of the
+// RTL wouldn't catch anything
 
 #pragma once
 
@@ -35,7 +33,7 @@ public:
                 for (int i = 0; i < 4; i++) mem_[base + i] = (data >> (8 * i)) & 0xFF;
                 break;
             }
-            default: break; // matches data_mem.sv's no-op default: strobed_write_data unchanged
+            default: break; // data_mem.sv no-ops here too
         }
     }
 
@@ -46,7 +44,7 @@ public:
             case f3::LH:  return sext(half(addr & ~0x1u), 16);
             case f3::LHU: return half(addr & ~0x1u);
             case f3::LW:  return word(addr & ~0x3u);
-            default:      return 0; // matches data_mem.sv's default: read_data = 0
+            default:      return 0; // same default as the RTL
         }
     }
 

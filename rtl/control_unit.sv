@@ -1,8 +1,4 @@
-// control_unit.sv - RV32I single-cycle main control unit
-//
-// Decodes opcode/funct3/funct7 into every control signal the datapath needs.
-
-
+// main control - opcode/funct3/funct7 in, every datapath control signal out
 
 `define OP_RTYPE   7'b0110011
 `define OP_ITYPE   7'b0010011
@@ -31,7 +27,10 @@ module control_unit (
     output logic [1:0] WBSel,
     output logic       Branch,
     output logic       Jump,
-    output logic       JumpSrc
+    output logic       JumpSrc,
+    // lui/auipc/jal park immediate bits where rs1/rs2 live - these say when the field is really a register
+    output logic       uses_rs1,   // so hazard_unit doesn't stall on a coincidence
+    output logic       uses_rs2
 );
 
 
@@ -47,10 +46,14 @@ module control_unit (
         Branch   = 1'b0;
         Jump     = 1'b0;
         JumpSrc  = 1'b0;
+        uses_rs1 = 1'b0;
+        uses_rs2 = 1'b0;
 
         case (opcode)
             `OP_RTYPE: begin
                 RegWrite = 1'b1;
+                uses_rs1 = 1'b1;
+                uses_rs2 = 1'b1;
                 case (funct3)
                     3'b000:  ALUOp = (funct7 == 7'b0100000) ? 4'b0001 : 4'b0000; // sub : add
                     3'b001:  ALUOp = 4'b0010; // sll
@@ -67,6 +70,7 @@ module control_unit (
             `OP_ITYPE: begin
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
+                uses_rs1 = 1'b1;
                 case (funct3)
                     3'b000:  ALUOp = 4'b0000; // addi
                     3'b010:  ALUOp = 4'b0011; // slti
@@ -85,17 +89,22 @@ module control_unit (
                 RegWrite = 1'b1;
                 MemRead  = 1'b1;
                 WBSel    = 2'b01;
+                uses_rs1 = 1'b1;
             end
 
             `OP_STORE: begin
                 ALUSrcB  = 1'b1;
                 imm_fmt  = 3'b001;
                 MemWrite = 1'b1;
+                uses_rs1 = 1'b1;
+                uses_rs2 = 1'b1;
             end
 
             `OP_BRANCH: begin
-                imm_fmt = 3'b010;
-                Branch  = 1'b1;
+                imm_fmt  = 3'b010;
+                Branch   = 1'b1;
+                uses_rs1 = 1'b1;
+                uses_rs2 = 1'b1;
                 case (funct3)
                     3'b000:  ALUOp = 4'b0001; // beq  -> SUB
                     3'b001:  ALUOp = 4'b0001; // bne  -> SUB
@@ -120,6 +129,7 @@ module control_unit (
                 WBSel    = 2'b10;
                 Jump     = 1'b1;
                 JumpSrc  = 1'b1;
+                uses_rs1 = 1'b1;
             end
 
             `OP_LUI: begin
@@ -135,9 +145,9 @@ module control_unit (
                 RegWrite = 1'b1;
             end
 
-            `OP_FENCE, `OP_SYSTEM: ; // fence / ecall / ebreak: no-op, defaults already inactive
+            `OP_FENCE, `OP_SYSTEM: ; // treated as nops for now
 
-            default: ; // unrecognized opcode: defaults already inactive
+            default: ;
         endcase
     end
 

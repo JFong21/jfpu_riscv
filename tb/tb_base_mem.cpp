@@ -1,11 +1,5 @@
-// tb_base_mem.cpp - Verilator testbench for rtl/base_mem.sv
-//
-// byte_we is a 4-bit lane mask (mirrors Xilinx BRAM byte-write-enable
-// mode) so a partial-word write lands in one cycle, no merge needed.
-//
-// Read timing depends on SYNCHRONOUS, set at Verilate time (Makefile
-// PARAMS) - pass that same mode as argv[2] ("0"/"1", default "0") so
-// the checker knows how many clock edges a read needs.
+// SYNCHRONOUS gets baked in at Verilate time (Makefile PARAMS), so pass the same mode
+// again as argv[2] ("0"/"1", default "0") or the checker waits the wrong number of edges
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +28,7 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
     }
 }
 
-// Sets word_addr, samples read_data - async needs one eval, sync needs one more clock edge.
+// async needs one eval, sync needs a clock edge on top
 static uint32_t read_addr(Vbase_mem* dut, VerilatedVcdC* tfp, bool sync, uint32_t addr) {
     dut->byte_we = 0;
     dut->word_addr = addr;
@@ -47,8 +41,7 @@ static uint32_t read_addr(Vbase_mem* dut, VerilatedVcdC* tfp, bool sync, uint32_
     return dut->read_data;
 }
 
-// Drives one write cycle. No built-in expectations - caller reads back
-// via read_addr() and checks itself, same as tb_regfile.cpp.
+// no expectations built in, the caller reads back with read_addr() and checks itself
 static void apply_test_vector(Vbase_mem* dut, VerilatedVcdC* tfp,
                                uint32_t addr, uint32_t data, uint32_t byte_we) {
     dut->byte_we = byte_we;
@@ -58,7 +51,7 @@ static void apply_test_vector(Vbase_mem* dut, VerilatedVcdC* tfp,
     dut->byte_we = 0;
 }
 
-// Full sweep - sparing under sync mode since each address costs a clock edge, not just an eval().
+// full sweep. go sparing with it in sync mode, every address costs a clock edge
 static void check_all(Vbase_mem* dut, VerilatedVcdC* tfp, bool sync,
                        const RefModel& model, int iter) {
     for (uint32_t addr = 0; addr < model.depth(); addr++) {
@@ -115,8 +108,7 @@ int main(int argc, char** argv) {
 
     check(read_addr(dut, tfp, sync, 900), 0, "never-written addr reads zero");
 
-    // Back-to-back single-lane writes, one per cycle - the exact sequence
-    // that broke the old RMW design in data_mem.sv under SYNCHRONOUS=1.
+    // one lane per cycle, back to back - what broke the old RMW data_mem under SYNCHRONOUS=1
     apply_test_vector(dut, tfp, /*addr=*/20, 0x000000AA, 0b0001);
     apply_test_vector(dut, tfp, /*addr=*/20, 0x0000BB00, 0b0010);
     apply_test_vector(dut, tfp, /*addr=*/20, 0x00CC0000, 0b0100);
@@ -128,8 +120,7 @@ int main(int argc, char** argv) {
     check(read_addr(dut, tfp, sync, 21), 0xBEEFCAFE, "back-to-back halfword-lane writes land correctly");
 
     if (sync) {
-        // No read-during-write bypass: reading the address being written
-        // in the same cycle must return the OLD value, not the new one.
+        // no read-during-write bypass, a same-cycle read gets the OLD value
         apply_test_vector(dut, tfp, /*addr=*/6, /*data=*/0x11111111, /*byte_we=*/0b1111); // baseline
         dut->byte_we = 0b1111; dut->word_addr = 6; dut->write_data = 0x99999999;
         tick(dut, tfp);
@@ -138,8 +129,8 @@ int main(int argc, char** argv) {
         check(read_addr(dut, tfp, sync, 6), 0x99999999, "sync mode: write visible one cycle later");
     }
 
-    // Random self-check. base_mem has no reset, so seed the model to
-    // match whatever the directed vectors above already left behind.
+    // random self-check. no reset on base_mem, so seed the model with whatever
+    // the directed vectors left lying around
     RefModel model(kDepth);
     model.write(5, 0x22222222, 0b1111);
     model.write(6, sync ? 0x99999999u : 0x11111111u, 0b1111);

@@ -1,7 +1,4 @@
-// imm_gen.sv - RV32I Immediate Generator
-//
-// Decodes and sign-extends the immediate for I/S/B/U/J-type instructions
-// from the raw 32-bit instruction word.
+// immediate decode + sign extend, I/S/B/U/J
 
 `define ITYPE 3'b000
 `define STYPE 3'b001

@@ -15,9 +15,8 @@ module base_mem #(
     initial if (HEXFILE != "") $readmemh(HEXFILE, mem);
 
 
-    // write: per-byte enable, one lane at a time - matches how 7-series
-    // BRAM byte-write-enable mode actually works, so a partial-word
-    // store lands in a single cycle with no read-modify-write needed.
+    // one lane at a time, the way 7-series BRAM byte-write-enable actually works
+    // partial-word store lands in one cycle, no read-modify-write
     always_ff @(posedge clk) begin
         for (int i = 0; i < 4; i++) begin
             if (byte_we[i])
@@ -25,8 +24,7 @@ module base_mem #(
         end
     end
 
-    // read: sync vs async, selected once, here, for both data_mem and
-    // instr_mem to inherit
+    // sync vs async picked once here, data_mem and instr_mem inherit it
     generate
         if (SYNCHRONOUS) begin : g_sync
             always_ff @(posedge clk) begin

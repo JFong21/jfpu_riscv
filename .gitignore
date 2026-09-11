@@ -30,3 +30,6 @@ vivado_project/
 *.runs/
 *.sim/
 *.srcs/backup/
+
+# Firmware build output
+tests/build/

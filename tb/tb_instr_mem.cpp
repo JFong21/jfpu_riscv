@@ -1,4 +1,4 @@
-// tb_instr_mem.cpp - Verilator testbench for rtl/instr_mem.sv
+// instr_mem tb
 
 #include <cstdio>
 #include <verilated.h>
@@ -45,31 +45,28 @@ int main(int argc, char** argv) {
     dut->eval();
     tfp->dump(sim_time++);
 
-    // Seed distinct, recognizable content per word - the bitstream-load
-    // analog described above.
+    // recognizable content per word, standing in for a bitstream load
     for (uint32_t w = 0; w < kDepth; w++) {
         dut->instr_mem->u_base_mem->mem[w] = 0xA0000000 | w;
     }
 
-    // Word alignment: addr[1:0] must be ignored - all 4 byte addresses
-    // within a word alias to the same instr.
+    // addr[1:0] gets ignored, so all 4 byte addresses in a word alias
     check(read_addr(dut, tfp, 40), 0xA0000000 | 10, "addr 40 (word 10)");
     check(read_addr(dut, tfp, 41), 0xA0000000 | 10, "addr 41 aliases word 10");
     check(read_addr(dut, tfp, 42), 0xA0000000 | 10, "addr 42 aliases word 10");
     check(read_addr(dut, tfp, 43), 0xA0000000 | 10, "addr 43 aliases word 10");
 
-    // Distinct words at distinct addresses read back independently.
     check(read_addr(dut, tfp, 0),    0xA0000000 | 0,   "word 0");
     check(read_addr(dut, tfp, 4),    0xA0000000 | 1,   "word 1");
     check(read_addr(dut, tfp, 1020), 0xA0000000 | 255, "last word (255) within DEPTH=256");
 
-    // Async/combinational: read reflects a changed addr with no clock edge.
+    // combinational read, no clock edge
     dut->addr = 100; // word 25
     dut->eval();
     tfp->dump(sim_time++);
     check(dut->instr, 0xA0000000 | 25, "read is combinational, no clock edge needed");
 
-    // Full sweep - every word-aligned address in range.
+    // full sweep
     for (uint32_t w = 0; w < kDepth; w++) {
         char label[40];
         snprintf(label, sizeof(label), "sweep word %u", w);

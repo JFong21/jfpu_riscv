@@ -1,4 +1,4 @@
-// regfile.sv - RV32I Register File (32 x 32-bit, x0 hardwired to 0)
+// 32x32 register file, x0 hardwired to 0
 
 
 module regfile #(
@@ -30,9 +30,14 @@ module regfile #(
         end
     end
 
+    // write-first bypass. WB and ID of two instrs 3 apart land in the same cycle,
+    // so the read has to see the write committing on this edge.
+    // same thing as BRAM WRITE_FIRST, free in synthesis
     always_comb begin : readDriver
-        rd1 = rs1 == 5'h00 ? '0 : reg_list[rs1];
-        rd2 = rs2 == 5'h00 ? '0 : reg_list[rs2];
+        rd1 = rs1 == 5'h00        ? '0 :
+              we && (rd == rs1)   ? wd  : reg_list[rs1];
+        rd2 = rs2 == 5'h00        ? '0 :
+              we && (rd == rs2)   ? wd  : reg_list[rs2];
     end
 
 endmodule

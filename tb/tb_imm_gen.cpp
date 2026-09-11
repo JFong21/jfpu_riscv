@@ -1,5 +1,4 @@
-// tb_imm_gen.cpp - Verilator testbench for rtl/imm_gen.sv
-// Combinational module, no clock needed.
+// imm_gen tb, combinational so there's no clock
 
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +19,7 @@ static int32_t sign_extend(uint32_t v, int width) {
     return (int32_t)((v ^ m) - m);
 }
 
-// Independent reference impl, not derived from the RTL's bit-slicing - a real oracle.
+// written independently of the RTL's bit slicing, so it's an actual oracle
 static uint32_t ref_imm(uint32_t instr, uint32_t format) {
     switch (format) {
     case ITYPE:

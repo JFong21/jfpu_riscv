@@ -1,4 +1,4 @@
-// cpu_top.sv - FPGA-facing top module for Nexys A7-100T
+// top level, this is what goes on the Nexys A7-100T
 
 
 module cpu_top #(
@@ -28,7 +28,7 @@ module cpu_top #(
         .read_data(dmem_rdata)
     );
 
-    instr_mem #(.DEPTH ( 256 ), .HEXFILE(IMEM_HEXFILE))  u_instr_mem (
+    instr_mem #(.DEPTH ( 1024 ), .HEXFILE(IMEM_HEXFILE))  u_instr_mem (
         .clk       (clk       ),
         .addr      (imem_addr ),
         .instr     (imem_rdata)

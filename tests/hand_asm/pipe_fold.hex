@@ -1,0 +1,13 @@
+123450b7 // lui  x1, 0x12345     x1 = 0x12345000
+01008113 // addi x2, x1, 0x10    x2 = 0x12345010, folded lui forwarded
+008001ef // jal  x3, 8           x3 = 0x0c, skips next
+06300213 // addi x4, x0, 99      flushed
+00418293 // addi x5, x3, 4       x5 = 0x10, jal link reached WB
+02100313 // addi x6, x0, 0x21    LSB set, jalr must clear it
+000303e7 // jalr x7, x6, 0       x7 = 0x1c, target 0x20, rs1 forwarded
+06300413 // addi x8, x0, 99      flushed
+00138493 // addi x9, x7, 1       x9 = 0x1d
+00001537 // lui  x10, 1          x10 = 0x1000
+00a505b3 // add  x11, x10, x10   x11 = 0x2000, back-to-back fold forward
+00000617 // auipc x12, 0         x12 = 0x2c
+00460693 // addi x13, x12, 4     x13 = 0x30

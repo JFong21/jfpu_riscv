@@ -29,11 +29,8 @@ module data_mem #(
     assign word_addr   = addr[31:2];
     assign byte_offset = addr[1:0];
 
-    // Byte-enable + lane-aligned write data, decoded straight from
-    // funct3/byte_offset - base_mem writes only the enabled lanes, so
-    // there's no read-modify-write step and no dependency on current_word
-    // being up to date (the old merge-based version broke under
-    // SYNCHRONOUS=1 for exactly that reason).
+    // byte enables + lane-aligned data, straight out of funct3/byte_offset
+    // no read-modify-write on purpose - merging off current_word breaks under SYNCHRONOUS=1
     always_comb begin
         byte_we            = 4'b0000;
         write_data_aligned = 32'd0;
@@ -50,7 +47,7 @@ module data_mem #(
                 byte_we            = 4'b1111;
                 write_data_aligned = write_data;
             end
-            default: ; // unrecognized funct3: no lanes enabled, no-op
+            default: ; // no lanes, no write
         endcase
     end
 
@@ -62,8 +59,7 @@ module data_mem #(
         .read_data  (current_word)
     );
 
-    // extend logic (LB/LH/LW/LBU/LHU) — unchanged, still operates on
-    // current_word (base_mem's read output)
+    // load extend, off base_mem's read output
     always_comb begin
         case (funct3)
             `LB:
