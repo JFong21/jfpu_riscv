@@ -51,8 +51,14 @@ git -C ip/riscv-core checkout v0.1.0      # pin a tag, bump it deliberately
 | flow | how |
 |---|---|
 | Vivado | `source ip/riscv-core/rv32i_core.tcl` in your build script |
-| Verilator / most sims | `verilator -f ip/riscv-core/rv32i_core.f ...` |
+| Verilator | `verilator -F ip/riscv-core/rv32i_core.f ...` |
 | anything else | read `rv32i_core.f`, it's one path per line in dependency order |
+
+`-F`, not `-f`: the paths in the list are relative to the list itself, and `-F` is
+the flag that resolves them that way. With `-f` they'd be taken as relative to
+wherever you invoked the tool and none of them would be found. Same reason the Tcl
+script resolves against its own location. For a tool with no equivalent, prefix each
+line with the submodule path or `cd` into it first.
 
 `make filelist` regenerates that list, and `make test` fails if it is out of date,
 so a new file cannot go missing for consumers.
