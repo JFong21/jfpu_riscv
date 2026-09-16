@@ -1,9 +1,9 @@
 # riscv-core
 
-A 5-stage in-order RV32I core in SystemVerilog. Verified with Verilator, runs
-assembly and C built with `riscv64-unknown-elf-gcc`. Meant for a Digilent Nexys
-A7-100T (Artix-7 XC7A100T) eventually — it simulates clean, but it hasn't been
-near Vivado yet.
+A 5-stage in-order RV32I core in SystemVerilog, packaged as a block with a Wishbone
+MMIO port so it can drop into other designs. Verified with Verilator, runs assembly
+and C built with `riscv64-unknown-elf-gcc`. `boards/nexys_a7` is an example design
+for a Digilent Nexys A7-100T (Artix-7 XC7A100T).
 
 Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
 `docs/pipeline_5stage_spec.md` is the design it follows.
@@ -14,24 +14,82 @@ In order, no branch prediction.
 
 - forwarding into EX from EX/MEM and MEM/WB, EX/MEM wins when both hit
 - load-use is the only stall - one bubble, since there's deliberately no MEM->EX bypass
-- branches and jumps resolve in EX, so a taken one costs two flushed slots
+- branches and jumps resolve in EX with their own comparator, so a taken one costs two flushed slots
 - `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
   forwarding them works like anything else
-- regfile reads write-first, which is what covers a producer and consumer three apart
+- the register file reads write-first, which is what covers a producer and consumer three apart
+
+## Using it
+
+`rv32i_core` is the block. Ports are `clk`, `rst_n`, and a Wishbone B4 pipelined master.
+
+| parameter | default | |
+|---|---|---|
+| `IMEM_HEXFILE` / `DMEM_HEXFILE` | | program image for each memory, normally the same file |
+| `IMEM_WORDS` / `DMEM_WORDS` | 1024 | memory depth in 32-bit words |
+| `IMEM_SYNC` / `DMEM_SYNC` | 0 | 0 = LUTRAM, 1 = block RAM. same cycle timing either way |
+| `IO_BASE` / `IO_MASK` | `0x1000_0000` / `0xF000_0000` | an address is MMIO when `(addr & IO_MASK) == IO_BASE` |
+
+Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
+
+The bus: a request is one cycle of `stb` from the MEM stage, `cyc` holds through
+the ack, and the read data comes back to the CPU in WB. **Slaves must ack on the
+very next cycle.** There's no MEM-stage stall yet, so `stall_i` is ignored and a
+missing ack reads as 0. Plenty for register blocks - a slow device or a bridge to
+APB/AXI needs that stall first. `boards/nexys_a7/gpio.sv` is a minimal slave to copy.
+
+### Dropping it into another project
+
+Add this repo as a submodule and compile the file list - don't copy `rtl/` around,
+or the two drift.
+
+```sh
+git submodule add <url> ip/riscv-core
+git -C ip/riscv-core checkout v0.1.0      # pin a tag, bump it deliberately
+```
+
+| flow | how |
+|---|---|
+| Vivado | `source ip/riscv-core/rv32i_core.tcl` in your build script |
+| Verilator / most sims | `verilator -f ip/riscv-core/rv32i_core.f ...` |
+| anything else | read `rv32i_core.f`, it's one path per line in dependency order |
+
+`make filelist` regenerates that list, and `make test` fails if it is out of date,
+so a new file cannot go missing for consumers.
+
+Firmware for your own design builds against `sw/` - a plain `crt0.S` and linker
+script with no test hooks. `sw/README.md` has the compile line, and
+`boards/nexys_a7/fw` is a worked example. `tests/env` is the other environment in
+the repo, and it only suits programs running under `tb_firmware`.
+
+Everything the core exports is prefixed `rv32i_` - all 21 modules and the
+`rv32i_pkg` package - so it won't collide with an `alu` or `regfile` of your own.
+There are no global `` `define ``s; the encodings live in the package. The only
+unprefixed modules are `board_top`/`gpio` under `boards/`, which are the example
+design, not part of the core.
+
+Ports and parameters are the contract. Anything that changes them gets a minor
+version bump and a line in the changelog.
 
 ## Layout
 
 ```
-rtl/              the CPU
-  riscv_pkg.sv          pipeline register payloads, one struct per boundary
-  datapath.sv           IF/ID/EX/MEM/WB wired together
-  cpu_top.sv            datapath + instr_mem + data_mem, clk/rst_n only
-  pipe_*.sv             the four stage boundaries
-  forwarding_unit.sv    EX operand select
-  hazard_unit.sv        load-use stall, redirect flush
-  branch_unit.sv        taken/not-taken, in EX
-  base_mem.sv           byte-write-enable memory; data_mem and instr_mem wrap it
-  alu control_unit imm_gen regfile pc_reg pc_mux wb_mux target_adder
+rtl/              the CPU block, no board knowledge. every module is rv32i_ prefixed
+  rv32i_core.sv           datapath + memories + dbus, Wishbone port out
+  rv32i_dbus.sv           MEM-stage access -> data memory or Wishbone, read back in WB
+  rv32i_datapath.sv       IF/ID/EX/MEM/WB wired together
+  rv32i_pkg.sv            pipeline payloads, opcode/ALU encodings, load-store lane helpers
+  rv32i_pipe_*.sv         the four stage boundaries
+  rv32i_forwarding_unit.sv  EX operand select
+  rv32i_hazard_unit.sv    load-use stall, redirect flush
+  rv32i_branch_unit.sv    taken/not-taken, in EX
+  rv32i_base_mem.sv       byte-write-enable memory; data_mem and instr_mem wrap it
+  rv32i_alu rv32i_control_unit rv32i_imm_gen rv32i_regfile rv32i_pc_reg
+  rv32i_pc_mux rv32i_wb_mux rv32i_target_adder
+sw/               crt0 + linker script for programs on the core, no test hooks
+rv32i_core.f      the rtl file list, dependency order - what a consumer compiles
+rv32i_core.tcl    sources that list into a Vivado design
+boards/nexys_a7/  example design: board_top, gpio (LEDs), .xdc, fw/blink.c
 tb/               verilator C++ testbenches, one per module, plus reference models
 tests/asm/        assembly tests
 tests/c/          C tests
@@ -40,7 +98,6 @@ tests/hand_asm/   hand-encoded hex, from before the toolchain existed
 docs/             control unit and pipeline specs
 tools/            bin2hex.py
 sim/ waves/       build output and VCDs (gitignored)
-constraints/      Nexys A7 .xdc - placeholder, nothing wired up yet
 ```
 
 ## Running it
@@ -49,15 +106,17 @@ constraints/      Nexys A7 .xdc - placeholder, nothing wired up yet
 make test
 ```
 
-16 module testbenches, then the firmware suite. Non-zero exit if anything fails.
-This is the one to run before committing.
+Every module testbench, then datapath, core and the firmware suite under all
+four memory configs. Non-zero exit if anything fails. This is the one to run
+before committing.
 
 One module at a time:
 
 ```sh
-make sim MODULE=alu                                # build, run, dump waves/alu.vcd
-make sim MODULE=data_mem PARAMS="-GSYNCHRONOUS=1"  # override a parameter at Verilate time
-make wave MODULE=alu                               # open the vcd
+make sim MODULE=rv32i_alu                                # build, run, dump waves/rv32i_alu.vcd
+make sim MODULE=rv32i_data_mem PARAMS="-GSYNCHRONOUS=1"  # override a parameter at Verilate time
+make sim MODULE=rv32i_core IMEM_SYNC=1 DMEM_SYNC=1    # pick the memory style
+make wave MODULE=rv32i_alu                               # open the vcd
 ```
 
 `MODULE` needs both `rtl/<name>.sv` and `tb/tb_<name>.cpp` to exist. Anything the
@@ -68,12 +127,13 @@ Firmware:
 
 ```sh
 make fw                # tests/asm/*.S + tests/c/*.c -> tests/build/*.hex
-make fwsim             # build those, then run every one on cpu_top
+make fwsim             # build those, then run every one on rv32i_core
 make fwsim TEST=tiny   # just the one
 make fwsim FWTRACE=1   # dump a waveform too. tens of MB, so it's off by default
+make blink             # boards/nexys_a7/fw/blink.hex, for the board
 ```
 
-`make clean` wipes `sim/`, `waves/` and `tests/build`.
+`make clean` wipes `sim/`, `waves/`, `tests/build` and the board firmware builds.
 
 ## Toolchain
 
@@ -98,7 +158,7 @@ Two layers.
 `tb/` checks each block on its own — directed vectors for the edge cases, then
 randomized stimulus run in lockstep against a C++ reference model written
 independently of the RTL, so a shared misreading of the spec doesn't cancel out.
-`forwarding_unit` and `hazard_unit` have a small enough input space to sweep
+`rv32i_forwarding_unit` and `rv32i_hazard_unit` have a small enough input space to sweep
 exhaustively, so they are.
 
 `tests/` runs real programs on the whole core, and they check themselves. See
@@ -108,12 +168,10 @@ to catch.
 
 ## Not done
 
-- synthesis. `constraints/nexys_a7_100t.xdc` is commented-out boilerplate and
-  `cpu_top` has no board I/O past clk and rst_n
+- the block RAM configs haven't been through Vivado yet. The LUTRAM one has, and
+  missed 100 MHz by 0.195 ns before the branch comparator went in
+- a MEM-stage stall, so Wishbone slaves can take more than one cycle
 - `riscv-tests` compliance binaries
-- `instr_mem` is `SYNCHRONOUS=0`, so it infers LUTRAM instead of BRAM. Flipping it
-  restructures IF (the BRAM output register becomes the IF/ID boundary) and moves
-  redirect timing, so that decision belongs before Vivado, not after
 - no CSRs. `ecall`/`ebreak`/`fence` decode to nops, so nothing can lean on traps
 
 ## References

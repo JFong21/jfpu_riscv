@@ -8,6 +8,10 @@
 
 #define TOHOST      0x00000ff8
 
+// cpu_top's default IO_BASE. tb_firmware hangs 16 plain rw scratch registers off the
+// Wishbone port here (+0x00..+0x3c), reset to zero for every test
+#define MMIO_BASE   0x10000000
+
 #ifdef __ASSEMBLER__
 
 // x27 carries the subtest number so a failure says which check broke;

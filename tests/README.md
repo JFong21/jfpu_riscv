@@ -13,7 +13,7 @@ and commit-cycle checks work. Everything new goes in `asm/` or `c/`.
 
 ```sh
 make fw               # build asm/ and c/ into build/*.hex
-make fwsim            # build, then run every .hex through cpu_top
+make fwsim            # build, then run every .hex through rv32i_core
 make fwsim FWTRACE=1  # same, plus waves/firmware.vcd (tens of MB)
 make test             # every module testbench, then the firmware suite
 ```
@@ -44,11 +44,18 @@ thing. That is also what makes a switch jump table work: the table is a
 load out of `.rodata` and the target is a fetch, and both memories hold it.
 
 ```
-0x0000_0000  .text          (must fit instr_mem, currently 4 KiB)
+0x0000_0000  .text          (must fit rv32i_instr_mem, currently 4 KiB)
              .rodata .data .bss
 0x0000_0ff0  stack top, growing down
 0x0000_0ff8  tohost
+0x1000_0000  MMIO_BASE      Wishbone port. tb_firmware puts 16 rw scratch
+                            registers here (+0x00..+0x3c), zeroed per test
 ```
+
+`tb_firmware` also checks the bus itself - `stb` without `cyc`, `cyc` dropped before
+the ack, a request outside
+the IO range, a misaligned address or an empty `sel` fails the test even if the
+program passed. `asm/mmio.S` is the one that exercises it.
 
 Both `ASSERT`s in the linker script fire at link time rather than leaving
 you to debug a silent truncation.

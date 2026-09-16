@@ -1,14 +1,14 @@
-# Control Unit Spec — control_unit.sv
+# Control Unit Spec — rv32i_control_unit.sv
 
 ## Summary
 
 Decodes `opcode` / `funct3` / `funct7` (from the instruction word) into
-every control signal the rest of the datapath needs. Pure combinational
+every control signal the rest of the rv32i_datapath needs. Pure combinational
 logic — no clock, no state.
 
-## Two datapath additions this table requires (flag before implementing)
+## Two rv32i_datapath additions this table requires (flag before implementing)
 
-Building this table surfaced two signals the original datapath diagram
+Building this table surfaced two signals the original rv32i_datapath diagram
 didn't have a mux for. Add these before wiring the control unit in:
 
 1. **ALUSrcA mux** — `auipc` needs the ALU's *first* input to be `PC`,
@@ -27,10 +27,10 @@ didn't have a mux for. Add these before wiring the control unit in:
 
 | Signal | Width | Meaning |
 |---|---|---|
-| `ALUOp` | 4 | ALU operation select (matches alu.sv encoding: 0000=ADD ... 1001=AND) |
+| `ALUOp` | 4 | ALU operation select (matches rv32i_alu.sv encoding: 0000=ADD ... 1001=AND) |
 | `ALUSrcA` | 1 | ALU input A: 0=`rs1`, 1=`PC` |
 | `ALUSrcB` | 1 | ALU input B: 0=`rs2`, 1=`imm` |
-| `imm_fmt` | 3 | Immediate format (matches imm_gen.sv: 000=I,001=S,010=B,011=U,100=J) |
+| `imm_fmt` | 3 | Immediate format (matches rv32i_imm_gen.sv: 000=I,001=S,010=B,011=U,100=J) |
 | `RegWrite` | 1 | Register file write enable |
 | `MemRead` | 1 | Data memory read enable |
 | `MemWrite` | 1 | Data memory write enable |

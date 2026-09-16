@@ -1,41 +1,51 @@
 # Top-level build/sim Makefile for the riscv-core project.
 #
 # Usage:
-#   make sim   MODULE=alu     # build + run rtl/alu.sv + tb/tb_alu.cpp,
-#                              # dumps waves/alu.vcd
-#   make sim   MODULE=data_mem PARAMS="-GSYNCHRONOUS=1"   # override a
+#   make sim   MODULE=rv32i_alu     # build + run rtl/rv32i_alu.sv + tb/tb_alu.cpp,
+#                              # dumps waves/rv32i_alu.vcd
+#   make sim   MODULE=rv32i_data_mem PARAMS="-GSYNCHRONOUS=1"   # override a
 #                              # module's parameters at Verilate time
-#   make wave  MODULE=alu     # open waves/alu.vcd in gtkwave
+#   make wave  MODULE=rv32i_alu     # open waves/rv32i_alu.vcd in gtkwave
 #   make fw                   # build tests/asm/*.S + tests/c/*.c into
 #                              # tests/build/*.hex
 #   make fwsim                # build the firmware, then run every .hex
-#                              # through cpu_top
+#                              # through rv32i_core
 #   make fwsim TEST=tiny      # build and run just tests/{asm,c}/tiny.*
 #   make fwsim FWTRACE=1      # also dump a waveform: waves/<TEST>.vcd, or
 #                              # waves/firmware.vcd for a whole-suite run
 #                              # (tens of MB - off by default)
-#   make test                 # every module testbench, then the firmware
-#                              # suite; non-zero exit if anything fails
+#   make sim MODULE=rv32i_core IMEM_SYNC=1 DMEM_SYNC=1   # pick the memory
+#                              # style (0 LUTRAM, 1 block RAM) for rv32i_datapath,
+#                              # rv32i_core and fwsim; each config gets its own
+#                              # sim/<module>_obj_i<I>d<D> so they don't rebuild
+#                              # over each other
+#   make test                 # every module testbench, then rv32i_datapath,
+#                              # rv32i_core and the firmware suite under all
+#                              # four memory configs; non-zero exit on any fail
 #   make clean                # remove sim/, waves/ and tests/build
 #
 # Requires: verilator, a C++ compiler (g++/clang++), gtkwave (for `wave`).
 #
-# A module can depend on other rtl/*.sv files (e.g. data_mem/instr_mem
-# both instantiate base_mem) - list those here so the build picks them up.
+# A module can depend on other rtl/*.sv files (e.g. rv32i_data_mem/rv32i_instr_mem
+# both instantiate rv32i_base_mem) - list those here so the build picks them up.
 #
-# riscv_pkg.sv has to reach verilator before anything that imports it, so
+# rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
-PIPE_REGS        := riscv_pkg pipe_if_id pipe_id_ex pipe_ex_mem pipe_mem_wb
-CORE_DEPS        := control_unit pc_reg regfile imm_gen target_adder pc_mux alu wb_mux branch_unit forwarding_unit hazard_unit
+PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
+CORE_DEPS        := rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit
 
-DEPS_instr_mem   := base_mem
-DEPS_data_mem    := base_mem
-DEPS_pipe_if_id  := riscv_pkg
-DEPS_pipe_id_ex  := riscv_pkg
-DEPS_pipe_ex_mem := riscv_pkg
-DEPS_pipe_mem_wb := riscv_pkg
-DEPS_datapath    := $(PIPE_REGS) $(CORE_DEPS)
-DEPS_cpu_top     := $(PIPE_REGS) $(CORE_DEPS) datapath instr_mem data_mem base_mem
+DEPS_rv32i_alu          := rv32i_pkg
+DEPS_rv32i_imm_gen      := rv32i_pkg
+DEPS_rv32i_control_unit := rv32i_pkg
+DEPS_rv32i_instr_mem   := rv32i_base_mem
+DEPS_rv32i_data_mem    := rv32i_pkg rv32i_base_mem
+DEPS_rv32i_dbus        := rv32i_pkg
+DEPS_rv32i_pipe_if_id  := rv32i_pkg
+DEPS_rv32i_pipe_id_ex  := rv32i_pkg
+DEPS_rv32i_pipe_ex_mem := rv32i_pkg
+DEPS_rv32i_pipe_mem_wb := rv32i_pkg
+DEPS_rv32i_datapath    := $(PIPE_REGS) $(CORE_DEPS)
+DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus
 
 # Firmware tests: real assembly and C, built with the riscv64-unknown-elf
 # toolchain and linked flat into the 4 KiB the core can address. Each one
@@ -57,15 +67,34 @@ FW_HEX     := $(patsubst $(FW_DIR)/asm/%.S,$(FW_BUILD)/%.hex,$(FW_ASM_SRC)) \
 # TEST=<name> narrows the run to one program; unset means all of them
 FW_RUN     := $(if $(TEST),$(FW_BUILD)/$(TEST).hex,$(FW_HEX))
 
-MODULE ?= alu
-PARAMS ?=
+MODULE   ?= rv32i_alu
+PARAMS   ?=
+SIM_ARGS ?=
+VARIANT  ?=
+
+# memory style, 0 = LUTRAM/async read, 1 = block RAM/sync read
+# RTL gets it as -G, the testbench as -D so its software memories can match
+IMEM_SYNC ?= 0
+DMEM_SYNC ?= 0
+MEM_CFG   := i$(IMEM_SYNC)d$(DMEM_SYNC)
+MEM_FLAGS := -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) \
+             -CFLAGS "-DIMEM_SYNC=$(IMEM_SYNC) -DDMEM_SYNC=$(DMEM_SYNC)"
+
+# only these top modules take the memory config. rv32i_datapath has no DMEM_SYNC - its data
+# reads always arrive in WB - so it only gets the imem half
+MEM_CFG_MODULES     := rv32i_datapath rv32i_core
+MEM_FLAGS_rv32i_datapath  := -GIMEM_SYNC=$(IMEM_SYNC) -CFLAGS "-DIMEM_SYNC=$(IMEM_SYNC)"
+MEM_FLAGS_rv32i_core   := $(MEM_FLAGS)
+IS_MEM_CFG          := $(filter $(MODULE),$(MEM_CFG_MODULES))
+CFG_FLAGS           := $(if $(IS_MEM_CFG),$(MEM_FLAGS_$(MODULE)))
+OBJ_SUFFIX      := $(if $(IS_MEM_CFG),_$(MEM_CFG))$(VARIANT)
 
 RTL_DIR  := rtl
 TB_DIR   := tb
 SIM_DIR  := sim
 WAVE_DIR := waves
 
-OBJ_DIR  := $(SIM_DIR)/$(MODULE)_obj
+OBJ_DIR  := $(SIM_DIR)/$(MODULE)_obj$(OBJ_SUFFIX)
 RTL_SRC  := $(addprefix $(RTL_DIR)/,$(addsuffix .sv,$(DEPS_$(MODULE)))) $(RTL_DIR)/$(MODULE).sv
 TB_SRC   := $(TB_DIR)/tb_$(MODULE).cpp
 VCD_FILE := $(WAVE_DIR)/$(MODULE).vcd
@@ -86,10 +115,10 @@ sim:
 	verilator --cc --exe --build --trace -Wall -Wno-fatal \
 		--top-module $(MODULE) \
 		-Mdir $(OBJ_DIR) \
-		$(PARAMS) \
+		$(PARAMS) $(CFG_FLAGS) \
 		$(RTL_SRC) $(TB_SRC) \
 		-o $(MODULE)_sim
-	$(SIM_BIN) $(VCD_FILE)
+	$(SIM_BIN) $(VCD_FILE) $(SIM_ARGS)
 
 wave:
 	@if [ ! -f $(VCD_FILE) ]; then \
@@ -97,10 +126,50 @@ wave:
 	fi
 	gtkwave $(VCD_FILE) &
 
-MODULES := alu regfile imm_gen control_unit base_mem instr_mem data_mem            branch_unit forwarding_unit hazard_unit pipe_if_id pipe_id_ex            pipe_ex_mem pipe_mem_wb datapath cpu_top
+UNIT_MODULES := rv32i_alu rv32i_regfile rv32i_imm_gen rv32i_control_unit rv32i_base_mem rv32i_instr_mem rv32i_data_mem rv32i_dbus \
+                rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_pipe_if_id rv32i_pipe_id_ex \
+                rv32i_pipe_ex_mem rv32i_pipe_mem_wb
 
+# IMEM_SYNC DMEM_SYNC, as two digits
+MEM_CFGS := 00 01 10 11
+
+# unit tbs don't care about the memory config, so they run once. the memories themselves
+# also run in sync mode. then everything that sees whole-pipeline timing runs per config
 test:
-	@rc=0; mkdir -p $(SIM_DIR); 	for m in $(MODULES); do 		printf '%-18s' $$m; 		if $(MAKE) --no-print-directory sim MODULE=$$m > $(SIM_DIR)/$$m.log 2>&1; 		then grep -h 'results:' $(SIM_DIR)/$$m.log; 		else rc=1; grep -h 'results:' $(SIM_DIR)/$$m.log || echo 'build failed'; fi; 	done; 	echo; 	if $(MAKE) --no-print-directory fwsim > $(SIM_DIR)/firmware.log 2>&1; then :; else rc=1; fi; 	grep -hE '  (PASS|FAIL)|results:' $(SIM_DIR)/firmware.log || echo 'firmware build failed'; 	exit $$rc
+	@rc=0; mkdir -p $(SIM_DIR); \
+	run() { label=$$1; log=$$2; shift 2; printf '%-18s' "$$label"; \
+		if $(MAKE) --no-print-directory "$$@" > $(SIM_DIR)/$$log.log 2>&1; \
+		then grep -h 'results:' $(SIM_DIR)/$$log.log; \
+		else rc=1; grep -h 'results:' $(SIM_DIR)/$$log.log || echo 'build failed'; fi; }; \
+	printf '%-18s' "filelist"; \
+	if $(MAKE) --no-print-directory filelist-check; then echo "up to date"; else rc=1; fi; \
+	for m in $(UNIT_MODULES); do run $$m $$m sim MODULE=$$m; done; \
+	run "rv32i_base_mem sync" base_mem_sync sim MODULE=rv32i_base_mem PARAMS=-GSYNCHRONOUS=1 SIM_ARGS=1 VARIANT=_sync; \
+	run "rv32i_data_mem sync" data_mem_sync sim MODULE=rv32i_data_mem PARAMS=-GSYNCHRONOUS=1 SIM_ARGS=1 VARIANT=_sync; \
+	run "rv32i_dbus sync"     dbus_sync     sim MODULE=rv32i_dbus     PARAMS=-GDMEM_SYNC=1   SIM_ARGS=1 VARIANT=_sync; \
+	for c in $(MEM_CFGS); do \
+		i=$${c%?}; d=$${c#?}; cfg=i$${i}d$$d; \
+		echo; echo "IMEM_SYNC=$$i DMEM_SYNC=$$d"; \
+		run rv32i_datapath datapath_$$cfg sim MODULE=rv32i_datapath IMEM_SYNC=$$i DMEM_SYNC=$$d; \
+		run rv32i_core  cpu_top_$$cfg  sim MODULE=rv32i_core  IMEM_SYNC=$$i DMEM_SYNC=$$d; \
+		run firmware firmware_$$cfg fwsim IMEM_SYNC=$$i DMEM_SYNC=$$d; \
+		grep -h '  FAIL' $(SIM_DIR)/firmware_$$cfg.log; \
+	done; \
+	exit $$rc
+
+# what another project compiles to get the core: rtl only, dependency order, no tb or board
+# rv32i_core.tcl reads this list for Vivado
+IP_FILELIST := rv32i_core.f
+
+.PHONY: filelist filelist-check
+
+filelist:
+	@printf '%s\n' $(FW_RTL) > $(IP_FILELIST)
+	@echo "wrote $(IP_FILELIST)"
+
+filelist-check:
+	@printf '%s\n' $(FW_RTL) | diff -q - $(IP_FILELIST) > /dev/null \
+		|| { echo "$(IP_FILELIST) is stale - run 'make filelist'"; exit 1; }
 
 fw: $(FW_HEX)
 
@@ -118,20 +187,42 @@ $(FW_BUILD)/%.hex: $(FW_BUILD)/%.elf
 
 .PRECIOUS: $(FW_BUILD)/%.elf
 
-FW_RTL     := $(addprefix $(RTL_DIR)/,$(addsuffix .sv,$(DEPS_cpu_top))) $(RTL_DIR)/cpu_top.sv
-FW_OBJ_DIR := $(SIM_DIR)/firmware_obj
+# boards/*/fw: standalone board images, not test-suite firmware - they don't
+# report through tohost, so they stay out of the tests/asm|c wildcard
+# built against sw/, the portable environment a consuming project would use, not tests/env
+BLINK_DIR := boards/nexys_a7/fw
+SW_DIR    := sw
+SW_CFLAGS := -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles \
+             -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra
+SW_LDFLAGS:= -T $(SW_DIR)/link.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments -Wl,--fatal-warnings
+SW_DEPS   := $(SW_DIR)/crt0.S $(SW_DIR)/link.ld
+
+.PHONY: blink
+.PRECIOUS: $(BLINK_DIR)/%.elf
+
+$(BLINK_DIR)/%.elf: $(BLINK_DIR)/%.c $(BLINK_DIR)/board.h $(SW_DEPS)
+	$(RISCV)gcc $(SW_CFLAGS) $(SW_LDFLAGS) $(SW_DIR)/crt0.S $< -o $@ -lgcc
+
+$(BLINK_DIR)/%.hex: $(BLINK_DIR)/%.elf
+	$(RISCV)objcopy -O binary $< $(BLINK_DIR)/$*.bin
+	python3 tools/bin2hex.py $(BLINK_DIR)/$*.bin $@
+
+blink: $(BLINK_DIR)/blink.hex
+
+FW_RTL     := $(addprefix $(RTL_DIR)/,$(addsuffix .sv,$(DEPS_rv32i_core))) $(RTL_DIR)/rv32i_core.sv
+FW_OBJ_DIR := $(SIM_DIR)/firmware_obj_$(MEM_CFG)
 # named after whatever ran, so make wave MODULE=<name> finds it
 FW_VCD     := $(WAVE_DIR)/$(if $(TEST),$(TEST),firmware).vcd
 
 fwsim: $(FW_RUN)
 	@mkdir -p $(WAVE_DIR)
 	verilator --cc --exe --build --trace -Wall -Wno-fatal \
-		--top-module cpu_top \
+		--top-module rv32i_core \
 		-Mdir $(FW_OBJ_DIR) \
-		$(PARAMS) \
+		$(PARAMS) $(MEM_FLAGS) \
 		$(FW_RTL) $(TB_DIR)/tb_firmware.cpp \
 		-o firmware_sim
 	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN)
 
 clean:
-	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)
+	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD) $(BLINK_DIR)/*.elf $(BLINK_DIR)/*.bin $(BLINK_DIR)/*.hex

@@ -1,4 +1,4 @@
-// reference model for data_mem. byte-addressable, unlike base_mem_model's word array
+// reference model for rv32i_data_mem. byte-addressable, unlike base_mem_model's word array
 // strobing and sign extension are written out independently in here - a mirror of the
 // RTL wouldn't catch anything
 
@@ -33,7 +33,7 @@ public:
                 for (int i = 0; i < 4; i++) mem_[base + i] = (data >> (8 * i)) & 0xFF;
                 break;
             }
-            default: break; // data_mem.sv no-ops here too
+            default: break; // rv32i_data_mem.sv no-ops here too
         }
     }
 

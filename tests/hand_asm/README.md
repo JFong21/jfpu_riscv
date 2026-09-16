@@ -9,7 +9,7 @@ see a flushed access die or catch the exact cycle a result commits.
 Newer tests are real assembly and C under `tests/asm` and `tests/c` - see
 `tests/README.md`.
 
-`tb_cpu_top.cpp` loads each of these over `instr_mem`'s array and checks
+`tb_cpu_top.cpp` loads each of these over `rv32i_instr_mem`'s array and checks
 the register file after the pipeline drains. `pipe_nop_padded`,
 `pipe_branch_shadow` and `pipe_false_stall` are also run by
 `tb_datapath.cpp`, which can see the memory ports and the exact cycle a
@@ -26,7 +26,7 @@ is x1..x31 as listed in `tb_cpu_top.cpp`.
 
 Bring-up program for the pipeline registers, five nops between every real
 instruction so nothing can ever depend on anything in flight. Passing this
-with no forwarding or hazard logic proves the datapath split on its own.
+with no forwarding or hazard logic proves the rv32i_datapath split on its own.
 Ends with x1=5, x2=7, x3=12, x4=2, x5=12, x6=0x12345000, x7=0xa8,
 x8=0xffffffff, x9=0, x10=1, x11=0, x12=42, x13=0x154, x14=0, x15=55,
 x16=0xff.
@@ -52,7 +52,7 @@ x4=85, x5=170, x6=85, x7=76, x8=85, x9=85, x10=85, x11=1.
 Without the EX-stage result fold the ALU output is garbage for the first
 three, so the link and immediate values never reach WB. The `jalr` also
 takes its base register from the instruction right before it, which only
-works if `target_adder` sees the forwarded `rs1`. Ends with
+works if `rv32i_target_adder` sees the forwarded `rs1`. Ends with
 x1=0x12345000, x2=0x12345010, x3=0x0c, x4=0, x5=0x10, x6=0x21, x7=0x1c,
 x8=0, x9=0x1d, x10=0x1000, x11=0x2000, x12=0x2c, x13=0x30.
 
@@ -75,7 +75,7 @@ x2=3, x3=3, x4=4, x5=5, x6=6, x7=3, x8=9, x9=12, x10=3.
 
 Producers and consumers exactly three instructions apart, so the producer
 is in WB during the consumer's ID cycle. Neither forwarding path reaches
-that far - only `regfile`'s write-first bypass does. Covers a register
+that far - only `rv32i_regfile`'s write-first bypass does. Covers a register
 operand and a store data operand. Ends with x1=41, x2=7, x3=7, x4=41,
 x5=100, x6=101, x7=200, x8=201.
 

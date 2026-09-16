@@ -33,3 +33,6 @@ vivado_project/
 
 # Firmware build output
 tests/build/
+boards/*/fw/*.elf
+boards/*/fw/*.bin
+boards/*/fw/*.hex

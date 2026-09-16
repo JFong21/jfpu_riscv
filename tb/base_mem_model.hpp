@@ -1,4 +1,4 @@
-// reference model for base_mem. stored byte-wise, so partial writes come out right by
+// reference model for rv32i_base_mem. stored byte-wise, so partial writes come out right by
 // construction and there's no merge logic to get wrong
 // doesn't model SYNCHRONOUS at all, the tb handles that latency itself
 

@@ -8,13 +8,10 @@
 #include <cstdlib>
 #include <verilated.h>
 #include <verilated_vcd_c.h>
-#include "Vcpu_top.h"
-#include "Vcpu_top___024root.h"
-#include "Vcpu_top_cpu_top.h"
-#include "Vcpu_top_instr_mem__D400_Hz1.h"
-#include "Vcpu_top_data_mem.h"
-#include "Vcpu_top_base_mem__Hz1.h"
-#include "Vcpu_top_base_mem.h"
+#include "Vrv32i_core.h"
+#include "Vrv32i_core___024root.h"
+// Syms pulls in every module class, so no parameter-mangled header names in here
+#include "Vrv32i_core__Syms.h"
 
 static const uint32_t kImemWords  = 1024;
 static const uint32_t kDmemWords  = 1024;
@@ -29,16 +26,75 @@ static int pass_count = 0;
 static int fail_count = 0;
 static vluint64_t sim_time = 0;
 
-static void tick(Vcpu_top* dut, VerilatedVcdC* tfp) {
+// Wishbone B4 pipelined slave on rv32i_core's port: 16 plain rw registers at MMIO_BASE (test.h),
+// acking every request on the next cycle like rv32i_core requires. offsets past the 16 read 0
+// it also polices the master side, any violation fails the test that caused it
+static const uint32_t kIoBase    = 0x10000000;
+static const uint32_t kIoMask    = 0xF0000000;
+static const uint32_t kSlaveRegs = 16;
+
+struct Slave {
+    uint32_t reg[kSlaveRegs];
+    bool acking;        // a request went in last cycle, so the ack is out now
+    int requests;
+    int violations;
+    char first[128];
+
+    void reset() {
+        for (uint32_t i = 0; i < kSlaveRegs; i++) reg[i] = 0;
+        acking = false;
+        requests = violations = 0;
+        first[0] = 0;
+    }
+
+    void violate(const char* what, uint32_t adr) {
+        if (!violations++) snprintf(first, sizeof(first), "%s (adr=0x%08x)", what, adr);
+    }
+};
+
+static Slave slave;
+
+static void tick(Vrv32i_core* dut, VerilatedVcdC* tfp) {
     dut->clk = 0; dut->eval(); if (tracing) tfp->dump(sim_time); sim_time++;
-    dut->clk = 1; dut->eval(); if (tracing) tfp->dump(sim_time); sim_time++;
+
+    bool     stb = dut->wb_stb_o;
+    bool     we  = dut->wb_we_o;
+    uint32_t adr = dut->wb_adr_o;
+    uint32_t sel = dut->wb_sel_o;
+    uint32_t dat = dut->wb_dat_o;
+
+    if (stb && !dut->wb_cyc_o)                slave.violate("stb without cyc", adr);
+    if (slave.acking && !dut->wb_cyc_o)       slave.violate("cyc dropped before the ack", adr);
+    if (stb && (adr & 3))                     slave.violate("adr not word-aligned", adr);
+    if (stb && (adr & kIoMask) != kIoBase)    slave.violate("request outside IO space", adr);
+    if (stb && sel == 0)                      slave.violate("request with sel=0", adr);
+
+    uint32_t idx = (adr - kIoBase) >> 2;
+    uint32_t rd  = (stb && !we && idx < kSlaveRegs) ? slave.reg[idx] : 0;
+
+    dut->clk = 1; dut->eval();
+
+    if (stb) {
+        slave.requests++;
+        if (we && idx < kSlaveRegs) {
+            uint32_t mask = 0;
+            for (int i = 0; i < 4; i++) if (sel & (1u << i)) mask |= 0xFFu << (8 * i);
+            slave.reg[idx] = (slave.reg[idx] & ~mask) | (dat & mask);
+        }
+    }
+    // registered response, shows up after the edge like any flop output
+    slave.acking  = stb;
+    dut->wb_ack_i = stb;
+    dut->wb_dat_i = rd;
+    dut->eval();
+    if (tracing) tfp->dump(sim_time); sim_time++;
 }
 
-// the image is the whole 4 KiB link map. instr_mem only reads the text at the bottom,
-// data_mem is holding rodata, data and the stack
-static bool load_image(Vcpu_top* dut, const char* path, uint32_t* text_words) {
-    auto& imem = dut->rootp->cpu_top->u_instr_mem->u_base_mem->mem;
-    auto& dmem = dut->rootp->cpu_top->dm->u_base_mem->mem;
+// the image is the whole 4 KiB link map. rv32i_instr_mem only reads the text at the bottom,
+// rv32i_data_mem is holding rodata, data and the stack
+static bool load_image(Vrv32i_core* dut, const char* path, uint32_t* text_words) {
+    auto& imem = dut->rootp->rv32i_core->u_instr_mem->u_base_mem->mem;
+    auto& dmem = dut->rootp->rv32i_core->dm->u_base_mem->mem;
     for (uint32_t i = 0; i < kImemWords; i++) imem[i] = 0;
     for (uint32_t i = 0; i < kDmemWords; i++) dmem[i] = 0;
 
@@ -68,16 +124,18 @@ static const char* basename_of(const char* path) {
     return slash ? slash + 1 : path;
 }
 
-static void run_test(Vcpu_top* dut, VerilatedVcdC* tfp, const char* path) {
+static void run_test(Vrv32i_core* dut, VerilatedVcdC* tfp, const char* path) {
     const char* name = basename_of(path);
 
     dut->rst_n = 0;
+    dut->wb_ack_i = 0; dut->wb_dat_i = 0; dut->wb_stall_i = 0;
     tick(dut, tfp);
     uint32_t words = 0;
     if (!load_image(dut, path, &words)) { fail_count++; return; }
+    slave.reset();
     dut->rst_n = 1;
 
-    auto& dmem = dut->rootp->cpu_top->dm->u_base_mem->mem;
+    auto& dmem = dut->rootp->rv32i_core->dm->u_base_mem->mem;
     int cycles = 0;
     uint32_t tohost = 0;
     while (cycles < kTimeout && tohost == 0) {
@@ -86,9 +144,15 @@ static void run_test(Vcpu_top* dut, VerilatedVcdC* tfp, const char* path) {
         tohost = dmem[kTohostWord];
     }
 
-    if (tohost == 1) {
+    if (slave.violations) {
+        fail_count++;
+        printf("  FAIL  %-24s %d wishbone violation(s), first: %s\n", name, slave.violations, slave.first);
+    } else if (tohost == 1) {
         pass_count++;
-        printf("  PASS  %-24s %5d cycles\n", name, cycles);
+        if (slave.requests)
+            printf("  PASS  %-24s %5d cycles, %d MMIO requests\n", name, cycles, slave.requests);
+        else
+            printf("  PASS  %-24s %5d cycles\n", name, cycles);
     } else if (tohost == 0) {
         fail_count++;
         printf("  FAIL  %-24s no result after %d cycles\n", name, kTimeout);
@@ -109,7 +173,7 @@ int main(int argc, char** argv) {
 
     tracing = getenv("FWTRACE") != nullptr;
 
-    Vcpu_top* dut = new Vcpu_top;
+    Vrv32i_core* dut = new Vrv32i_core;
     VerilatedVcdC* tfp = new VerilatedVcdC;
     if (tracing) {
         dut->trace(tfp, 99);
