@@ -40,6 +40,9 @@ APB/AXI needs that stall first. `boards/nexys_a7/gpio.sv` is a minimal slave to 
 
 ### Dropping it into another project
 
+**`docs/integration.md` is the full guide** - ports, the bus contract, writing a
+peripheral, firmware, synthesis notes. The short version:
+
 Add this repo as a submodule and compile the file list - don't copy `rtl/` around,
 or the two drift.
 
@@ -101,7 +104,7 @@ tests/asm/        assembly tests
 tests/c/          C tests
 tests/env/        crt0, linker script, test.h
 tests/hand_asm/   hand-encoded hex, from before the toolchain existed
-docs/             control unit and pipeline specs
+docs/             integration guide, control unit and pipeline specs
 tools/            bin2hex.py
 sim/ waves/       build output and VCDs (gitignored)
 ```
