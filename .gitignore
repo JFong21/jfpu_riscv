@@ -33,3 +33,6 @@ vivado_project/
 
 # Firmware build output
 tests/build/
+
+# Vivado out-of-context synthesis output
+build/
