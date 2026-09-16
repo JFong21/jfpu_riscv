@@ -5,6 +5,12 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- the in-repo Nexys A7 demo is gone. board designs are separate projects that add
+  this repo as a submodule, which is what `docs/integration.md` describes - keeping
+  a second copy of gpio/xdc here only made the two drift
+
+## v0.1.0
+
 - every module and the package are `rv32i_` prefixed now, and `cpu_top` is
   `rv32i_core`. the opcode/ALU/immediate `` `define ``s became `rv32i_pkg`
   constants, so the core exports no global macros
@@ -15,7 +21,8 @@ means a minor bump while this is still 0.x.
 - data memory takes `DMEM_HEXFILE`, so `.rodata`/`.data` survive on hardware
 - branches resolve with their own comparator instead of the ALU flags, which was
   the critical path
-- board-specific code moved to `boards/nexys_a7/`; `rv32i_core` has no board I/O
+- `rv32i_core` has no board I/O at all now. board designs are separate projects that
+  add this repo as a submodule
 - `rv32i_core.f` / `rv32i_core.tcl` for consumers, checked by `make test`
 - `sw/` holds a portable crt0 and linker script, so firmware for a real design no
   longer has to borrow the test harness in `tests/env`

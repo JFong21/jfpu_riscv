@@ -187,27 +187,6 @@ $(FW_BUILD)/%.hex: $(FW_BUILD)/%.elf
 
 .PRECIOUS: $(FW_BUILD)/%.elf
 
-# boards/*/fw: standalone board images, not test-suite firmware - they don't
-# report through tohost, so they stay out of the tests/asm|c wildcard
-# built against sw/, the portable environment a consuming project would use, not tests/env
-BLINK_DIR := boards/nexys_a7/fw
-SW_DIR    := sw
-SW_CFLAGS := -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles \
-             -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra
-SW_LDFLAGS:= -T $(SW_DIR)/link.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments -Wl,--fatal-warnings
-SW_DEPS   := $(SW_DIR)/crt0.S $(SW_DIR)/link.ld
-
-.PHONY: blink
-.PRECIOUS: $(BLINK_DIR)/%.elf
-
-$(BLINK_DIR)/%.elf: $(BLINK_DIR)/%.c $(BLINK_DIR)/board.h $(SW_DEPS)
-	$(RISCV)gcc $(SW_CFLAGS) $(SW_LDFLAGS) $(SW_DIR)/crt0.S $< -o $@ -lgcc
-
-$(BLINK_DIR)/%.hex: $(BLINK_DIR)/%.elf
-	$(RISCV)objcopy -O binary $< $(BLINK_DIR)/$*.bin
-	python3 tools/bin2hex.py $(BLINK_DIR)/$*.bin $@
-
-blink: $(BLINK_DIR)/blink.hex
 
 FW_RTL     := $(addprefix $(RTL_DIR)/,$(addsuffix .sv,$(DEPS_rv32i_core))) $(RTL_DIR)/rv32i_core.sv
 FW_OBJ_DIR := $(SIM_DIR)/firmware_obj_$(MEM_CFG)
@@ -225,4 +204,4 @@ fwsim: $(FW_RUN)
 	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN)
 
 clean:
-	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD) $(BLINK_DIR)/*.elf $(BLINK_DIR)/*.bin $(BLINK_DIR)/*.hex
+	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)

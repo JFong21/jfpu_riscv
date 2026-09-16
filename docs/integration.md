@@ -29,7 +29,6 @@ What you actually consume:
 | `rv32i_core.tcl` | sources that list into a Vivado design |
 | `sw/` | `crt0.S` + `link.ld` for firmware |
 | `tools/bin2hex.py` | ELF-to-hex step for the memory images |
-| `boards/nexys_a7/` | a worked example - copy from it, don't compile it |
 
 `rtl/`, `tb/` and `tests/` are the core's own workspace. You don't need to reference
 anything in them directly.

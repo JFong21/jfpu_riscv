@@ -2,8 +2,8 @@
 
 A 5-stage in-order RV32I core in SystemVerilog, packaged as a block with a Wishbone
 MMIO port so it can drop into other designs. Verified with Verilator, runs assembly
-and C built with `riscv64-unknown-elf-gcc`. `boards/nexys_a7` is an example design
-for a Digilent Nexys A7-100T (Artix-7 XC7A100T).
+and C built with `riscv64-unknown-elf-gcc`. Board designs live in their own projects
+that pull this in as a submodule - see `docs/integration.md`.
 
 Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
 `docs/pipeline_5stage_spec.md` is the design it follows.
@@ -36,7 +36,7 @@ The bus: a request is one cycle of `stb` from the MEM stage, `cyc` holds through
 the ack, and the read data comes back to the CPU in WB. **Slaves must ack on the
 very next cycle.** There's no MEM-stage stall yet, so `stall_i` is ignored and a
 missing ack reads as 0. Plenty for register blocks - a slow device or a bridge to
-APB/AXI needs that stall first. `boards/nexys_a7/gpio.sv` is a minimal slave to copy.
+APB/AXI needs that stall first. `docs/integration.md` has a minimal slave to copy.
 
 ### Dropping it into another project
 
@@ -67,15 +67,13 @@ line with the submodule path or `cd` into it first.
 so a new file cannot go missing for consumers.
 
 Firmware for your own design builds against `sw/` - a plain `crt0.S` and linker
-script with no test hooks. `sw/README.md` has the compile line, and
-`boards/nexys_a7/fw` is a worked example. `tests/env` is the other environment in
-the repo, and it only suits programs running under `tb_firmware`.
+script with no test hooks, and `sw/README.md` has the compile line. `tests/env` is
+the other environment in the repo, and it only suits programs running under
+`tb_firmware`.
 
 Everything the core exports is prefixed `rv32i_` - all 21 modules and the
-`rv32i_pkg` package - so it won't collide with an `alu` or `regfile` of your own.
-There are no global `` `define ``s; the encodings live in the package. The only
-unprefixed modules are `board_top`/`gpio` under `boards/`, which are the example
-design, not part of the core.
+`rv32i_pkg` package - so it will not collide with an `alu` or `regfile` of your own.
+There are no global `` `define ``s; the encodings live in the package.
 
 Ports and parameters are the contract. Anything that changes them gets a minor
 version bump and a line in the changelog.
@@ -98,7 +96,6 @@ rtl/              the CPU block, no board knowledge. every module is rv32i_ pref
 sw/               crt0 + linker script for programs on the core, no test hooks
 rv32i_core.f      the rtl file list, dependency order - what a consumer compiles
 rv32i_core.tcl    sources that list into a Vivado design
-boards/nexys_a7/  example design: board_top, gpio (LEDs), .xdc, fw/blink.c
 tb/               verilator C++ testbenches, one per module, plus reference models
 tests/asm/        assembly tests
 tests/c/          C tests
@@ -139,10 +136,9 @@ make fw                # tests/asm/*.S + tests/c/*.c -> tests/build/*.hex
 make fwsim             # build those, then run every one on rv32i_core
 make fwsim TEST=tiny   # just the one
 make fwsim FWTRACE=1   # dump a waveform too. tens of MB, so it's off by default
-make blink             # boards/nexys_a7/fw/blink.hex, for the board
 ```
 
-`make clean` wipes `sim/`, `waves/`, `tests/build` and the board firmware builds.
+`make clean` wipes `sim/`, `waves/` and `tests/build`.
 
 ## Toolchain
 
