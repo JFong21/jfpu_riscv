@@ -16,9 +16,15 @@ create_clock -name clk -period 10.000 [get_ports clk]
 # async pushbutton-style reset, synchronized by whatever wraps the core
 set_false_path -from [get_ports rst_n]
 
-# half the period each way for the bus, so the MEM/WB paths to and from a peripheral
-# are constrained rather than ignored. tighten if your slave is slow to respond.
-set_input_delay  -clock clk 5.000 [get_ports {wb_ack_i wb_stall_i}]
-set_input_delay  -clock clk 5.000 [get_ports {wb_dat_i[*]}]
-set_output_delay -clock clk 5.000 [get_ports {wb_cyc_o wb_stb_o wb_we_o}]
-set_output_delay -clock clk 5.000 [get_ports {wb_adr_o[*] wb_dat_o[*] wb_sel_o[*]}]
+# A budget for the bus, so those paths are constrained rather than ignored. 2 ns is a
+# guess at what a peripheral inside the same device costs; the real number depends on
+# your slave, and out of context there is nothing on the other end to measure.
+#
+# Watch out when reading the report: with any budget at all, the port paths tend to
+# dominate the worst-slack list and say more about this number than about the core.
+# For the CPU's own speed, ask for register-to-register only:
+#   report_timing -from [all_registers] -to [all_registers]
+set_input_delay  -clock clk 2.000 [get_ports {wb_ack_i wb_stall_i}]
+set_input_delay  -clock clk 2.000 [get_ports {wb_dat_i[*]}]
+set_output_delay -clock clk 2.000 [get_ports {wb_cyc_o wb_stb_o wb_we_o}]
+set_output_delay -clock clk 2.000 [get_ports {wb_adr_o[*] wb_dat_o[*] wb_sel_o[*]}]
