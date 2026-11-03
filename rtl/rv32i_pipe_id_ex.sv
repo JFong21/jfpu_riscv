@@ -1,5 +1,17 @@
 // ID/EX boundary. flush and bubble are the same thing here - all-zero control
 // is already rv32i_control_unit's inactive default
+//
+// the flush reaches the control bits only, and the payload rides through it
+// untouched. Nothing acts on that payload once RegWrite/MemRead/MemWrite/Branch/
+// Jump are low: rd is gated by RegWrite, funct3 by MemRead/MemWrite, and rs1/rs2
+// only steer a forwarding mux whose result is discarded with the rest of the
+// bubble. So the bits are garbage for a cycle, and inert.
+//
+// that matters because redirect_taken resolves late in EX - it is the last thing
+// on the longest path in the design. Driving it into all 193 bits put a LUT and a
+// ~190-load net at the end of that path; against the eight control bits it's a
+// short net into flops that were going to need the logic anyway. The payload flops
+// come out with no control set at all.
 
 module rv32i_pipe_id_ex import rv32i_pkg::*; (
     input  logic   clk,
@@ -11,9 +23,22 @@ module rv32i_pipe_id_ex import rv32i_pkg::*; (
 );
 
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)     q <= '0;
-        else if (flush) q <= '0;
-        else if (en)    q <= d;
+        if (!rst_n) begin
+            q <= '0;
+        end else begin
+            if (en) q <= d;
+
+            // after the en, so a flush still wins when both land together
+            if (flush) begin
+                q.RegWrite <= 1'b0;
+                q.MemRead  <= 1'b0;
+                q.MemWrite <= 1'b0;
+                q.Branch   <= 1'b0;
+                q.Jump     <= 1'b0;
+                q.WBSel    <= 2'b00;
+                q.valid    <= 1'b0;
+            end
+        end
     end
 
 endmodule

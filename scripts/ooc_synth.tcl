@@ -8,8 +8,8 @@
 #   vivado -mode batch -source scripts/ooc_synth.tcl -tclargs -imem_sync 0 -dmem_sync 0
 #
 # Non-project: no .xpr to go stale, sources come from rv32i_core.f every run.
-# Reports land in build/ooc/. Open the checkpoint in the GUI if you want to poke at
-# it:  vivado build/ooc/rv32i_core_ooc.dcp
+# Reports land in build/ooc/. Open the checkpoint to poke at it:
+#   vivado build/ooc/rv32i_core_ooc.dcp
 
 set part      xc7a100tcsg324-1
 set imem_sync 1
@@ -44,18 +44,34 @@ write_checkpoint -force $outdir/rv32i_core_ooc.dcp
 report_utilization        -file $outdir/utilization.rpt
 report_timing_summary -max_paths 10 -file $outdir/timing.rpt
 
+# the number that means something: register to register, inside the core. paths off
+# the bus ports mostly measure the made-up I/O budget in the xdc, since out of
+# context there is no peripheral on the other end
+report_timing -from [all_registers] -to [all_registers] -max_paths 5 -nworst 5 \
+    -file $outdir/timing_reg2reg.rpt
+
 set wns   "?"
+set r2r   "?"
+set fmax  "?"
 set brams "?"
 set luts  "?"
-catch { set wns   [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]] }
+catch { set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]] }
+catch {
+    set r2r  [get_property SLACK [get_timing_paths -from [all_registers] \
+                                     -to [all_registers] -max_paths 1 -nworst 1 -setup]]
+    set fmax [format %.1f [expr {1000.0 / (10.0 - $r2r)}]]
+}
 catch { set brams [llength [get_cells -hierarchical -filter {PRIMITIVE_TYPE =~ BMEM.*.*}]] }
 catch { set luts  [llength [get_cells -hierarchical -filter {PRIMITIVE_TYPE =~ LUT.*}]] }
+
 puts "=================================================================="
 puts " IMEM_SYNC=$imem_sync DMEM_SYNC=$dmem_sync   (1 = block RAM)"
-puts " WNS        : $wns ns    at 10 ns. negative means under 100 MHz"
-puts " block RAMs : $brams"
-puts " LUTs       : $luts"
-puts " reports    : $outdir"
+puts " WNS all      : $wns ns   includes bus ports and their xdc budget"
+puts " WNS reg2reg  : $r2r ns   the core itself"
+puts " Fmax reg2reg : $fmax MHz  post-synth estimate, routing not final"
+puts " block RAMs   : $brams"
+puts " LUTs         : $luts"
+puts " reports      : $outdir"
 puts "=================================================================="
 puts " post-synth only - no pins, so this cannot be implemented or"
 puts " turned into a bitstream. that needs a top with real I/O."

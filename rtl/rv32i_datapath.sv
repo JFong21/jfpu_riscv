@@ -66,7 +66,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
         end else begin : g_imem_async
             assign imem_addr = pc;
-            assign id_instr  = if_id_q.instr;
+
+            // same valid gate as the sync side: the flush leaves instr alone, so this
+            // is what makes a killed instruction inert here
+            assign id_instr  = if_id_q.valid ? if_id_q.instr : 32'h00000013;
         end
     endgenerate
 
