@@ -13,7 +13,10 @@ Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
 In order, no branch prediction.
 
 - forwarding into EX from EX/MEM and MEM/WB, EX/MEM wins when both hit
-- load-use is the only stall - one bubble, since there's deliberately no MEM->EX bypass
+- load-use is the only stall - one bubble, since there's deliberately no MEM->EX bypass.
+  With `DMEM_SYNC=1` a load's data is never forwarded out of WB either, so the consumer
+  right behind a load waits two cycles and the one two behind waits one. That keeps the
+  block RAM's read off the EX paths, and that path was what stopped 100 MHz
 - branches and jumps resolve in EX with their own comparator, so a taken one costs two flushed slots
 - `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
   forwarding them works like anything else
