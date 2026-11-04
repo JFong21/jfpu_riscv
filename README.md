@@ -116,6 +116,10 @@ Every module testbench, then datapath, core and the firmware suite under all
 four memory configs. Non-zero exit if anything fails. This is the one to run
 before committing.
 
+For the deeper check, `make -C dv regress` runs the cocotb/pyuvm testbench. It
+scoreboards every instruction against a Python ISS and runs constrained-random
+programs. See `dv/README.md`.
+
 One module at a time:
 
 ```sh

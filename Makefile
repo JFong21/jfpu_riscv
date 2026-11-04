@@ -116,7 +116,7 @@ sim:
 		--top-module $(MODULE) \
 		-Mdir $(OBJ_DIR) \
 		$(PARAMS) $(CFG_FLAGS) \
-		$(RTL_SRC) $(TB_SRC) \
+		$(RTL_SRC) $(abspath $(TB_SRC)) \
 		-o $(MODULE)_sim
 	$(SIM_BIN) $(VCD_FILE) $(SIM_ARGS)
 
@@ -199,7 +199,7 @@ fwsim: $(FW_RUN)
 		--top-module rv32i_core \
 		-Mdir $(FW_OBJ_DIR) \
 		$(PARAMS) $(MEM_FLAGS) \
-		$(FW_RTL) $(TB_DIR)/tb_firmware.cpp \
+		$(FW_RTL) $(abspath $(TB_DIR)/tb_firmware.cpp) \
 		-o firmware_sim
 	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN)
 

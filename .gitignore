@@ -36,3 +36,8 @@ tests/build/
 
 # Vivado out-of-context synthesis output
 build/
+
+# cocotb testbench output
+dv/sim_build/
+__pycache__/
+results*.xml
