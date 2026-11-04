@@ -5,13 +5,17 @@
 #   make -C dv regress                 all four memory configs
 #   make -C dv TESTCASE=RandomTest RAND_COUNT=500 RAND_SEED=1000
 #   make -C dv TESTCASE=FirmwareTest TEST=recurse
+#   make -C dv TESTCASE=ResetTest RESET_COUNT=10
+#   make -C dv VCOV=1                  also collect Verilator line/branch/toggle coverage
+#   make -C dv cov-regress             all four configs with VCOV=1, then both coverage reports
+#   make -C dv cov-report              just the reports, from what build/ already has
 #
 # A failing random seed can be replayed alone with RAND_SEED=<n> RAND_COUNT=1, and
 # the program it ran is in build/rand/rand_<n>.S. WAVES=1 dumps an FST.
 
 IMEM_SYNC ?= 0
 DMEM_SYNC ?= 0
-export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN TEST TIMEOUT_CYCLES
+export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES
 
 REPO := $(abspath ..)
 
@@ -21,18 +25,34 @@ TOPLEVEL        := rv32i_tb_top
 MODULE          := test_core
 VERILOG_SOURCES := $(addprefix $(REPO)/,$(shell cat $(REPO)/rv32i_core.f)) \
                    $(abspath tb/rv32i_tb_top.sv)
-SIM_BUILD       := sim_build/i$(IMEM_SYNC)d$(DMEM_SYNC)
+CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)
 EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -Wno-fatal -Wno-lint -Wno-style
+EXTRA_ARGS      += $(VFLAGS)
+ifeq ($(VCOV),1)
+# line + toggle, and the branch points --coverage-line adds. Verilator 5.020 always
+# writes ./coverage.dat, so run and cov-regress move it to build/cov/<cfg>.dat, and
+# cov-report merges whatever is there. Unpacked arrays (the memories, reg_list) get
+# no toggle points in this Verilator.
+SIM_BUILD       := sim_build/cov_$(CFG)
+EXTRA_ARGS      += --coverage-line --coverage-toggle --coverage-underscore
+else
+SIM_BUILD       := sim_build/$(CFG)
+endif
 ifeq ($(WAVES),1)
 EXTRA_ARGS      += --trace-fst --trace-structs
 endif
 export PYTHONPATH := $(abspath tests):$(abspath tb):$(PYTHONPATH)
-COCOTB_RESULTS_FILE := build/results_i$(IMEM_SYNC)d$(DMEM_SYNC).xml
+COCOTB_RESULTS_FILE := build/results_$(CFG).xml
 
-.DEFAULT_GOAL := all
-all: fw
-	@mkdir -p build
+# not "all": cocotb's Makefile.sim already has an all: sim rule, and adding a
+# recipe to it ran the whole simulation twice
+.DEFAULT_GOAL := run
+run: fw
+	@mkdir -p build/cov
 	$(MAKE) sim
+ifeq ($(VCOV),1)
+	mv -f coverage.dat build/cov/$(CFG).dat
+endif
 
 fw:
 	$(MAKE) -C $(REPO) fw
@@ -42,6 +62,19 @@ regress: fw
 		$(MAKE) --no-print-directory sim IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
 	done
 
+cov-regress: fw
+	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov
+	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
+		$(MAKE) --no-print-directory sim VCOV=1 IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		mv -f coverage.dat build/cov/i$$1d$$2.dat; \
+	done
+	$(MAKE) --no-print-directory cov-report
+
+cov-report:
+	python3 scripts/cov_report.py --waivers coverage_waivers.txt --json build/cov/code_coverage.json \
+		--holes build/cov/*.dat
+	python3 scripts/func_report.py --json build/cov/func_coverage.json build/coverage_*.json
+
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: all fw regress
+.PHONY: run fw regress cov-regress cov-report

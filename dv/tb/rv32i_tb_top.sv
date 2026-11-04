@@ -34,7 +34,11 @@ module rv32i_tb_top #(
     output logic        tr_st_we,
     output logic [31:0] tr_st_addr,
     output logic [31:0] tr_st_data,
-    output logic [2:0]  tr_st_funct3
+    output logic [2:0]  tr_st_funct3,
+    output logic [3:0]  tr_valid,        // IF/ID, ID/EX, EX/MEM, MEM/WB valid bits
+
+    // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
+    output logic [63:0] cov_ev
 );
 
     rv32i_core #(
@@ -64,5 +68,74 @@ module rv32i_tb_top #(
     assign tr_st_addr   = u_core.dp.ex_mem_q.ex_result;
     assign tr_st_data   = u_core.dp.ex_mem_q.store_data;
     assign tr_st_funct3 = u_core.dp.ex_mem_q.funct3;
+    assign tr_valid     = {u_core.dp.mem_wb_q.valid, u_core.dp.ex_mem_q.valid,
+                           u_core.dp.id_ex_q.valid, u_core.dp.if_id_q.valid};
+
+    // ------------------------------------------------------------ coverage events
+    // Everything here is what the RTL did this cycle, read off the real control signals,
+    // so a forwarding or stall bin is only hit when the mux or the stall actually fired.
+    wire        ex_v    = u_core.dp.id_ex_q.valid;
+    wire        ex_br   = ex_v && u_core.dp.id_ex_q.Branch;
+    wire        ex_jalr = ex_v && u_core.dp.id_ex_q.Jump && u_core.dp.id_ex_q.JumpSrc;
+    wire        ex_jal  = ex_v && u_core.dp.id_ex_q.Jump && !u_core.dp.id_ex_q.JumpSrc;
+    wire        ex_st   = ex_v && u_core.dp.id_ex_q.MemWrite;
+    wire        ex_ld   = ex_v && u_core.dp.id_ex_q.MemRead;
+    // R/I-type ALU ops: write back the ALU, with rs1 (not pc) on port A
+    wire        ex_alu  = ex_v && u_core.dp.id_ex_q.RegWrite && u_core.dp.id_ex_q.WBSel == 2'b00 &&
+                          !u_core.dp.id_ex_q.ALUSrcA;
+    wire        ex_rr   = ex_alu && !u_core.dp.id_ex_q.ALUSrcB;
+    wire [1:0]  fa      = u_core.dp.fwd_a;
+    wire [1:0]  fb      = u_core.dp.fwd_b;
+    wire [4:0]  ex_rs1  = u_core.dp.id_ex_q.rs1;
+    wire [4:0]  ex_rs2  = u_core.dp.id_ex_q.rs2;
+    wire        m_we    = u_core.dp.ex_mem_q.RegWrite;
+    wire [4:0]  m_rd    = u_core.dp.ex_mem_q.rd;
+    wire        w_we    = u_core.dp.mem_wb_q.RegWrite;
+    wire [4:0]  w_rd    = u_core.dp.mem_wb_q.rd;
+    wire        ex_a    = ex_alu || ex_br || ex_st || ex_ld || ex_jalr;   // really reads rs1
+    wire        ex_b    = ex_rr || ex_br || ex_st;                        // really reads rs2
+    wire        id_v    = u_core.dp.if_id_q.valid;
+    wire        lu      = u_core.dp.load_use;
+    wire        redir   = u_core.dp.redirect_taken;
+    wire        hz_ex1  = u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd != 0 &&
+                          u_core.dp.uses_rs1 && u_core.dp.id_ex_q.rd == u_core.dp.id_rs1;
+    wire        hz_ex2  = u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd != 0 &&
+                          u_core.dp.uses_rs2 && u_core.dp.id_ex_q.rd == u_core.dp.id_rs2;
+    wire        hz_m1   = DMEM_SYNC && u_core.dp.ex_mem_q.MemRead && u_core.dp.ex_mem_q.rd != 0 &&
+                          u_core.dp.uses_rs1 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs1;
+    wire        hz_m2   = DMEM_SYNC && u_core.dp.ex_mem_q.MemRead && u_core.dp.ex_mem_q.rd != 0 &&
+                          u_core.dp.uses_rs2 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs2;
+    logic       lu_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) lu_q <= 1'b0; else lu_q <= lu;
+
+    assign cov_ev = {
+        30'd0,
+        // stall:ld_x0 - load to x0 in EX, ID reads x0: must not stall
+        lu && u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd == 0 &&
+            ((u_core.dp.uses_rs1 && u_core.dp.id_rs1 == 0) || (u_core.dp.uses_rs2 && u_core.dp.id_rs2 == 0)) &&
+            !hz_ex1 && !hz_ex2 && !hz_m1 && !hz_m2,
+        (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && u_core.dp.mem_wb_q.WBSel == 2'b01,  // fwd_wb:load
+        redir && id_v,                                               // redirect:kills_id
+        redir && ex_jalr, redir && ex_jal, redir && ex_br,
+        lu && redir,                                                 // stall:with_redirect
+        lu && lu_q,                                                  // stall:two_cycles
+        hz_m2, hz_m1, hz_ex2, hz_ex1,
+        // register file write-first bypass into ID
+        id_v && u_core.dp.uses_rs2 && w_we && w_rd != 0 && w_rd == u_core.dp.id_rs2,
+        id_v && u_core.dp.uses_rs1 && w_we && w_rd != 0 && w_rd == u_core.dp.id_rs1,
+        // an x0 write where a forward would otherwise match
+        w_we && w_rd == 0 && ((ex_a && ex_rs1 == 0) || (ex_b && ex_rs2 == 0)),
+        m_we && m_rd == 0 && ((ex_a && ex_rs1 == 0) || (ex_b && ex_rs2 == 0)),
+        // both stages hold the register: the forward must take EX/MEM
+        ex_b && m_we && w_we && m_rd != 0 && m_rd == w_rd && m_rd == ex_rs2,
+        ex_a && m_we && w_we && m_rd != 0 && m_rd == w_rd && m_rd == ex_rs1,
+        fb == 2'b10 && ex_st, fb == 2'b10 && ex_br, fb == 2'b10 && ex_rr,
+        fb == 2'b01 && ex_st, fb == 2'b01 && ex_br, fb == 2'b01 && ex_rr,
+        fa == 2'b10 && ex_jalr, fa == 2'b10 && ex_ld, fa == 2'b10 && ex_st, fa == 2'b10 && ex_br,
+        fa == 2'b10 && ex_alu,
+        fa == 2'b01 && ex_jalr, fa == 2'b01 && ex_ld, fa == 2'b01 && ex_st, fa == 2'b01 && ex_br,
+        fa == 2'b01 && ex_alu
+    };
 
 endmodule

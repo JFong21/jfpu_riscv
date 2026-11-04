@@ -1,0 +1,110 @@
+# Coverage status, rv32i_core
+
+Measured with `make -C dv cov-regress` (defaults: the 22-program firmware suite,
+50 random programs and 20 reset scenarios per memory config, all four configs),
+Verilator 5.020, cocotb 1.9.2. "Before" is the testbench as it was at `ac740f8`:
+its firmware suite plus its 50 random programs per config, measured with the same
+instruments.
+
+## Functional coverage
+
+The old model had 57 bins and reported 100%. Scored against the new model, the
+old stimulus reaches 83.0%.
+
+| group | what's in it | before | after |
+|---|---|---:|---:|
+| op | all 37 RV32I instructions + fence/ecall/ebreak | 37/40 | 40/40 |
+| insn | per-instruction corners: operand/immediate classes, x0 and rd==rs1, overflow/carry, sign splits, branch direction, every width at every offset in RAM, alias and IO | 485/557 | 557/557 |
+| raw | producer x consumer x distance 1-3, priority, dual-operand, x0 producer, IO-load consumers | 105/152 | 152/152 |
+| rd / rs1 / rs2 | every register written, and read on each port | 72/95 | 95/95 |
+| pipe | RTL events: forwarding legs per consumer, bypass, each stall kind, stall + redirect, redirect kinds | 33/33 | 33/33 |
+| squash | the instruction class in each of a redirect's two flushed slots | 12/12 | 12/12 |
+| mem | store-to-load and store-to-store on the same word, distance 1-3 | 3/4 | 4/4 |
+| ctrl | back-to-back redirects, running at a high (aliased) PC, jumping back down | 1/3 | 3/3 |
+| wb | every read/write lane pattern, back-to-back request pairs | 15/18 | 18/18 |
+| reset | reset mid-program, during a Wishbone request, during its ack, during a stall, during a redirect; registers cleared | 1/6 | 6/6 |
+| **total** | | **764/920 (83.0%)** | **920/920 (100%)** |
+
+The configs score separately too (the LATE_LOAD stall bins only exist with
+`DMEM_SYNC=1`, the WB load forward only with `DMEM_SYNC=0`), and each one is at 100%.
+
+## Code coverage (Verilator line / branch / toggle, rtl/ only)
+
+| | before | after | after, with waivers |
+|---|---:|---:|---:|
+| line | 77/95 (81.1%) | 79/95 (83.2%) | 79/79 (100%) |
+| branch | 26/28 (92.9%) | 26/28 (92.9%) | 26/26 (100%) |
+| toggle | 3528/4156 (84.9%) | 4096/4156 (98.6%) | 4096/4096 (100%) |
+
+Most of the toggle gain is the PC and everything that carries it: `pc_reg` went
+from 33% to 100%, `pc_mux` from 55%, the IF/ID and ID/EX `pc`/`pc_plus_4` fields
+from 56% and 78%. The old programs never ran above 0x800, so PC bits 11-31 never
+moved. The generator now runs stretches of code at aliased high addresses and puts
+code above 0x800.
+
+### Waivers
+
+`coverage_waivers.txt` lists 78 points, each with a reason. In groups:
+
+- **58 toggle points, PC and Wishbone address bits [1:0].** RV32I without C keeps
+  every PC a multiple of 4, and `wb_adr_o` is `{addr[31:2], 2'b00}`. These are
+  constant by construction.
+- **2 toggle points, `wb_stall_i`.** The core ignores it (no MEM-stage stall).
+- **4 unreachable branches/lines.** Two `default` arms of fully populated 3-bit
+  cases, the `else` of `rv32i_pipe_id_ex`'s enable (tied to 1), and the
+  `$readmemh` branch (this testbench loads memories by backdoor; the C++ firmware
+  bench uses the hex path).
+- **14 line points in `rv32i_pkg.sv`** (`store_lanes`, `store_align`,
+  `load_extend`). These functions return from inside a `case`. Verilator 5.020
+  registers a point for each case item but emits no counter increment for it, so
+  they read 0 though the code runs every cycle. The functional model covers the same
+  cases directly: every load and store width at all four byte offsets, in RAM and on
+  the bus, the sign- and zero-extend value bins, and all 14 lane patterns on the
+  Wishbone `sel`.
+
+## Does it find more bugs?
+
+Fourteen hand-made RTL mutants, one at a time, `IMEM_SYNC=0 DMEM_SYNC=0` unless
+noted, with 50 random programs each:
+
+| mutant | old testbench | new testbench |
+|---|---|---|
+| forwarding checks MEM/WB before EX/MEM | caught (`alu_imm`) | caught |
+| ID/EX flush leaves `MemWrite` set | caught (`alu_imm`) | caught |
+| jalr target keeps bit 0 | caught (`jump`) | caught |
+| x0 check removed from the EX/MEM forward on rs2 | caught (`mmio`) | caught |
+| load-use stall ignores rs2 | caught (`fwd_positions`) | caught |
+| LATE_LOAD stall ignores rs2 (`DMEM_SYNC=1`) | caught (`array`) | caught |
+| IO byte loads use the wrong lane at odd offsets | caught (`mmio`) | caught |
+| register-file bypass removed on rs2 | caught (`alu_imm`) | caught |
+| `sll` shifts by `rs2[5:0]` | caught (`alu_reg`) | caught |
+| `bgeu` not taken on equal | caught (`alu_imm`) | caught |
+| PC register only 12 bits wide | **missed** | caught (`rand_1`) |
+| IO decode looks at `addr[28]` only | **missed** | caught (`rand_2`) |
+| dbus `io_pending` not cleared by reset | **missed** | caught (`reset_during_wb_ack_0`) |
+| IF/ID enable ignores the redirect during a stall (`DMEM_SYNC=1`, and `IMEM_SYNC=1 DMEM_SYNC=1`) | passes | passes |
+
+The firmware suite already catches most single bugs in the core. The new
+testbench catches all of those and three more, one for each area the old
+stimulus never reached: high PCs, the address decode outside the 4 KiB map, and
+reset with a bus cycle open. The last mutant is equivalent: during a stall with a
+redirect, the flush has already cleared IF/ID's valid bit and the PC still takes
+the target, so holding IF/ID's payload changes nothing visible.
+
+## What can't be closed yet
+
+These need RTL features before there is anything to cover:
+
+- **Memory wait states and backpressure.** The core has no MEM-stage stall, so a
+  slave must ack on the next cycle; `wb_stall_i` is ignored and a late ack reads
+  back as 0. Once the stall exists, the slave can insert random wait states and
+  stall cycles, and bins for them go into `fcov.py`.
+- **Exceptions and traps:** illegal instructions, misaligned fetches, misaligned
+  loads/stores, ecall/ebreak. The core has none. Misaligned data accesses are
+  generated today and checked against the core's defined behaviour (low address
+  bits dropped); reserved encodings are not generated, since the ISS can't say
+  what the core should do with them.
+- **Interrupts and CSRs.** Not in the core.
+- **Toggle coverage inside the memories and the register file.** Verilator 5.020
+  doesn't instrument unpacked arrays. The `rd:`/`rs1:`/`rs2:` bins cover each
+  register being written and read.

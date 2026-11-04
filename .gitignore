@@ -41,3 +41,4 @@ build/
 dv/sim_build/
 __pycache__/
 results*.xml
+dv/coverage.dat

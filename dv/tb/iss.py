@@ -75,9 +75,12 @@ class RV32I:
             if lanes >> i & 1:
                 self.ram[a + i] = (data >> (8 * i)) & 0xFF
 
-    def fetch(self):
-        a = self.pc & (RAM_BYTES - 1)
+    def peek(self, addr):
+        a = addr & (RAM_BYTES - 1) & ~3
         return int.from_bytes(self.ram[a : a + 4], "little")
+
+    def fetch(self):
+        return self.peek(self.pc)
 
     # execute ------------------------------------------------------------
     def step(self):

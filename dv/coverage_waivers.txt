@@ -1,0 +1,50 @@
+# Code-coverage waivers for rv32i_core, read by scripts/cov_report.py.
+# Each line takes one set of points out of the denominator; the report still lists them.
+# Format: <file>:<line|*> <page> <comment-regex>  # why
+#
+# --- structurally constant bits -----------------------------------------------------
+# RV32I without C: every PC is a multiple of 4, so pc[1:0] and everything derived from
+# it is tied to 0. A jump to pc[1]=1 is an instruction-address-misaligned exception in
+# the spec; the core has no traps yet, so the generator never makes one.
+rv32i_datapath.sv:*     v_toggle  (^|\.)(pc|pc_next|pc_plus_4|imem_addr)\[[01]\]$     # PC is word aligned
+rv32i_pc_reg.sv:*       v_toggle  ^(pc|pc_next)\[[01]\]$                               # PC is word aligned
+rv32i_pc_mux.sv:*       v_toggle  ^(pc_plus_4|pc_next)\[[01]\]$                        # PC is word aligned
+rv32i_target_adder.sv:* v_toggle  ^pc\[[01]\]$                                         # PC is word aligned
+rv32i_pipe_if_id.sv:*   v_toggle  ^[dq]\.(pc|pc_plus_4)\[[01]\]$                       # PC is word aligned
+rv32i_pipe_id_ex.sv:*   v_toggle  ^[dq]\.(pc|pc_plus_4)\[[01]\]$                       # PC is word aligned
+rv32i_instr_mem.sv:*    v_toggle  ^addr\[[01]\]$                                       # PC is word aligned
+rv32i_core.sv:*         v_toggle  ^imem_addr\[[01]\]$                                  # PC is word aligned
+rv32i_core.sv:*         v_toggle  ^wb_adr_o\[[01]\]$                                   # Wishbone address is a word address, {addr[31:2], 2'b00}
+rv32i_dbus.sv:*         v_toggle  ^wb_adr_o\[[01]\]$                                   # Wishbone address is a word address, {addr[31:2], 2'b00}
+#
+# --- unsupported input ----------------------------------------------------------------
+rv32i_core.sv:*         v_toggle  ^wb_stall_i$                                         # no MEM-stage stall yet: the core ignores stall_i (README "Not covered yet")
+rv32i_dbus.sv:*         v_toggle  ^wb_stall_i$                                         # no MEM-stage stall yet: the core ignores stall_i
+#
+# --- unreachable code -----------------------------------------------------------------
+rv32i_control_unit.sv:55  v_line  case        # R-type funct3 default: the case already lists all 8 values
+rv32i_control_unit.sv:72  v_line  case        # I-type funct3 default: the case already lists all 8 values
+rv32i_pipe_id_ex.sv:29    v_branch else       # en is tied to 1'b1 in rv32i_datapath
+rv32i_base_mem.sv:15      v_branch if         # $readmemh path: this testbench loads both memories by backdoor with HEXFILE=""; tb/tb_firmware.cpp runs the hex path
+#
+# --- Verilator 5.020 drops the counters --------------------------------------------------
+# store_lanes, store_align and load_extend return from inside a case. Verilator registers
+# a line point for each case item but generates no increment for it (grep __Vcoverage in
+# sim_build/cov_*/), so they read 0 however often they run, and they run every cycle.
+# The functional model covers the same cases directly: <op>:off0..3 and <op>:io_off0..3
+# for every load and store width, the sign/zero-extend value bins, and the 14
+# wb:*_sel_* lane bins.
+rv32i_pkg.sv:95   v_line  case   # store_lanes sb: no counter (sb:off0..3, wb:wr_sel_0001..1000)
+rv32i_pkg.sv:96   v_line  case   # store_lanes sh: no counter (sh:off0..3, wb:wr_sel_0011/1100)
+rv32i_pkg.sv:97   v_line  case   # store_lanes sw: no counter (sw:off0..3, wb:wr_sel_1111)
+rv32i_pkg.sv:98   v_line  case   # store_lanes default: no counter
+rv32i_pkg.sv:118  v_line  case   # store_align sb: no counter (sb:off0..3)
+rv32i_pkg.sv:119  v_line  case   # store_align sh: no counter (sh:off0..3)
+rv32i_pkg.sv:120  v_line  case   # store_align sw: no counter (sw:off0..3)
+rv32i_pkg.sv:121  v_line  case   # store_align default: no counter
+rv32i_pkg.sv:133  v_line  case   # load_extend lb: no counter (lb:off0..3, lb:val_neg/pos)
+rv32i_pkg.sv:134  v_line  case   # load_extend lh: no counter (lh:off0..3, lh:val_neg/pos)
+rv32i_pkg.sv:135  v_line  case   # load_extend lw: no counter (lw:off0..3)
+rv32i_pkg.sv:136  v_line  case   # load_extend lbu: no counter (lbu:off0..3, lbu:val_msb)
+rv32i_pkg.sv:137  v_line  case   # load_extend lhu: no counter (lhu:off0..3, lhu:val_msb)
+rv32i_pkg.sv:138  v_line  case   # load_extend default: no counter (non-loads in MEM hit it every cycle)
