@@ -1,8 +1,12 @@
 // input space is small enough to go fully exhaustive
 // the one worth staring at is load_use and redirect_taken together - the redirect has to
 // win on pc_en, or the pipe sits on a PC nothing will ever fetch
+//
+// argv[2] says what LATE_LOAD the module was built with ("0"/"1", default "0"). With 1, a
+// load in MEM stalls its consumer in ID too, and the MEM-side inputs get their own sweep.
 
 #include <cstdio>
+#include <cstdlib>
 #include <verilated.h>
 #include <verilated_vcd_c.h>
 #include "Vrv32i_hazard_unit.h"
@@ -10,10 +14,13 @@
 static int pass_count = 0;
 static int fail_count = 0;
 static vluint64_t sim_time = 0;
+static bool late_load = false;
 
 struct Inputs {
     uint32_t id_rs1, id_rs2, ex_rd;
     bool uses_rs1, uses_rs2, mem_read, redirect;
+    uint32_t mem_rd = 0;
+    bool mem_mem_read = false;
 };
 
 struct Outputs {
@@ -24,7 +31,11 @@ struct Outputs {
 static Outputs model(const Inputs& in) {
     bool hit_rs1  = in.uses_rs1 && in.ex_rd == in.id_rs1;
     bool hit_rs2  = in.uses_rs2 && in.ex_rd == in.id_rs2;
-    bool load_use = in.mem_read && in.ex_rd != 0 && (hit_rs1 || hit_rs2);
+    bool ex_hit   = in.mem_read && in.ex_rd != 0 && (hit_rs1 || hit_rs2);
+    bool mhit_rs1 = in.uses_rs1 && in.mem_rd == in.id_rs1;
+    bool mhit_rs2 = in.uses_rs2 && in.mem_rd == in.id_rs2;
+    bool mem_hit  = late_load && in.mem_mem_read && in.mem_rd != 0 && (mhit_rs1 || mhit_rs2);
+    bool load_use = ex_hit || mem_hit;
     bool hold     = load_use && !in.redirect;
     return { !hold, !hold, in.redirect, in.redirect || load_use, load_use };
 }
@@ -37,6 +48,8 @@ static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
     dut->ex_MemRead     = in.mem_read;
     dut->ex_rd          = in.ex_rd;
     dut->redirect_taken = in.redirect;
+    dut->mem_MemRead    = in.mem_mem_read;
+    dut->mem_rd         = in.mem_rd;
     dut->eval();
 }
 
@@ -78,6 +91,7 @@ int main(int argc, char** argv) {
     Verilated::traceEverOn(true);
 
     const char* vcd_path = (argc > 1) ? argv[1] : "waves/rv32i_hazard_unit.vcd";
+    late_load = (argc > 2) && (std::strtol(argv[2], nullptr, 10) != 0);
 
     Vrv32i_hazard_unit* dut = new Vrv32i_hazard_unit;
     VerilatedVcdC* tfp = new VerilatedVcdC;
@@ -102,6 +116,22 @@ int main(int argc, char** argv) {
         Inputs in = {rs1, rs2, rd, (bool)u1, (bool)u2, (bool)mr, (bool)rt};
         drive(dut, in);
         check(dut, model(in), "sweep", &reported);
+    }
+
+    // the MEM-side compare, with the EX side both quiet and hitting. LATE_LOAD=0 must ignore it
+    for (uint32_t rs1 = 0; rs1 < 32; rs1++)
+    for (uint32_t rs2 = 0; rs2 < 32; rs2++)
+    for (uint32_t mrd = 0; mrd < 32; mrd++)
+    for (int u1 = 0; u1 < 2; u1++)
+    for (int u2 = 0; u2 < 2; u2++)
+    for (int mmr = 0; mmr < 2; mmr++)
+    for (int ex = 0; ex < 2; ex++)
+    for (int rt = 0; rt < 2; rt++) {
+        Inputs in = {rs1, rs2, ex ? rs1 : 0u, (bool)u1, (bool)u2, (bool)ex, (bool)rt};
+        in.mem_rd = mrd;
+        in.mem_mem_read = mmr;
+        drive(dut, in);
+        check(dut, model(in), "mem sweep", &reported);
     }
 
     delete tfp;

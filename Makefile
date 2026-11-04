@@ -147,6 +147,7 @@ test:
 	run "rv32i_base_mem sync" base_mem_sync sim MODULE=rv32i_base_mem PARAMS=-GSYNCHRONOUS=1 SIM_ARGS=1 VARIANT=_sync; \
 	run "rv32i_data_mem sync" data_mem_sync sim MODULE=rv32i_data_mem PARAMS=-GSYNCHRONOUS=1 SIM_ARGS=1 VARIANT=_sync; \
 	run "rv32i_dbus sync"     dbus_sync     sim MODULE=rv32i_dbus     PARAMS=-GDMEM_SYNC=1   SIM_ARGS=1 VARIANT=_sync; \
+	run "rv32i_hazard_unit late" hazard_late sim MODULE=rv32i_hazard_unit PARAMS=-GLATE_LOAD=1 SIM_ARGS=1 VARIANT=_late; \
 	for c in $(MEM_CFGS); do \
 		i=$${c%?}; d=$${c#?}; cfg=i$${i}d$$d; \
 		echo; echo "IMEM_SYNC=$$i DMEM_SYNC=$$d"; \

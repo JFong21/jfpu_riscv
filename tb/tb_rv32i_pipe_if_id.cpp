@@ -1,4 +1,9 @@
-// IF/ID register tb - the one boundary whose bubble isn't just zeros
+// IF/ID register tb
+//
+// the flush clears valid and nothing else. pc, pc_plus_4 and instr ride through it,
+// because rv32i_datapath reads none of them when valid is low - that keeps
+// redirect_taken off 96 flops. Reset is still a full nop payload, so a fresh core
+// starts on something that reads as addi x0,x0,0 in the waves.
 
 #include <cstdio>
 #include <verilated.h>
@@ -8,6 +13,7 @@
 
 typedef Payload<97> IfId;   // pc, pc_plus_4, instr, valid
 
+static const int kValidLsb = 0;
 static const int kInstrLsb = 1;
 
 static int pass_count = 0;
@@ -24,10 +30,18 @@ static void check(bool ok, const char* name) {
     else { fail_count++; printf("FAIL [%s]\n", name); }
 }
 
+// the reset payload: an explicit nop with valid low
 static IfId bubble() {
     IfId b;
     b.place(kInstrLsb, 32, 0x00000013);
     return b;
+}
+
+// what a flush should leave behind: p with valid low, everything else untouched
+static IfId killed(const IfId& p) {
+    IfId k = p;
+    k.place(kValidLsb, 1, 0);
+    return k;
 }
 
 int main(int argc, char** argv) {
@@ -64,18 +78,22 @@ int main(int argc, char** argv) {
     tick(dut, tfp);
     check(p.matches(dut->q), "en=0 holds the previous payload");
 
+    // en=1 and flush together: d still lands, but it lands dead
     dut->en = 1; dut->flush = 1;
     tick(dut, tfp);
-    check(nop.matches(dut->q), "flush injects a nop even with en=1");
+    check(killed(next).matches(dut->q), "flush clears valid, d rides through");
 
-    dut->en = 0; dut->flush = 1;
-    next.store(dut->d);
+    // en=0 and flush together: nothing new lands, valid stays down
+    IfId third;
+    third.randomize(rng);
+    third.store(dut->d);
+    dut->en = 0;
     tick(dut, tfp);
-    check(nop.matches(dut->q), "flush outranks en=0");
+    check(killed(next).matches(dut->q), "flush outranks en=0 without disturbing the payload");
 
     dut->en = 1; dut->flush = 0;
     tick(dut, tfp);
-    check(next.matches(dut->q), "normal capture resumes after a flush");
+    check(third.matches(dut->q), "normal capture resumes after a flush");
 
     // async assert: no clock edge involved
     dut->rst_n = 0;

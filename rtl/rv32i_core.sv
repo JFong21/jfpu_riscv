@@ -83,7 +83,7 @@ module rv32i_core #(
         .wb_stall_i (wb_stall_i)
     );
 
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC)) dp (
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),

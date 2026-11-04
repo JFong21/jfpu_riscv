@@ -3,7 +3,8 @@
 // data reads always come back in WB, see rv32i_dbus
 
 module rv32i_datapath import rv32i_pkg::*; #(
-    parameter IMEM_SYNC = 0
+    parameter IMEM_SYNC = 0,
+    parameter DMEM_SYNC = 0     // only changes the hazard rules, see rv32i_hazard_unit LATE_LOAD
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -66,7 +67,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
         end else begin : g_imem_async
             assign imem_addr = pc;
-            assign id_instr  = if_id_q.instr;
+
+            // same valid gate as the sync side: the flush leaves instr alone, so this
+            // is what makes a killed instruction inert here
+            assign id_instr  = if_id_q.valid ? if_id_q.instr : 32'h00000013;
         end
     endgenerate
 
@@ -167,13 +171,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
         valid:     if_id_q.valid
     };
 
-    rv32i_hazard_unit  u_hazard_unit (
+    rv32i_hazard_unit #(.LATE_LOAD(DMEM_SYNC)) u_hazard_unit (
         .id_rs1          (id_rs1          ),
         .id_rs2          (id_rs2          ),
         .id_uses_rs1     (uses_rs1        ),
         .id_uses_rs2     (uses_rs2        ),
         .ex_MemRead      (id_ex_q.MemRead ),
         .ex_rd           (id_ex_q.rd      ),
+        .mem_MemRead     (ex_mem_q.MemRead),
+        .mem_rd          (ex_mem_q.rd     ),
         .redirect_taken  (redirect_taken  ),
         .pc_en           (pc_en           ),
         .if_id_en        (if_id_en        ),
@@ -208,15 +214,22 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .fwd_b         (fwd_b            )
     );
 
+    // what WB forwards. With DMEM_SYNC the hazard unit never lets a load's consumer
+    // into EX while that load sits in WB, so WB only ever forwards a non-load. Its value
+    // is ex_result, and taking that rather than wb_data keeps the block RAM's read off
+    // the EX paths altogether
+    logic [31:0] wb_fwd;
+    assign wb_fwd = DMEM_SYNC ? mem_wb_q.ex_result : wb_data;
+
     always_comb begin
         case (fwd_a)
             2'b01:   op_a = ex_mem_q.ex_result;
-            2'b10:   op_a = wb_data;
+            2'b10:   op_a = wb_fwd;
             default: op_a = id_ex_q.rs1_val;
         endcase
         case (fwd_b)
             2'b01:   op_b = ex_mem_q.ex_result;
-            2'b10:   op_b = wb_data;
+            2'b10:   op_b = wb_fwd;
             default: op_b = id_ex_q.rs2_val;
         endcase
     end

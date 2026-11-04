@@ -5,6 +5,15 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- closes 100 MHz post-route on the Artix-7 100T (see the PR for the per-config numbers).
+  The IF/ID and ID/EX flushes only clear the control bits, so `redirect_taken`
+  stays off the payload flops. With `DMEM_SYNC=1` a load's data is no longer
+  forwarded from WB: its consumer stalls in ID until the register file's write-first
+  bypass can supply it. That's one extra bubble for a consumer one or two behind a load
+  (+1% cycles on the firmware suite, +3% on load-heavy random code)
+- `scripts/ooc_impl.tcl` places and routes an OOC checkpoint, and `IMPL=1 scripts/ooc_sweep.sh`
+  runs it for all four configs
+- `dv/`: cocotb + pyuvm testbench with an ISS scoreboard and constrained-random programs
 - the in-repo Nexys A7 demo is gone. board designs are separate projects that add
   this repo as a submodule, which is what `docs/integration.md` describes - keeping
   a second copy of gpio/xdc here only made the two drift
