@@ -1,24 +1,40 @@
-"""Constrained-random RV32I program generator.
+"""Constrained-random RV32I program generator, steered at fcov's bins.
 
-The register pool is kept small (x1..x12) so producers and consumers collide a lot,
-which is where a forwarding/stall bug would show up. Control flow only goes
-forward, apart from bounded counted loops, so every program terminates. The end
-stores 1 to tohost.
+Memory layout (rand.ld):
+    0x000..0xBFF  code, plus small never-executed data islands behind a `j`
+    0xC00..0xEFF  data window, preloaded with random words, base in x30
+    0xF00..0xF7F  literal pool: code and data pointers for the load-as-producer cases
+    0xFF8         tohost
 
-Reserved registers:
-    x28  scratch for the tohost write
+Reserved registers (random code reads them, never writes them):
+    x27  the data window seen through an aliased address (random high bits, not IO)
+    x28  scratch: loop constants and the tohost write
     x29  loop counter
-    x30  data window base 0x800, never written by random code
+    x30  data window base 0xC00
     x31  IO base 0x1000_0000
+
+Each program draws its own pool of working registers from x1..x26, so over a run every
+register gets written and read on both ports, while one program still has few enough
+registers that producers and consumers collide. Control flow goes forward except for
+bounded loops and short backward hops, so every program terminates.
+
+The menu leans on targeted items as well as plain random ones:
+    hazard()      one RAW pair, producer class x consumer class x distance 1..3, with the
+                  producer making a value the consumer can use (a data address for a
+                  load/store base, a code address for a jalr base)
+    corner_*()    loads interesting operand values right before the op that uses them
+    branch()      puts loads, stores, branches and writers in the two slots a redirect
+                  squashes, and sometimes reads the squashed writer's rd at the target
+    far_jump()    runs a stretch of code at an aliased high PC and comes back down
 """
 
 import os
 import random
 import subprocess
-import tempfile
 
-POOL = [f"x{i}" for i in range(1, 13)]
-DATA_BASE, DATA_BYTES = 0x800, 0x400
+DATA_BASE, DATA_BYTES = 0xC00, 0x300
+LIT_BASE, LIT_WORDS = 0xF00, 32
+TEXT_LIMIT = 0xC00
 
 ALU_RR = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
 ALU_RI = ["addi", "slti", "sltiu", "xori", "ori", "andi"]
@@ -27,33 +43,58 @@ BRANCH = ["beq", "bne", "blt", "bge", "bltu", "bgeu"]
 LOADS = [("lb", 1), ("lh", 2), ("lw", 4), ("lbu", 1), ("lhu", 2)]
 STORES = [("sb", 1), ("sh", 2), ("sw", 4)]
 
-INTERESTING = [0, 1, 2, 0x7FF, 0x800, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF,
-               0x0000FFFF, 0xFFFF0000, 0x55555555, 0xAAAAAAAA]
+INTERESTING = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 2, 0x7FF, 0x800, 0x0000FFFF,
+               0xFFFF0000, 0x55555555, 0xAAAAAAAA, 0x80000001, 0xFFFFFFFE, 31, 32, 33]
+CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF]
+
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr"]
+CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
+             "jalr_base"]
+
+RESERVED_READ = ["x27", "x28", "x29", "x30", "x31"]
+
+
+class TextOverflow(Exception):
+    pass
 
 
 class Gen:
-    def __init__(self, seed, length=200):
+    def __init__(self, seed, length=300):
         self.r = random.Random(seed)
         self.seed = seed
-        self.length = length
+        # one program in four is long enough to put code above 0x800, where the
+        # instruction memory's top address bit finally toggles
+        self.length = length * 2 if self.r.random() < 0.25 else length
         self.lines = []
         self.label = 0
+        self.lits = []
+        cand = [f"x{i}" for i in range(1, 27)]
+        self.pool = self.r.sample(cand, self.r.randint(8, 14))
+        # aliased data base: low 12 bits are the window, the rest random but never IO
+        while True:
+            hi = self.r.getrandbits(20)
+            if hi >> 16 != 0x1 and hi:
+                break
+        self.alias = (hi << 12) | DATA_BASE
 
     # helpers --------------------------------------------------------------
-    def reg(self):
-        return self.r.choice(POOL)
+    def reg(self, avoid=()):
+        c = [p for p in self.pool if p not in avoid]
+        return self.r.choice(c)
 
-    def src(self):
-        # bias toward x0 now and then, and toward recently written registers
-        if self.r.random() < 0.05:
+    def src(self, avoid=()):
+        k = self.r.random()
+        if k < 0.05:
             return "x0"
-        return self.reg()
+        if k < 0.09:
+            return self.r.choice(RESERVED_READ)
+        return self.reg(avoid)
 
-    def dst(self):
-        return "x0" if self.r.random() < 0.03 else self.reg()
+    def dst(self, avoid=()):
+        return "x0" if self.r.random() < 0.03 else self.reg(avoid)
 
     def imm12(self):
-        if self.r.random() < 0.3:
+        if self.r.random() < 0.35:
             return self.r.choice([0, 1, -1, 2047, -2048, 0x555, -0x556])
         return self.r.randint(-2048, 2047)
 
@@ -64,48 +105,109 @@ class Gen:
     def emit(self, s):
         self.lines.append("    " + s)
 
-    # items ---------------------------------------------------------------
-    def alu(self):
-        k = self.r.random()
-        if k < 0.45:
-            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {self.src()}, {self.src()}")
-        elif k < 0.8:
-            self.emit(f"{self.r.choice(ALU_RI)} {self.dst()}, {self.src()}, {self.imm12()}")
-        elif k < 0.9:
-            self.emit(f"{self.r.choice(SHIFT_I)} {self.dst()}, {self.src()}, {self.r.randint(0, 31)}")
-        elif k < 0.95:
-            self.emit(f"lui {self.dst()}, {self.r.randint(0, 0xFFFFF)}")
-        else:
-            self.emit(f"auipc {self.dst()}, {self.r.randint(0, 0xFFFFF)}")
+    def place(self, lbl):
+        self.lines.append(f"{lbl}:")
 
-    def mem_off(self, size):
-        return self.r.randrange(0, DATA_BYTES, size)
+    def lit(self, expr):
+        """A literal pool word; returns its offset from x30."""
+        if expr in self.lits:
+            i = self.lits.index(expr)
+        elif len(self.lits) < LIT_WORDS:
+            self.lits.append(expr)
+            i = len(self.lits) - 1
+        else:
+            i = self.r.randrange(2)          # pool full: fall back to a data pointer
+        return LIT_BASE - DATA_BASE + 4 * i
+
+    def daddr(self, size=4, misalign=0.25):
+        """A data-window offset; sometimes not naturally aligned, which the core defines as
+        dropping the low address bits, same as the ISS."""
+        off = self.r.randrange(0, DATA_BYTES - 4, size)
+        if size > 1 and self.r.random() < misalign:
+            off += self.r.randrange(1, 4)
+        return off
+
+    def island(self):
+        """Two data words behind a jump, never executed. Returns the label."""
+        skip, isl = self.new_label(), self.new_label()
+        self.emit(f"j {skip}")
+        self.place(isl)
+        self.emit(f".word {self.r.getrandbits(32):#x}, {self.r.getrandbits(32):#x}")
+        self.place(skip)
+        return isl
+
+    # items ---------------------------------------------------------------
+    def alu(self, rd=None, avoid=()):
+        k = self.r.random()
+        rd = rd or self.dst(avoid)
+        if k < 0.45:
+            self.emit(f"{self.r.choice(ALU_RR)} {rd}, {self.src()}, {self.src()}")
+        elif k < 0.8:
+            self.emit(f"{self.r.choice(ALU_RI)} {rd}, {self.src()}, {self.imm12()}")
+        elif k < 0.9:
+            self.emit(f"{self.r.choice(SHIFT_I)} {rd}, {self.src()}, {self.r.choice([0, 1, 31, self.r.randint(0, 31)])}")
+        elif k < 0.95:
+            self.emit(f"lui {rd}, {self.r.choice([0, 0xFFFFF, 0x80000, self.r.randint(0, 0xFFFFF)])}")
+        else:
+            self.emit(f"auipc {rd}, {self.r.choice([0, 0xFFFFF, self.r.randint(0, 0xFFFFF)])}")
+
+    def filler(self, avoid):
+        """One instruction that writes none of `avoid`."""
+        self.emit(f"{self.r.choice(ALU_RR)} {self.dst(avoid)}, {self.src()}, {self.src()}")
+
+    def li(self, rd, v):
+        self.emit(f"li {rd}, {v & 0xFFFFFFFF:#x}")
 
     def load(self, rd=None):
         op, size = self.r.choice(LOADS)
-        self.emit(f"{op} {rd or self.dst()}, {self.mem_off(size)}(x30)")
+        base = "x27" if self.r.random() < 0.2 else "x30"
+        self.emit(f"{op} {rd or self.dst()}, {self.daddr(size)}({base})")
 
     def store(self):
         op, size = self.r.choice(STORES)
-        self.emit(f"{op} {self.src()}, {self.mem_off(size)}(x30)")
+        base = "x27" if self.r.random() < 0.2 else "x30"
+        self.emit(f"{op} {self.src()}, {self.daddr(size)}({base})")
+
+    def neg_off_mem(self):
+        # negative and positive immediates around a base inside the window
+        t = self.reg()
+        mid = DATA_BYTES // 2
+        self.emit(f"addi {t}, x30, {mid}")
+        off = self.r.randint(-mid + 4, mid - 8)
+        if self.r.random() < 0.5:
+            op, _ = self.r.choice(LOADS)
+            self.emit(f"{op} {self.dst()}, {off}({t})")
+        else:
+            op, _ = self.r.choice(STORES)
+            self.emit(f"{op} {self.src()}, {off}({t})")
 
     def load_use(self):
         rd = self.reg()
         self.load(rd)
-        # consumer straight after the load, maybe one later: exercises the bubble
         if self.r.random() < 0.3:
-            self.alu()
+            self.alu(avoid=(rd,))
         self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {rd}, {self.src()}")
+
+    def load_x0(self):
+        # a load into x0 must not stall a consumer of x0
+        op, size = self.r.choice(LOADS)
+        self.emit(f"{op} x0, {self.daddr(size)}(x30)")
+        self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, x0, {self.src()}")
 
     def store_load(self):
         op, size = self.r.choice(STORES)
-        off = self.mem_off(4)
-        self.emit(f"{op} {self.src()}, {off}(x30)")
-        lop = self.r.choice([l for l in LOADS if l[1] <= size] or LOADS)
-        self.emit(f"{lop[0]} {self.dst()}, {off}(x30)")
+        off = self.daddr(4, 0)
+        self.emit(f"{op} {self.src()}, {off + self.r.randrange(0, 4, size)}(x30)")
+        for _ in range(self.r.choice([0, 0, 1, 2])):
+            if self.r.random() < 0.3:
+                op2, size2 = self.r.choice(STORES)
+                self.emit(f"{op2} {self.src()}, {off + self.r.randrange(0, 4, size2)}(x30)")
+            else:
+                self.alu()
+        lop, lsize = self.r.choice(LOADS)
+        self.emit(f"{lop} {self.dst()}, {off + self.r.randrange(0, 4, lsize)}(x30)")
 
     def chain(self):
-        # back-to-back dependent ops: distance 1, 2, 3 forwarding
         r = self.reg()
         self.emit(f"addi {r}, {self.src()}, {self.imm12()}")
         for _ in range(self.r.randint(1, 4)):
@@ -113,57 +215,396 @@ class Gen:
             self.emit(f"{self.r.choice(ALU_RR)} {nxt}, {r}, {r if self.r.random() < 0.3 else self.src()}")
             r = nxt
 
+    def priority(self):
+        # the same reg written at distance 1 and 2 (or 2 and 3): the younger must win
+        r = self.reg()
+        self.alu(rd=r)
+        if self.r.random() < 0.5:
+            self.alu(rd=r)
+            port = self.r.random() < 0.5
+        else:
+            self.alu(rd=r)
+            self.alu(avoid=(r,))
+            port = self.r.random() < 0.5
+        o = self.src()
+        self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r if port else o}, {o if port else r}")
+
+    def two_producers(self):
+        a, b = self.reg(), None
+        b = self.reg(avoid=(a,))
+        self.alu(rd=a)
+        self.alu(rd=b)
+        if self.r.random() < 0.5:
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {a}, {b}")
+        else:
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {b}, {a}")
+        r = self.reg()
+        self.alu(rd=r)
+        self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r}, {r}")
+
+    def x0_producer(self):
+        self.emit(f"{self.r.choice(ALU_RR)} x0, {self.src()}, {self.src()}")
+        if self.r.random() < 0.5:
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, x0, {self.src()}")
+        else:
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {self.src()}, x0")
+
+    def corner_alu(self):
+        a, b = self.reg(), None
+        b = self.reg(avoid=(a,))
+        self.li(a, self.r.choice(CORNER + [self.r.getrandbits(32)]))
+        op = self.r.choice(ALU_RR)
+        if op in ("sll", "srl", "sra"):
+            self.li(b, self.r.choice([0, 1, 31, self.r.randint(2, 30), self.r.randint(32, 0xFFFFFFFF)]))
+        else:
+            self.li(b, self.r.choice(CORNER + [self.r.getrandbits(32), self.r.getrandbits(32) | 0x80000000]))
+        k = self.r.random()
+        rs1, rs2 = (a, b) if k < 0.6 else ((a, a) if k < 0.8 else ("x0", b))
+        rd = a if self.r.random() < 0.3 else self.dst()
+        if self.r.random() < 0.15:
+            rs2 = "x0"
+        self.emit(f"{op} {rd}, {rs1}, {rs2}")
+        if self.r.random() < 0.5:
+            op = self.r.choice(ALU_RI + SHIFT_I)
+            imm = self.r.choice([0, 1, 31, self.r.randint(2, 30)]) if op in SHIFT_I else self.imm12()
+            rs = self.r.choice([a, a, "x0"])
+            rd = rs if rs != "x0" and self.r.random() < 0.3 else self.dst()
+            self.emit(f"{op} {rd}, {rs}, {imm}")
+
+    def corner_branch(self):
+        a, b = self.reg(), None
+        b = self.reg(avoid=(a,))
+        va = self.r.choice(CORNER + [self.r.getrandbits(32)])
+        vb = self.r.choice(CORNER + [va, self.r.getrandbits(32)])
+        self.li(a, va)
+        self.li(b, vb)
+        lbl = self.new_label()
+        k = self.r.random()
+        rs1, rs2 = (a, b) if k < 0.7 else ((a, "x0") if k < 0.85 else ("x0", b))
+        self.emit(f"{self.r.choice(BRANCH)} {rs1}, {rs2}, {lbl}")
+        self.alu()
+        self.place(lbl)
+
+    def slot(self):
+        """One instruction for a redirect's shadow. Returns the rd it writes, if any."""
+        k = self.r.random()
+        if k < 0.3:
+            rd = self.reg()
+            self.alu(rd=rd)
+            return rd
+        if k < 0.5:
+            op, size = self.r.choice(LOADS)
+            rd = self.reg()
+            self.emit(f"{op} {rd}, {self.daddr(size)}(x30)")
+            return rd
+        if k < 0.7:
+            op, size = self.r.choice(STORES)
+            self.emit(f"{op} {self.src()}, {self.daddr(size)}(x30)")
+            return None
+        if k < 0.85:
+            self.emit(f"{self.r.choice(BRANCH)} {self.src()}, {self.src()}, {self.cur_end}")
+            return None
+        self.emit(f"jal {self.r.choice(['x0', self.reg()])}, {self.cur_end}")
+        return None
+
+    def shadow(self, end):
+        self.cur_end = end
+        w = self.slot()
+        if self.r.random() < 0.85:
+            self.slot()
+        for _ in range(self.r.randint(0, 2)):
+            self.alu()
+        return w
+
+    def target_reads(self, w):
+        if w and self.r.random() < 0.5:
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {w}, {self.src()}")
+
     def branch(self):
         lbl = self.new_label()
+        if self.r.random() < 0.15:
+            # load in MEM, the branch in EX, the load's consumer squashed in ID
+            r = self.reg()
+            self.load(r)
+            self.emit(f"{self.r.choice(BRANCH)} {self.src(avoid=(r,))}, {self.src(avoid=(r,))}, {lbl}")
+            self.emit(f"add {self.dst()}, {r}, {self.src()}")
+            self.place(lbl)
+            return
         self.emit(f"{self.r.choice(BRANCH)} {self.src()}, {self.src()}, {lbl}")
-        for _ in range(self.r.randint(0, 3)):
-            self.alu()
-        self.lines.append(f"{lbl}:")
+        if self.r.random() < 0.08:
+            self.place(lbl)           # target is the next instruction
+            return
+        w = self.shadow(lbl)
+        self.place(lbl)
+        self.target_reads(w)
+
+    def back_loop(self):
+        """Counted loop closed by a backward branch of a random kind."""
+        top = self.new_label()
+        n = self.r.randint(1, 4)
+        kind = self.r.choice(BRANCH)
+        self.emit(f"li x29, {n}")
+        self.emit("li x28, 1")
+        self.place(top)
+        for _ in range(self.r.randint(1, 3)):
+            self.r.choice([self.alu, self.alu, self.load, self.store])()
+        self.emit("addi x29, x29, -1")
+        if kind == "bne":
+            self.emit(f"bne x29, x0, {top}")
+        elif kind == "beq":
+            self.emit("sltiu x28, x29, 1")
+            self.emit(f"beq x28, x0, {top}")
+        elif kind == "blt":
+            self.emit(f"blt x0, x29, {top}")
+        elif kind == "bge":
+            self.emit(f"bge x29, x28, {top}")
+        elif kind == "bltu":
+            self.emit(f"bltu x0, x29, {top}")
+        else:
+            self.emit(f"bgeu x29, x28, {top}")
+
+    def back_jump(self):
+        a, b, c = self.new_label(), self.new_label(), self.new_label()
+        self.emit(f"j {b}")
+        self.place(a)
+        self.alu()
+        self.emit(f"j {c}")
+        self.place(b)
+        if self.r.random() < 0.5:
+            self.emit(f"jal {self.dst()}, {a}")
+        else:
+            t = self.reg()
+            self.emit(f"la {t}, {a}")
+            self.emit(f"jalr {self.dst()}, 0({t})")
+        self.alu()
+        self.place(c)
 
     def jal(self):
         lbl = self.new_label()
-        self.emit(f"jal {self.dst()}, {lbl}")
-        for _ in range(self.r.randint(0, 3)):
-            self.alu()
-        self.lines.append(f"{lbl}:")
+        self.emit(f"jal {self.r.choice(['x0', 'x1', self.reg()])}, {lbl}")
+        w = self.shadow(lbl)
+        self.place(lbl)
+        self.target_reads(w)
 
     def jalr(self):
         lbl = self.new_label()
         t = self.reg()
-        self.emit(f"la {t}, {lbl}")
-        rd = self.dst()
-        self.emit(f"jalr {rd}, 0({t})")
-        for _ in range(self.r.randint(0, 2)):
-            self.alu()
-        self.lines.append(f"{lbl}:")
+        k = self.r.random()
+        if k < 0.25:
+            self.emit(f"la {t}, {lbl}+1")            # odd target: bit 0 is dropped
+            imm = 0
+        elif k < 0.5:
+            self.emit(f"la {t}, {lbl}+8")
+            imm = -8
+        elif k < 0.7:
+            self.emit(f"la {t}, {lbl}-12")
+            imm = 12
+        else:
+            self.emit(f"la {t}, {lbl}")
+            imm = 0
+        rd = t if self.r.random() < 0.25 else self.r.choice(["x0", self.reg()])
+        self.emit(f"jalr {rd}, {imm}({t})")
+        w = self.shadow(lbl)
+        self.place(lbl)
+        self.target_reads(w)
 
-    def loop(self):
-        lbl = self.new_label()
-        self.emit(f"li x29, {self.r.randint(1, 4)}")
-        self.lines.append(f"{lbl}:")
-        for _ in range(self.r.randint(1, 3)):
-            self.r.choice([self.alu, self.alu, self.load, self.store])()
-        self.emit("addi x29, x29, -1")
-        self.emit(f"bnez x29, {lbl}")
+    def double_redirect(self):
+        # a jump whose target is a taken branch: two redirects back to back
+        a, b = self.new_label(), self.new_label()
+        self.emit(f"jal x0, {a}")
+        self.alu()
+        self.place(a)
+        self.emit(f"beq x0, x0, {b}")
+        self.alu()
+        self.place(b)
+
+    def far_jump(self):
+        """Run a stretch at an aliased high PC: same RAM, every PC bit toggles."""
+        up, down = self.new_label(), self.new_label()
+        hi = self.r.choice([0xFFFFF, 0x80000, 0x7FFFF, 0x55555, 0xAAAAA, self.r.getrandbits(20)])
+        t = self.reg()
+        self.emit(f"lw {t}, {self.lit(f'{up} + {hi << 12:#x}')}(x30)")
+        self.emit(f"jalr {self.r.choice(['x0', self.reg()])}, 0({t})")
+        self.alu()
+        self.place(up)
+        for _ in range(self.r.randint(2, 6)):
+            self.r.choice([self.alu, self.branch, self.load, self.store, self.jalr])()
+        t = self.reg()
+        self.emit(f"lw {t}, {self.lit(down)}(x30)")
+        self.emit(f"jalr x0, 0({t})")
+        self.alu()
+        self.place(down)
+
+    def io_off(self, size):
+        off = self.r.randrange(0, 64, size)
+        if size > 1 and self.r.random() < 0.5:
+            off = (off & ~3) | self.r.randrange(1, 4)     # not naturally aligned
+        return off
 
     def mmio(self):
-        off = self.r.randrange(0, 64, 4)
+        k = self.r.random()
+        base = "x31"
+        if k < 0.1:
+            # IO space but past the 16 registers: reads 0, writes vanish, on both sides
+            t = self.reg()
+            self.li(t, 0x10000000 | (self.r.getrandbits(24) << 4))
+            base = t
         if self.r.random() < 0.5:
-            self.emit(f"sw {self.src()}, {off}(x31)")
+            op, size = self.r.choice(STORES)
+            off = self.io_off(size)
+            self.emit(f"{op} {self.src()}, {off}({base})")
+            if self.r.random() < 0.5:
+                lop, lsize = self.r.choice(LOADS)
+                self.emit(f"{lop} {self.dst()}, {off & ~3 | self.r.randrange(0, 4, lsize)}({base})")
         else:
-            self.emit(f"lw {self.dst()}, {off}(x31)")
+            op, size = self.r.choice(LOADS)
+            r = self.reg()
+            self.emit(f"{op} {r}, {self.io_off(size)}({base})")
+            if self.r.random() < 0.5:
+                if self.r.random() < 0.5:
+                    self.alu(avoid=(r,))
+                self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r}, {self.src()}")
+            elif self.r.random() < 0.5:
+                op, size = self.r.choice(LOADS + STORES)
+                if (op, size) in STORES:
+                    self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
+                else:
+                    self.emit(f"{op} {self.dst()}, {self.io_off(size)}({base})")
+            if self.r.random() < 0.3:
+                # two stores back to back on the bus
+                op, size = self.r.choice(STORES)
+                self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
+                op, size = self.r.choice(STORES)
+                self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
+
+    def system(self):
+        self.emit(self.r.choice(["fence", "ecall", "ebreak", "fence rw, rw"]))
+
+    # the RAW cross -------------------------------------------------------------
+    def hazard(self, p=None, c=None, d=None):
+        p = p or self.r.choice(PRODUCERS)
+        c = c or self.r.choice(CONSUMERS)
+        d = d or self.r.choice([1, 2, 3])
+        r = self.reg()
+        need = {"ld_base": "data", "st_base": "data", "jalr_base": "code"}.get(c, "any")
+        tgt = self.new_label() if need == "code" else None
+        isl = None
+        if need == "data" and p in ("auipc", "jal", "jalr"):
+            isl = self.island()
+
+        # producer
+        ref = None              # label r points at, for auipc/jal/jalr
+        data_off = None         # consumer immediate, for data bases
+        if p == "alu":
+            if need == "data":
+                base = self.r.choice(["x30", "x27"])
+                k = self.r.randrange(0, DATA_BYTES - 0x100, 4)
+                self.emit(f"addi {r}, {base}, {k}")
+                data_off = self.r.randrange(0, 0xFC)
+            elif need == "code":
+                self.emit(f"lui {r}, %hi({tgt})")
+                self.emit(f"addi {r}, {r}, %lo({tgt})")
+            else:
+                self.alu(rd=r)
+        elif p == "load":
+            if need == "data":
+                self.emit(f"lw {r}, {self.lit(f'{self.r.choice([DATA_BASE, self.alias]):#x}')}(x30)")
+                data_off = self.r.randrange(0, DATA_BYTES - 4)
+            elif need == "code":
+                self.emit(f"lw {r}, {self.lit(tgt)}(x30)")
+            else:
+                op, size = self.r.choice(LOADS)
+                self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
+        elif p == "lui":
+            if need == "data":
+                a = (self.alias & ~0xFFF) | (DATA_BASE + self.r.randrange(0, DATA_BYTES - 4))
+                self.emit(f"lui {r}, %hi({a:#x})")
+                data_off = f"%lo({a:#x})"
+            elif need == "code":
+                self.emit(f"lui {r}, %hi({tgt})")
+            else:
+                self.emit(f"lui {r}, {self.r.randint(0, 0xFFFFF)}")
+        elif p == "auipc":
+            ref = self.new_label()
+            self.place(ref)
+            self.emit(f"auipc {r}, {0 if need != 'any' else self.r.randint(0, 0xFFFFF)}")
+        elif p == "jal":
+            ref = self.new_label()
+            self.emit(f"jal {r}, {ref}")
+            self.place(ref)
+        elif p == "jalr":
+            ref = self.new_label()
+            t = self.reg(avoid=(r,))
+            self.emit(f"la {t}, {ref}")
+            self.emit(f"jalr {r}, 0({t})")
+            self.place(ref)
+        # label differences can't go in an immediate (GAS sizes branches late), so the
+        # offsets are counted out here: the island is 2 words behind a 1-word jump, and
+        # `la` is auipc + addi
+        back = {"auipc": 8, "jal": 12, "jalr": 20}.get(p)
+        if p in ("auipc", "jal", "jalr") and need == "data":
+            data_off = -back + self.r.randrange(0, 5)
+
+        for _ in range(d - 1):
+            self.filler((r,))
+
+        # consumer
+        o = self.src(avoid=(r,))
+        if c == "alu_rs1":
+            if self.r.random() < 0.5:
+                self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r}, {o}")
+            else:
+                self.emit(f"{self.r.choice(ALU_RI)} {self.dst()}, {r}, {self.imm12()}")
+        elif c == "alu_rs2":
+            self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {o}, {r}")
+        elif c in ("br_rs1", "br_rs2"):
+            lbl = self.new_label()
+            a, b = (r, o) if c == "br_rs1" else (o, r)
+            self.emit(f"{self.r.choice(BRANCH)} {a}, {b}, {lbl}")
+            self.alu()
+            self.place(lbl)
+        elif c == "st_data":
+            op, size = self.r.choice(STORES)
+            self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
+        elif c in ("ld_base", "st_base"):
+            if isinstance(data_off, int):
+                data_off = min(data_off, 2047)
+            if c == "ld_base":
+                op, _ = self.r.choice(LOADS)
+                self.emit(f"{op} {self.dst()}, {data_off}({r})")
+            else:
+                op, _ = self.r.choice(STORES)
+                self.emit(f"{op} {self.src()}, {data_off}({r})")
+        elif c == "jalr_base":
+            if p in ("auipc", "jal", "jalr"):
+                # ref -> [auipc] fillers jalr nop tgt
+                imm = 4 * (d + 1) + (4 if p == "auipc" else 0)
+            elif p == "lui":
+                imm = f"%lo({tgt})"
+            else:
+                imm = "0"
+            self.emit(f"jalr {self.r.choice(['x0', self.reg(avoid=(r,))])}, {imm}({r})")
+            self.emit(f"addi {self.reg()}, {self.src()}, 1")      # skipped
+            self.place(tgt)
 
     # program -------------------------------------------------------------
     def build(self):
-        self.lines = [f"# random program, seed {self.seed}", ".text", ".globl _start", "_start:"]
-        self.emit(f"li x30, {DATA_BASE}")
+        self.lines = [f"# random program, seed {self.seed}", ".option norelax", ".text",
+                      ".globl _start", "_start:"]
+        self.lits = [f"{DATA_BASE:#x}", f"{self.alias:#x}"]
+        self.emit(f"li x30, {DATA_BASE:#x}")
         self.emit("li x31, 0x10000000")
-        for r in POOL:
+        self.emit(f"li x27, {self.alias:#x}")
+        for r in self.pool:
             v = self.r.choice(INTERESTING) if self.r.random() < 0.4 else self.r.getrandbits(32)
-            self.emit(f"li {r}, {v}")
-        menu = [(self.alu, 30), (self.chain, 10), (self.load, 6), (self.store, 6),
-                (self.load_use, 8), (self.store_load, 5), (self.branch, 12),
-                (self.jal, 3), (self.jalr, 3), (self.loop, 4), (self.mmio, 3)]
+            self.li(r, v)
+        menu = [(self.alu, 22), (self.chain, 6), (self.load, 5), (self.store, 5),
+                (self.load_use, 6), (self.load_x0, 1), (self.store_load, 4),
+                (self.neg_off_mem, 2), (self.branch, 9), (self.corner_branch, 4),
+                (self.corner_alu, 8), (self.back_loop, 3), (self.back_jump, 2),
+                (self.jal, 3), (self.jalr, 3), (self.double_redirect, 1), (self.far_jump, 1),
+                (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
+                (self.two_producers, 2), (self.x0_producer, 1)]
         items, weights = zip(*menu)
         while len(self.lines) < self.length:
             self.r.choices(items, weights)[0]()
@@ -171,6 +612,15 @@ class Gen:
         self.emit("li x29, 0xff8")
         self.emit("sw x28, 0(x29)")
         self.lines.append("1:  j 1b")
+        # data window, preloaded so loads see both signs in every lane
+        self.lines.append('.section .dwin, "aw"')
+        words = [self.r.choice([self.r.getrandbits(32), 0x80808080, 0x7F7F7F7F, 0xFFFF8000,
+                                0x00008000, 0xFFFFFFFF]) for _ in range(DATA_BYTES // 4)]
+        for i in range(0, len(words), 8):
+            self.lines.append("    .word " + ", ".join(f"{w:#x}" for w in words[i:i + 8]))
+        self.lines.append('.section .lit, "aw"')
+        for e in self.lits:
+            self.lines.append(f"    .word {e}")
         return "\n".join(self.lines) + "\n"
 
 
@@ -181,12 +631,27 @@ def assemble(src, workdir, name, prefix="riscv64-unknown-elf-"):
     binf = os.path.join(workdir, name + ".bin")
     with open(s, "w") as f:
         f.write(src)
-    subprocess.run([prefix + "gcc", "-march=rv32i", "-mabi=ilp32", "-nostdlib",
-                    "-nostartfiles", "-Wl,--no-warn-rwx-segments",
-                    "-T", os.path.join(here, "rand.ld"), s, "-o", elf], check=True)
+    p = subprocess.run([prefix + "gcc", "-march=rv32i", "-mabi=ilp32", "-nostdlib",
+                        "-nostartfiles", "-Wl,--no-warn-rwx-segments",
+                        "-T", os.path.join(here, "rand.ld"), s, "-o", elf],
+                       capture_output=True, text=True)
+    if p.returncode:
+        if "runs into the data window" in p.stderr:
+            raise TextOverflow(name)
+        raise RuntimeError(f"assembling {s} failed:\n{p.stderr}")
     subprocess.run([prefix + "objcopy", "-O", "binary", elf, binf], check=True)
     with open(binf, "rb") as f:
         return f.read()
+
+
+def build_image(seed, length, workdir):
+    """Generate and assemble one program, shortening it if the code outgrows its region."""
+    name = f"rand_{seed}"
+    while True:
+        try:
+            return assemble(Gen(seed, length).build(), workdir, name)
+        except TextOverflow:
+            length = int(length * 0.8)
 
 
 if __name__ == "__main__":

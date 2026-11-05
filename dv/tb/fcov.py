@@ -1,0 +1,585 @@
+"""Functional coverage model for rv32i_core, as plain-Python covergroups.
+
+Three samplers feed one bin table:
+
+    sample_insn()  every instruction the ISS executes, with the register values it read
+                   and wrote. Instruction, operand, result and memory bins, the RAW
+                   producer x consumer x distance cross, and control-flow bins.
+    sample_pipe()  one bit vector a cycle out of rv32i_tb_top (PIPE_EVENTS below):
+                   forwarding mux selects, stalls, redirects, the register-file bypass.
+                   These are what the RTL actually did, not what the program implies.
+    sample_wb()    each Wishbone request the slave takes: lanes, back-to-back pairs.
+
+Every bin is enumerated up front in all_bins(), so a hole is a bin with a zero count,
+never a bin nobody thought to name. Bins that cannot occur in a memory config are left
+out of that config's list (CFG_ONLY), and bins that must never be hit are ILLEGAL: the
+test fails if one shows up.
+"""
+
+import collections
+
+MASK32 = 0xFFFFFFFF
+IO_BASE, IO_MASK = 0x10000000, 0xF0000000
+RAM_BYTES = 4096
+
+
+def s32(v):
+    v &= MASK32
+    return v - (1 << 32) if v >> 31 else v
+
+
+def sext(v, bits):
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+# ---------------------------------------------------------------- decode
+R_OPS = {(0, 0): "add", (0, 0x20): "sub", (1, 0): "sll", (2, 0): "slt", (3, 0): "sltu",
+         (4, 0): "xor", (5, 0): "srl", (5, 0x20): "sra", (6, 0): "or", (7, 0): "and"}
+I_OPS = {0: "addi", 2: "slti", 3: "sltiu", 4: "xori", 6: "ori", 7: "andi", 1: "slli"}
+BR_OPS = {0: "beq", 1: "bne", 4: "blt", 5: "bge", 6: "bltu", 7: "bgeu"}
+LD_OPS = {0: "lb", 1: "lh", 2: "lw", 4: "lbu", 5: "lhu"}
+ST_OPS = {0: "sb", 1: "sh", 2: "sw"}
+
+R_NAMES = list(R_OPS.values())
+I_NAMES = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
+SHIFTS_R = ["sll", "srl", "sra"]
+SHIFTS_I = ["slli", "srli", "srai"]
+ALL_OPS = (R_NAMES + I_NAMES + list(LD_OPS.values()) + list(ST_OPS.values())
+           + list(BR_OPS.values()) + ["lui", "auipc", "jal", "jalr", "fence", "ecall", "ebreak"])
+
+
+class Insn:
+    __slots__ = ("w", "op", "rd", "rs1", "rs2", "f3", "f7", "name", "cls",
+                 "uses1", "uses2", "writes", "imm")
+
+    def __init__(self, w):
+        self.w = w
+        op = self.op = w & 0x7F
+        self.rd, self.f3 = (w >> 7) & 31, (w >> 12) & 7
+        self.rs1, self.rs2, self.f7 = (w >> 15) & 31, (w >> 20) & 31, w >> 25
+        self.imm = 0
+        n, cls = None, None
+        if op == 0x33:
+            n, cls = R_OPS.get((self.f3, self.f7)), "alu_rr"
+        elif op == 0x13:
+            if self.f3 == 5:
+                n = "srai" if self.f7 == 0x20 else "srli"
+            else:
+                n = I_OPS.get(self.f3)
+            cls = "alu_ri"
+            self.imm = sext(w >> 20, 12)
+        elif op == 0x03:
+            n, cls = LD_OPS.get(self.f3), "load"
+            self.imm = sext(w >> 20, 12)
+        elif op == 0x23:
+            n, cls = ST_OPS.get(self.f3), "store"
+            self.imm = sext(((w >> 25) << 5) | self.rd, 12)
+        elif op == 0x63:
+            n, cls = BR_OPS.get(self.f3), "branch"
+            self.imm = sext(((w >> 31) << 12) | (((w >> 7) & 1) << 11)
+                            | (((w >> 25) & 0x3F) << 5) | (((w >> 8) & 0xF) << 1), 13)
+        elif op == 0x37:
+            n, cls = "lui", "lui"
+        elif op == 0x17:
+            n, cls = "auipc", "auipc"
+        elif op == 0x6F:
+            n, cls = "jal", "jal"
+            self.imm = sext(((w >> 31) << 20) | (((w >> 12) & 0xFF) << 12)
+                            | (((w >> 20) & 1) << 11) | (((w >> 21) & 0x3FF) << 1), 21)
+        elif op == 0x67:
+            n, cls = "jalr", "jalr"
+            self.imm = sext(w >> 20, 12)
+        elif op == 0x0F:
+            n, cls = "fence", "sys"
+        elif op == 0x73:
+            n = {0x00000073: "ecall", 0x00100073: "ebreak"}.get(w)
+            cls = "sys"
+        self.name, self.cls = n, cls
+        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr")
+        self.uses2 = cls in ("alu_rr", "store", "branch")
+        self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr")
+
+
+# ---------------------------------------------------------------- value classes
+VAL_CLASSES = ["zero", "one", "neg_one", "min_int", "max_int", "pos", "neg"]
+IMM_CLASSES = ["zero", "one", "neg_one", "max_imm", "min_imm", "pos", "neg"]
+SHAMT_CLASSES = ["sh0", "sh1", "sh31", "sh_mid"]
+SHAMT_R_CLASSES = SHAMT_CLASSES + ["sh_hi_bits"]     # rs2 >= 32: only [4:0] may count
+
+
+def val_class(v):
+    v &= MASK32
+    if v == 0:
+        return "zero"
+    if v == 1:
+        return "one"
+    if v == MASK32:
+        return "neg_one"
+    if v == 0x80000000:
+        return "min_int"
+    if v == 0x7FFFFFFF:
+        return "max_int"
+    return "neg" if v >> 31 else "pos"
+
+
+def imm_class(i):
+    return {0: "zero", 1: "one", -1: "neg_one", 2047: "max_imm", -2048: "min_imm"}.get(
+        i, "neg" if i < 0 else "pos")
+
+
+def shamt_class(v, reg=False):
+    if reg and v > 31:
+        return "sh_hi_bits"
+    s = v & 31
+    return {0: "sh0", 1: "sh1", 31: "sh31"}.get(s, "sh_mid")
+
+
+# ---------------------------------------------------------------- the RAW cross
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr"]
+CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
+             "jalr_base"]
+DISTANCES = [1, 2, 3]
+
+
+def producer_class(i):
+    return {"alu_rr": "alu", "alu_ri": "alu"}.get(i.cls, i.cls)
+
+
+# ---------------------------------------------------------------- pipeline events
+# bit order of rv32i_tb_top's cov_ev vector - keep the two in step
+PIPE_EVENTS = [
+    "fwd_a:mem:alu", "fwd_a:mem:br", "fwd_a:mem:st", "fwd_a:mem:ld", "fwd_a:mem:jalr",
+    "fwd_a:wb:alu", "fwd_a:wb:br", "fwd_a:wb:st", "fwd_a:wb:ld", "fwd_a:wb:jalr",
+    "fwd_b:mem:alu_rr", "fwd_b:mem:br", "fwd_b:mem:st",
+    "fwd_b:wb:alu_rr", "fwd_b:wb:br", "fwd_b:wb:st",
+    "fwd_prio:a", "fwd_prio:b",             # EX/MEM and MEM/WB both have the reg, MEM wins
+    "fwd_x0:mem", "fwd_x0:wb",              # an x0 write sits where a forward would match
+    "rf_bypass:rs1", "rf_bypass:rs2",       # register file write-first bypass used in ID
+    "stall:ex:rs1", "stall:ex:rs2",         # load in EX, consumer in ID
+    "stall:mem:rs1", "stall:mem:rs2",       # LATE_LOAD: load in MEM, consumer in ID
+    "stall:two_cycles",                     # stall in back-to-back cycles
+    "stall:with_redirect",                  # stall and redirect in the same cycle
+    "redirect:branch", "redirect:jal", "redirect:jalr",
+    "redirect:kills_id",                    # a valid instruction in ID was flushed
+    "fwd_wb:load",                          # WB forwards a load's data into EX
+    "stall:ld_x0",                          # load to x0 in EX with a consumer reading x0
+]
+
+# bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
+CFG_ONLY = {
+    "stall:mem:rs1": "d1", "stall:mem:rs2": "d1", "stall:two_cycles": "d1",
+    "stall:with_redirect": "d1", "fwd_wb:load": "d0",
+}
+# a hit on one of these is a bug
+ILLEGAL = {
+    "stall:ld_x0": "load to x0 must never stall its consumer",
+}
+ILLEGAL_CFG = {
+    "d1": {"fwd_wb:load": "with DMEM_SYNC=1 WB must never forward a load (the timing fix)"},
+}
+
+WB_SELS = ["0001", "0010", "0100", "1000", "0011", "1100", "1111"]
+
+
+class Coverage:
+    def __init__(self, cfg="i0d0"):
+        self.cfg = cfg
+        self.bins = collections.Counter()
+        self.illegal = []
+        self._reset_stream()
+
+    def _reset_stream(self):
+        self.idx = 0
+        self.last_write = {}       # reg -> (dynamic index, producer Insn, was IO load)
+        self.hist = {}             # reg -> dynamic indices of its last two writes
+        self.prev = None           # (pc, Insn, redirected)
+        self.prev_store = None     # (idx, word address)
+        self.pipe_prev = 0
+        self.wb_prev = None
+
+    def new_program(self):
+        """Called at reset: distances and pairs must not span two programs."""
+        self._reset_stream()
+
+    # ------------------------------------------------------------ bin list
+    @staticmethod
+    def all_bins(cfg="i0d0"):
+        dsync = "d1" if cfg.endswith("d1") else "d0"
+        b = [f"op:{n}" for n in ALL_OPS]
+        for n in R_NAMES:
+            b += [f"{n}:rd_x0", f"{n}:rs1_x0", f"{n}:rs2_x0", f"{n}:rd_eq_rs1", f"{n}:rs1_eq_rs2"]
+            b += [f"{n}:a:{c}" for c in VAL_CLASSES]
+            b += [f"{n}:b:{c}" for c in (SHAMT_R_CLASSES if n in SHIFTS_R else VAL_CLASSES)]
+        for n in I_NAMES:
+            b += [f"{n}:rd_x0", f"{n}:rs1_x0", f"{n}:rd_eq_rs1"]
+            b += [f"{n}:a:{c}" for c in VAL_CLASSES]
+            b += [f"{n}:imm:{c}" for c in (SHAMT_CLASSES if n in SHIFTS_I else IMM_CLASSES)]
+        # result corners
+        b += ["add:ovf", "add:carry", "add:res_zero", "addi:ovf", "addi:carry", "addi:res_zero",
+              "sub:ovf", "sub:borrow", "sub:res_zero"]
+        for n in ("slt", "sltu", "slti", "sltiu"):
+            b += [f"{n}:true", f"{n}:false", f"{n}:eq"]
+        b += ["slt:sign_split", "sltu:sign_split", "slti:sign_split", "sltiu:sign_split",
+              "sra:neg_fill", "srai:neg_fill", "srl:neg_in", "srli:neg_in",
+              "xor:res_zero", "and:res_zero", "or:res_neg_one", "andi:res_zero", "ori:res_neg_one"]
+        # branches
+        for n in BR_OPS.values():
+            b += [f"{n}:{t}:{d}" for t in ("taken", "not_taken") for d in ("fwd", "back")]
+            b += [f"{n}:eq_operands", f"{n}:rs1_x0", f"{n}:rs2_x0"]
+        b += [f"{n}:sign_split:{t}" for n in ("blt", "bge", "bltu", "bgeu")
+              for t in ("taken", "not_taken")]
+        b += ["br:target_next"]
+        # jumps and upper immediates
+        b += ["jal:rd_x0", "jal:rd_link", "jal:fwd", "jal:back",
+              "jalr:rd_x0", "jalr:rd_eq_rs1", "jalr:lsb_cleared", "jalr:imm_neg", "jalr:imm_pos",
+              "jalr:imm_zero", "jalr:fwd", "jalr:back",
+              "lui:rd_x0", "lui:imm_zero", "lui:imm_neg", "lui:imm_max",
+              "auipc:rd_x0", "auipc:imm_zero", "auipc:imm_neg", "auipc:pc_nonzero"]
+        # memory
+        for n in LD_OPS.values():
+            b += [f"{n}:off{o}" for o in range(4)]
+            b += [f"{n}:io", f"{n}:ram", f"{n}:alias", f"{n}:rd_x0", f"{n}:rd_eq_rs1",
+                  f"{n}:imm_neg", f"{n}:imm_pos"]
+        b += ["lb:val_neg", "lb:val_pos", "lh:val_neg", "lh:val_pos",
+              "lbu:val_msb", "lhu:val_msb", "lw:val_neg"]
+        b += [f"{n}:io_off{o}" for n in LD_OPS.values() for o in range(4)]
+        for n in ST_OPS.values():
+            b += [f"{n}:off{o}" for o in range(4)]
+            b += [f"{n}:io", f"{n}:ram", f"{n}:alias", f"{n}:data_x0", f"{n}:imm_neg", f"{n}:imm_pos"]
+        b += [f"{n}:io_off{o}" for n in ST_OPS.values() for o in range(4)]
+        b += ["mem:st_ld_same_word:d1", "mem:st_ld_same_word:d2", "mem:st_ld_same_word:d3",
+              "mem:st_st_same_word:d1"]
+        # registers: every one written, every one read on each port
+        b += [f"rd:x{r}" for r in range(1, 32)]
+        b += [f"rs1:x{r}" for r in range(32)]
+        b += [f"rs2:x{r}" for r in range(32)]
+        # RAW producer x consumer x distance
+        b += [f"raw:{p}:{c}:d{d}" for p in PRODUCERS for c in CONSUMERS for d in DISTANCES]
+        b += ["raw:both_ops_d1", "raw:rs1_d1_rs2_d2", "raw:rs1_d2_rs2_d1",
+              "raw:prio_d1_over_d2", "raw:prio_d2_over_d3", "raw:x0_producer_d1",
+              "raw:io_load:d1", "raw:io_load:d2"]
+        # control flow and what a redirect squashes
+        b += [f"squash:slot{s}:{c}" for s in (1, 2)
+              for c in ("alu", "load", "store", "branch", "jump", "writer_read")]
+        b += ["ctrl:redirect_after_redirect", "ctrl:pc_high", "ctrl:pc_wrap_down"]
+        # pipeline and bus, from the RTL
+        b += [f"pipe:{e}" for e in PIPE_EVENTS
+              if e not in ILLEGAL and CFG_ONLY.get(e, dsync) == dsync]
+        b += [f"wb:rd_sel_{s}" for s in WB_SELS] + [f"wb:wr_sel_{s}" for s in WB_SELS]
+        b += ["wb:b2b:rd_rd", "wb:b2b:rd_wr", "wb:b2b:wr_rd", "wb:b2b:wr_wr"]
+        # reset, sampled by ResetTest
+        b += ["reset:mid_program", "reset:during_wb_req", "reset:during_wb_ack",
+              "reset:during_stall", "reset:during_redirect", "reset:rf_cleared"]
+        return b
+
+    # ------------------------------------------------------------ instruction stream
+    def hit(self, name):
+        self.bins[name] += 1
+
+    def sample_insn(self, pc, w, next_pc, before, after, mem_word=None):
+        i = Insn(w)
+        H = self.bins
+        n = i.name
+        a, b = before[i.rs1], before[i.rs2]
+        if n is None:
+            self.prev = None
+            self.idx += 1
+            return
+        H[f"op:{n}"] += 1
+
+        if i.uses1:
+            H[f"rs1:x{i.rs1}"] += 1
+        if i.uses2:
+            H[f"rs2:x{i.rs2}"] += 1
+        if i.writes and i.rd:
+            H[f"rd:x{i.rd}"] += 1
+        res = after[i.rd] if i.rd else None
+
+        if i.cls == "alu_rr":
+            self._alu_common(i, n, a)
+            if i.rs2 == 0:
+                H[f"{n}:rs2_x0"] += 1
+            if i.rs1 == i.rs2:
+                H[f"{n}:rs1_eq_rs2"] += 1
+            H[f"{n}:b:{shamt_class(b, True) if n in SHIFTS_R else val_class(b)}"] += 1
+            self._alu_result(n, a, b, w)
+        elif i.cls == "alu_ri":
+            self._alu_common(i, n, a)
+            if n in SHIFTS_I:
+                H[f"{n}:imm:{shamt_class(i.rs2)}"] += 1
+                self._alu_result(n, a, i.rs2, w)
+            else:
+                H[f"{n}:imm:{imm_class(i.imm)}"] += 1
+                self._alu_result(n, a, i.imm & MASK32, w)
+        elif i.cls == "branch":
+            taken = next_pc != ((pc + 4) & MASK32)
+            t = "taken" if taken else "not_taken"
+            H[f"{n}:{t}:{'back' if i.imm < 0 else 'fwd'}"] += 1
+            if a == b:
+                H[f"{n}:eq_operands"] += 1
+            if i.rs1 == 0:
+                H[f"{n}:rs1_x0"] += 1
+            if i.rs2 == 0:
+                H[f"{n}:rs2_x0"] += 1
+            if n in ("blt", "bge", "bltu", "bgeu") and (s32(a) < s32(b)) != (a < b):
+                H[f"{n}:sign_split:{t}"] += 1
+            if i.imm == 4:
+                H["br:target_next"] += 1
+        elif n == "jal":
+            H["jal:rd_x0" if i.rd == 0 else "jal:rd_link"] += 1
+            H["jal:back" if i.imm < 0 else "jal:fwd"] += 1
+        elif n == "jalr":
+            tgt = (a + i.imm) & MASK32
+            if i.rd == 0:
+                H["jalr:rd_x0"] += 1
+            if i.rd and i.rd == i.rs1:
+                H["jalr:rd_eq_rs1"] += 1
+            if tgt & 1:
+                H["jalr:lsb_cleared"] += 1
+            H["jalr:imm_neg" if i.imm < 0 else ("jalr:imm_zero" if i.imm == 0 else "jalr:imm_pos")] += 1
+            H["jalr:back" if (tgt & ~1) <= pc else "jalr:fwd"] += 1
+        elif n in ("lui", "auipc"):
+            u = w >> 12
+            if i.rd == 0:
+                H[f"{n}:rd_x0"] += 1
+            if u == 0:
+                H[f"{n}:imm_zero"] += 1
+            if u >> 19:
+                H[f"{n}:imm_neg"] += 1
+            if n == "lui" and u == 0xFFFFF:
+                H["lui:imm_max"] += 1
+            if n == "auipc" and pc:
+                H["auipc:pc_nonzero"] += 1
+        elif i.cls in ("load", "store"):
+            self._mem(i, n, a, b, after)
+
+        self._raw(i, n)
+        self._ctrl(pc, i, next_pc)
+
+        if i.writes and i.rd:
+            io = i.cls == "load" and ((a + i.imm) & IO_MASK) == IO_BASE
+            self.last_write[i.rd] = (self.idx, i, io)
+        elif i.writes and i.rd == 0:
+            self.last_write[0] = (self.idx, i, False)
+        self.idx += 1
+
+    def _alu_common(self, i, n, a):
+        H = self.bins
+        if i.rd == 0:
+            H[f"{n}:rd_x0"] += 1
+        if i.rs1 == 0:
+            H[f"{n}:rs1_x0"] += 1
+        if i.rd and i.rd == i.rs1:
+            H[f"{n}:rd_eq_rs1"] += 1
+        H[f"{n}:a:{val_class(a)}"] += 1
+
+    def _alu_result(self, n, a, b, w):
+        H = self.bins
+        sa, sb = s32(a), s32(b)
+        if n in ("add", "addi"):
+            r = (a + b) & MASK32
+            if (sa + sb) != s32(r):
+                H[f"{n}:ovf"] += 1
+            if a + b > MASK32:
+                H[f"{n}:carry"] += 1
+            if r == 0:
+                H[f"{n}:res_zero"] += 1
+        elif n == "sub":
+            if (sa - sb) != s32(a - b):
+                H["sub:ovf"] += 1
+            if b > a:
+                H["sub:borrow"] += 1
+            if a == b:
+                H["sub:res_zero"] += 1
+        elif n in ("slt", "slti", "sltu", "sltiu"):
+            signed = n in ("slt", "slti")
+            t = (sa < sb) if signed else (a < b)
+            H[f"{n}:{'true' if t else 'false'}"] += 1
+            if a == b:
+                H[f"{n}:eq"] += 1
+            if (sa < sb) != (a < b):
+                H[f"{n}:sign_split"] += 1
+        elif n in ("sra", "srai"):
+            if a >> 31 and b & 31:
+                H[f"{n}:neg_fill"] += 1
+        elif n in ("srl", "srli"):
+            if a >> 31 and b & 31:
+                H[f"{n}:neg_in"] += 1
+        elif n == "xor" and a == b:
+            H["xor:res_zero"] += 1
+        elif n in ("and", "andi") and (a & b) == 0 and a and b:
+            H[f"{n}:res_zero"] += 1
+        elif n in ("or", "ori") and (a | b) == MASK32 and a != MASK32 and b != MASK32:
+            H[f"{n}:res_neg_one"] += 1
+
+    def _mem(self, i, n, a, b, after):
+        H = self.bins
+        addr = (a + i.imm) & MASK32
+        off = addr & 3
+        io = (addr & IO_MASK) == IO_BASE
+        H[f"{n}:off{off}"] += 1
+        if io:
+            H[f"{n}:io"] += 1
+            H[f"{n}:io_off{off}"] += 1
+        else:
+            H[f"{n}:ram"] += 1
+            if addr >= RAM_BYTES:
+                H[f"{n}:alias"] += 1
+        if i.imm < 0:
+            H[f"{n}:imm_neg"] += 1
+        elif i.imm > 0:
+            H[f"{n}:imm_pos"] += 1
+        word = None if io else (addr & (RAM_BYTES - 1)) >> 2
+        if i.cls == "load":
+            if i.rd == 0:
+                H[f"{n}:rd_x0"] += 1
+            elif i.rd == i.rs1:
+                H[f"{n}:rd_eq_rs1"] += 1
+            v = after[i.rd] if i.rd else None
+            if v is not None:
+                if n in ("lb", "lh"):
+                    H[f"{n}:val_{'neg' if v >> 31 else 'pos'}"] += 1
+                elif n == "lw" and v >> 31:
+                    H["lw:val_neg"] += 1
+                elif n == "lbu" and v & 0x80:
+                    H["lbu:val_msb"] += 1
+                elif n == "lhu" and v & 0x8000:
+                    H["lhu:val_msb"] += 1
+            if self.prev_store and word is not None and self.prev_store[1] == word:
+                d = self.idx - self.prev_store[0]
+                if d <= 3:
+                    H[f"mem:st_ld_same_word:d{d}"] += 1
+        else:
+            if i.rs2 == 0:
+                H[f"{n}:data_x0"] += 1
+            if word is not None:
+                if self.prev_store and self.prev_store[1] == word and \
+                        self.idx - self.prev_store[0] == 1:
+                    H["mem:st_st_same_word:d1"] += 1
+                self.prev_store = (self.idx, word)
+
+    def _raw(self, i, n):
+        H = self.bins
+        ports = []
+        if i.uses1:
+            c = {"alu_rr": "alu_rs1", "alu_ri": "alu_rs1", "branch": "br_rs1", "load": "ld_base",
+                 "store": "st_base", "jalr": "jalr_base"}[i.cls]
+            ports.append((i.rs1, c))
+        if i.uses2:
+            c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data"}[i.cls]
+            ports.append((i.rs2, c))
+        dists = []
+        for r, c in ports:
+            if r == 0:
+                pw = self.last_write.get(0)
+                if pw and self.idx - pw[0] == 1:
+                    H["raw:x0_producer_d1"] += 1
+                dists.append(None)
+                continue
+            pw = self.last_write.get(r)
+            if not pw:
+                dists.append(None)
+                continue
+            d = self.idx - pw[0]
+            dists.append(d)
+            if d <= 3:
+                H[f"raw:{producer_class(pw[1])}:{c}:d{d}"] += 1
+                if pw[2] and d <= 2:
+                    H[f"raw:io_load:d{d}"] += 1
+                # an older write to the same reg also within reach: the younger has to win
+                if d in (1, 2):
+                    older = self._older_writer(r, pw[0])
+                    if older == 1:
+                        H["raw:prio_d1_over_d2" if d == 1 else "raw:prio_d2_over_d3"] += 1
+        if len(dists) == 2 and None not in dists and ports[0][0] != ports[1][0]:
+            pair = tuple(dists)
+            if pair == (1, 2):
+                H["raw:rs1_d1_rs2_d2"] += 1
+            elif pair == (2, 1):
+                H["raw:rs1_d2_rs2_d1"] += 1
+        if len(dists) == 2 and dists[0] == 1 and dists[1] == 1:
+            H["raw:both_ops_d1"] += 1
+
+    def _older_writer(self, r, idx):
+        # distance from the youngest write of r to the one before it, if we recorded it
+        h = self.hist.get(r)
+        if h and len(h) >= 2 and h[-1] == idx:
+            return h[-1] - h[-2]
+        return None
+
+    def _ctrl(self, pc, i, next_pc):
+        H = self.bins
+        if i.writes and i.rd:
+            h = self.hist.setdefault(i.rd, [])
+            h.append(self.idx)
+            if len(h) > 2:
+                del h[0]
+        redirected = next_pc != ((pc + 4) & MASK32)
+        if redirected and self.prev and self.prev[2]:
+            H["ctrl:redirect_after_redirect"] += 1
+        if pc >= RAM_BYTES:
+            H["ctrl:pc_high"] += 1
+            if next_pc < RAM_BYTES:
+                H["ctrl:pc_wrap_down"] += 1
+        self.prev = (pc, i, redirected)
+
+    def sample_squash(self, slot, w, target_insn):
+        """slot 1/2: the word statically after a redirecting instruction, which the core
+        fetched and then flushed. target_insn is the instruction that ran instead."""
+        i = Insn(w)
+        H = self.bins
+        c = {"alu_rr": "alu", "alu_ri": "alu", "lui": "alu", "auipc": "alu", "load": "load",
+             "store": "store", "branch": "branch", "jal": "jump", "jalr": "jump"}.get(i.cls)
+        if c:
+            H[f"squash:slot{slot}:{c}"] += 1
+        t = Insn(target_insn)
+        if i.writes and i.rd and ((t.uses1 and t.rs1 == i.rd) or (t.uses2 and t.rs2 == i.rd)):
+            H[f"squash:slot{slot}:writer_read"] += 1
+
+    # ------------------------------------------------------------ pipeline + bus
+    def sample_pipe(self, v):
+        H = self.bins
+        while v:
+            low = v & -v
+            e = PIPE_EVENTS[low.bit_length() - 1]
+            H[f"pipe:{e}"] += 1
+            why = ILLEGAL.get(e) or ILLEGAL_CFG.get(self.cfg[-2:], {}).get(e)
+            if why and len(self.illegal) < 10:
+                self.illegal.append(f"pipe:{e}: {why}")
+            v ^= low
+
+    def sample_wb(self, we, sel):
+        s = f"{sel:04b}"
+        self.bins[f"wb:{'wr' if we else 'rd'}_sel_{s}"] += 1
+        cur = "wr" if we else "rd"
+        if self.wb_prev:
+            self.bins[f"wb:b2b:{self.wb_prev}_{cur}"] += 1
+        self.wb_prev = cur
+
+    def wb_idle(self):
+        self.wb_prev = None
+
+    # ------------------------------------------------------------ results
+    def merge(self, other):
+        self.bins.update(other.bins)
+        self.illegal += other.illegal
+
+    def report(self):
+        allb = self.all_bins(self.cfg)
+        hit = [x for x in allb if self.bins.get(x)]
+        groups = collections.OrderedDict()
+        for x in allb:
+            g = x.split(":")[0]
+            if g in R_NAMES + I_NAMES or g in LD_OPS.values() or g in ST_OPS.values() \
+                    or g in BR_OPS.values() or g in ("lui", "auipc", "jal", "jalr", "br"):
+                g = "insn_corners"
+            c = groups.setdefault(g, [0, 0])
+            c[1] += 1
+            c[0] += bool(self.bins.get(x))
+        return {"cfg": self.cfg, "hit": len(hit), "total": len(allb),
+                "percent": round(100.0 * len(hit) / len(allb), 1),
+                "groups": {g: {"hit": h, "total": t} for g, (h, t) in groups.items()},
+                "holes": [x for x in allb if not self.bins.get(x)],
+                "illegal": self.illegal,
+                "bins": dict(sorted(self.bins.items()))}

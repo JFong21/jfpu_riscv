@@ -2,6 +2,9 @@
 
     FirmwareTest  the repo's asm and C suite (tests/build/*.bin), now scoreboarded per instruction
     RandomTest    constrained-random programs from rvgen, RAND_COUNT of them from RAND_SEED
+    ResetTest     resets a running program at chosen moments (Wishbone cycle open, stall,
+                  redirect), checks the core goes quiet and comes back clean, then runs a
+                  fresh program to completion against the ISS
 
 Both write functional coverage to dv/build/coverage_<test>_<cfg>.json.
 """
@@ -10,7 +13,7 @@ import glob
 import json
 import os
 import sys
-import tempfile
+import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tb"))
@@ -18,11 +21,11 @@ sys.path.insert(0, os.path.join(HERE, "..", "tb"))
 import cocotb
 import pyuvm
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, Timer
 from pyuvm import uvm_test, ConfigDB
 
 from env import RV32IEnv, Coverage
-from rvgen import Gen, assemble
+from rvgen import build_image
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 WORDS = 1024
@@ -34,9 +37,13 @@ class BaseTest(uvm_test):
         ConfigDB().set(None, "*", "DUT", cocotb.top)
         self.env = RV32IEnv("env", self)
         self.failures = []
-        self.cov = Coverage()
         self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}"
+        self.cov = Coverage(self.cfg)
         self.ran = 0
+
+    def connect_phase(self):
+        self.env.mon.cov = self.cov
+        self.env.slave.cov = self.cov
 
     def load(self, image):
         d = cocotb.top
@@ -49,17 +56,50 @@ class BaseTest(uvm_test):
             imem[i].value = w
             dmem[i].value = w
 
-    async def run_program(self, name, image):
+    def reset_errors(self):
+        """What has to be true of the core while rst_n is low."""
+        d, u = cocotb.top, cocotb.top.u_core
+        why = []
+        if int(d.wb_cyc_o.value) or int(d.wb_stb_o.value):
+            why.append("Wishbone cyc/stb high during reset")
+        if int(u.dm.u_base_mem.byte_we.value):
+            why.append("data RAM written during reset")
+        v = int(d.tr_valid.value)
+        for i, stage in enumerate(("IF/ID", "ID/EX", "EX/MEM", "MEM/WB")):
+            if v >> i & 1:
+                why.append(f"{stage} valid during reset")
+        if int(u.dp.pc.value):
+            why.append(f"pc {int(u.dp.pc.value):#x} during reset")
+        return why
+
+    async def reset_core(self, image, phase_ns=0):
         d = cocotb.top
-        env = self.env
+        if phase_ns:
+            await Timer(phase_ns, units="ns")    # the reset is asynchronous: land it mid-cycle
         d.rst_n.value = 0
-        env.mon.active = False
+        self.env.mon.active = False
         await FallingEdge(d.clk)
         self.load(image)
-        env.slave.reset()
+        self.env.slave.reset()
+        bad = []
+        for _ in range(3):
+            bad += self.reset_errors()
+            await FallingEdge(d.clk)
+        bad += self.reset_errors()
+        rf = d.u_core.dp.u_regfile.reg_list
+        dirty = [r for r in range(1, 32) if int(rf[r].value)]
+        if dirty:
+            bad.append(f"registers not cleared by reset: {['x%d' % r for r in dirty[:6]]}")
+        elif self.cov:
+            self.cov.hit("reset:rf_cleared")
+        return sorted(set(bad))
+
+    async def run_program(self, name, image, phase_ns=0):
+        d = cocotb.top
+        env = self.env
         env.sb.start(image, self.cov)
-        await ClockCycles(d.clk, 3)
-        await FallingEdge(d.clk)
+        bad = await self.reset_core(image, phase_ns)
+        env.sb.errors += [f"reset: {b}" for b in bad]
         d.rst_n.value = 1
         env.mon.active = True
         start = env.mon.cycle
@@ -111,12 +151,15 @@ class BaseTest(uvm_test):
         with open(out, "w") as f:
             json.dump(rep, f, indent=1)
         self.logger.info(f"coverage {rep['hit']}/{rep['total']} bins ({rep['percent']}%), "
-                         f"holes: {rep['holes'] or 'none'}")
+                         f"{len(rep['holes'])} holes: {rep['holes'][:40] or 'none'}")
+        for e in rep["illegal"]:
+            self.logger.error(f"illegal coverage bin hit: {e}")
         self.logger.info(f"{self.ran - len(self.failures)}/{self.ran} programs passed")
 
     def check_phase(self):
         assert self.ran > 0, "no programs ran"
         assert not self.failures, f"{len(self.failures)} failed: {self.failures[:10]}"
+        assert not self.cov.illegal, f"illegal bins hit: {self.cov.illegal}"
 
 
 @pyuvm.test()
@@ -140,10 +183,70 @@ class RandomTest(BaseTest):
     async def run_all(self):
         count = int((os.environ.get("RAND_COUNT") or "50"))
         base = int((os.environ.get("RAND_SEED") or "1"))
-        length = int((os.environ.get("RAND_LEN") or "300"))
+        length = int((os.environ.get("RAND_LEN") or "400"))
         work = os.path.join(HERE, "..", "build", "rand")
         os.makedirs(work, exist_ok=True)
         for seed in range(base, base + count):
-            name = f"rand_{seed}"
-            image = assemble(Gen(seed, length).build(), work, name)
-            await self.run_program(name, image)
+            await self.run_program(f"rand_{seed}", build_image(seed, length, work))
+
+
+@pyuvm.test()
+class ResetTest(BaseTest):
+    tag = "reset"
+    # during_wb_req: the stb cycle. during_wb_ack: the cycle after it, when cyc is held
+    # only by the dbus's io_pending flop waiting on the ack
+    TARGETS = ["mid_program", "during_wb_req", "during_wb_ack", "during_stall", "during_redirect"]
+
+    def condition(self, tgt):
+        u = cocotb.top.u_core
+        if tgt == "during_wb_req":
+            return int(cocotb.top.wb_stb_o.value) == 1
+        if tgt == "during_wb_ack":
+            return int(cocotb.top.wb_cyc_o.value) == 1 and int(cocotb.top.wb_stb_o.value) == 0
+        if tgt == "during_stall":
+            return int(u.dp.load_use.value) == 1
+        if tgt == "during_redirect":
+            return int(u.dp.redirect_taken.value) == 1
+        return True
+
+    async def run_all(self):
+        d = cocotb.top
+        reps = int((os.environ.get("RESET_COUNT") or "4"))
+        base = int((os.environ.get("RAND_SEED") or "1")) + 100000
+        work = os.path.join(HERE, "..", "build", "rand")
+        os.makedirs(work, exist_ok=True)
+        rng = random.Random(base)
+        k = 0
+        for rep in range(reps):
+            for tgt in self.TARGETS:
+                k += 1
+                # program A runs unchecked until the reset lands in it
+                a = build_image(base + 2 * k, 400, work)
+                self.env.sb.iss = None
+                await self.reset_core(a)
+                d.rst_n.value = 1
+                await ClockCycles(d.clk, rng.randint(5, 300))
+                await FallingEdge(d.clk)
+                for _ in range(5000):
+                    if self.condition(tgt):
+                        break
+                    await FallingEdge(d.clk)
+                else:
+                    self.logger.warning(f"reset target {tgt} never came up in program A")
+                    continue
+                # every condition true right now counts, the target is just what we waited for
+                self.cov.hit("reset:mid_program")
+                for t in self.TARGETS[1:]:
+                    if self.condition(t):
+                        self.cov.hit(f"reset:{t}")
+                # program B starts from this reset and has to run clean
+                b = build_image(base + 2 * k + 1, 400, work)
+                await self.run_program(f"reset_{tgt}_{rep}", b, phase_ns=rng.randint(1, 4))
+
+
+# pyuvm registers each test as test_<n>, so TESTCASE=RandomTest finds the class instead of
+# the cocotb test. Point the class names at the cocotb tests.
+for _k, _v in list(globals().items()):
+    if _k.startswith("test_") and getattr(_v, "name", None) in ("FirmwareTest", "RandomTest", "ResetTest"):
+        globals()[_v.name] = _v
+        del globals()[_k]
