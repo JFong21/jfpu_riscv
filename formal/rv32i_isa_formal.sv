@@ -1,0 +1,291 @@
+// ISA-level formal check of the rv32i pipeline: a small, home-made riscv-formal.
+//
+// The idea (from riscv-formal, YosysHQ): don't check pipeline signals against what we
+// think the pipeline should do. Check *retired instructions* against the RISC-V spec.
+// For every instruction that reaches writeback, the harness has collected what the
+// pipeline actually did with it: the instruction word, its pc, the rs1/rs2 values it
+// used (after forwarding), the register it wrote and with what, where it said the next
+// pc was, and the memory access it made. That record is what riscv-formal calls RVFI.
+// Then four kinds of checks, each written from the spec, not from the RTL:
+//
+//   insn   the record is right for that one instruction: rd = f(rs1, rs2, imm, pc), the
+//          next pc, the load/store address and store data (ISA spec, chapter 2)
+//   reg    the rs1/rs2 values it used are the values the last instructions to write
+//          those registers wrote. This is the check that catches forwarding and hazard
+//          bugs: a stale or wrong forward gives an rs value no earlier instruction wrote.
+//   pc     each retired instruction's pc is the previous one's next pc: no instruction
+//          was skipped, duplicated or retired from the wrong path after a branch
+//   live   an instruction retires at least every LIVE cycles: no deadlock
+//   mem    only retiring stores write memory: a wrong-path store killed by a branch, or a
+//          bubble, never reaches the data bus
+//
+// The solver feeds any instruction words it likes (every legal RV32I instruction, in any
+// order, with any register numbers) and any load data, so this covers every hazard and
+// forwarding combination up to the depth of the check. It is bounded: BMC from reset,
+// DEPTH cycles, like riscv-formal. Every instruction sequence of that length is covered.
+//
+// What is assumed (each one is a feature the core does not have, not a shortcut):
+//   - only legal RV32I encodings: the core has no illegal-instruction trap
+//   - no ECALL/EBREAK/CSR (SYSTEM): no traps or CSRs yet; FENCE is a nop, which is legal
+//   - jump and branch targets (per the spec) are 4-byte aligned: no misaligned-fetch trap
+// Loads are checked at the datapath boundary (rd gets dmem_rdata); the byte-lane
+// extraction lives in rv32i_dbus, which this harness does not include.
+//
+// The harness watches the datapath's own pipeline registers through hierarchical
+// references (dut.id_ex_q, dut.op_a, ...), so the core needs no RVFI port.
+module rv32i_isa_formal #(
+    parameter IMEM_SYNC = 0,
+    parameter DMEM_SYNC = 0,
+    parameter int LIVE  = 7,
+    // which checks this run asserts (each one is its own sby task: a smaller problem
+    // for the solver, and a failure says at once which kind of check it is)
+    parameter bit CHK_INSN_ALU  = 1,    // insn, for OP / OP-IMM
+    parameter bit CHK_INSN_CTRL = 1,    // insn, for LUI AUIPC JAL JALR and branches
+    parameter bit CHK_INSN_MEM  = 1,    // insn, for loads, stores and FENCE
+    parameter bit CHK_REG       = 1,    // reg
+    parameter bit CHK_PC        = 1     // pc, live, mem
+)(
+    input logic        clk,
+    input logic [31:0] imem_rdata,
+    input logic [31:0] dmem_rdata
+);
+    // reset for the first two cycles, then never again
+    logic [1:0] rcnt = 0;
+    always @(posedge clk) if (rcnt != 2'd3) rcnt <= rcnt + 1'b1;
+    logic rst_n;
+    assign rst_n = rcnt >= 2'd2;
+
+    logic [31:0] imem_addr, dmem_addr, dmem_wdata;
+    logic        dmem_re, dmem_we;
+    logic [2:0]  funct3;
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dut (
+        .clk(clk), .rst_n(rst_n),
+        .imem_addr(imem_addr), .imem_rdata(imem_rdata),
+        .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
+        .dmem_rdata(dmem_rdata), .funct3(funct3)
+    );
+
+    // ---- the spec -----------------------------------------------------------------------
+    function automatic logic [31:0] imm_i(input logic [31:0] x); return {{20{x[31]}}, x[31:20]}; endfunction
+    function automatic logic [31:0] imm_s(input logic [31:0] x); return {{20{x[31]}}, x[31:25], x[11:7]}; endfunction
+    function automatic logic [31:0] imm_b(input logic [31:0] x); return {{19{x[31]}}, x[31], x[7], x[30:25], x[11:8], 1'b0}; endfunction
+    function automatic logic [31:0] imm_u(input logic [31:0] x); return {x[31:12], 12'd0}; endfunction
+    function automatic logic [31:0] imm_j(input logic [31:0] x); return {{11{x[31]}}, x[31], x[19:12], x[20], x[30:21], 1'b0}; endfunction
+
+    // RV32I legal encodings, minus SYSTEM (see the header)
+    function automatic logic legal(input logic [31:0] x);
+        logic [6:0] op; logic [2:0] f3; logic [6:0] f7;
+        op = x[6:0]; f3 = x[14:12]; f7 = x[31:25];
+        case (op)
+            7'b0110111, 7'b0010111, 7'b1101111: return 1'b1;                 // LUI AUIPC JAL
+            7'b1100111: return f3 == 3'b000;                                  // JALR
+            7'b1100011: return f3 != 3'b010 && f3 != 3'b011;                  // branches
+            7'b0000011: return f3 == 3'b000 || f3 == 3'b001 || f3 == 3'b010 || f3 == 3'b100 || f3 == 3'b101;
+            7'b0100011: return f3 == 3'b000 || f3 == 3'b001 || f3 == 3'b010;  // stores
+            7'b0010011: return (f3 == 3'b001) ? f7 == 7'b0000000 :           // SLLI
+                               (f3 == 3'b101) ? (f7 == 7'b0000000 || f7 == 7'b0100000) : 1'b1;
+            7'b0110011: return f7 == 7'b0000000 || (f7 == 7'b0100000 && (f3 == 3'b000 || f3 == 3'b101));
+            7'b0001111: return f3 == 3'b000;                                  // FENCE
+            default:    return 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic uses_rs1(input logic [31:0] x);
+        case (x[6:0])
+            7'b1100111, 7'b1100011, 7'b0000011, 7'b0100011, 7'b0010011, 7'b0110011: return 1'b1;
+            default: return 1'b0;
+        endcase
+    endfunction
+    function automatic logic uses_rs2(input logic [31:0] x);
+        return x[6:0] == 7'b1100011 || x[6:0] == 7'b0100011 || x[6:0] == 7'b0110011;
+    endfunction
+    function automatic logic writes_rd(input logic [31:0] x);
+        case (x[6:0])
+            7'b0110111, 7'b0010111, 7'b1101111, 7'b1100111, 7'b0000011, 7'b0010011, 7'b0110011: return 1'b1;
+            default: return 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic [31:0] alu(input logic [2:0] f3, input logic alt, input logic [31:0] a, input logic [31:0] b);
+        case (f3)
+            3'b000: return alt ? a - b : a + b;
+            3'b001: return a << b[4:0];
+            3'b010: return {31'd0, $signed(a) < $signed(b)};
+            3'b011: return {31'd0, a < b};
+            3'b100: return a ^ b;
+            3'b101: return alt ? 32'($signed(a) >>> b[4:0]) : a >> b[4:0];
+            3'b110: return a | b;
+            default: return a & b;
+        endcase
+    endfunction
+
+    function automatic logic taken(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
+        case (f3)
+            3'b000: return a == b;
+            3'b001: return a != b;
+            3'b100: return $signed(a) < $signed(b);
+            3'b101: return $signed(a) >= $signed(b);
+            3'b110: return a < b;
+            default: return a >= b;
+        endcase
+    endfunction
+
+    // the value rd must get, given the operands (loads: whatever memory returned)
+    function automatic logic [31:0] spec_rd(input logic [31:0] x, input logic [31:0] pc,
+                                            input logic [31:0] a, input logic [31:0] b,
+                                            input logic [31:0] ld);
+        case (x[6:0])
+            7'b0110111: return imm_u(x);
+            7'b0010111: return pc + imm_u(x);
+            7'b1101111, 7'b1100111: return pc + 32'd4;
+            7'b0000011: return ld;
+            7'b0010011: return alu(x[14:12], x[14:12] == 3'b101 && x[30], a, imm_i(x));
+            default:    return alu(x[14:12], x[30], a, b);       // OP
+        endcase
+    endfunction
+    function automatic logic [31:0] spec_next(input logic [31:0] x, input logic [31:0] pc,
+                                              input logic [31:0] a, input logic [31:0] b);
+        case (x[6:0])
+            7'b1101111: return pc + imm_j(x);
+            7'b1100111: return (a + imm_i(x)) & ~32'd1;
+            7'b1100011: return taken(x[14:12], a, b) ? pc + imm_b(x) : pc + 32'd4;
+            default:    return pc + 32'd4;
+        endcase
+    endfunction
+
+    // ---- the RVFI record, collected stage by stage ----------------------------------------
+    // ID -> EX: ID/EX loads every cycle (en = 1), so this follows it exactly
+    logic [31:0] ex_insn;
+    always @(posedge clk) ex_insn <= dut.id_instr;
+
+    // EX -> MEM: operands as used (after forwarding), and the next pc as EX decided it
+    logic [31:0] mem_insn, mem_pc, mem_rs1, mem_rs2, mem_next;
+    always @(posedge clk) begin
+        mem_insn <= ex_insn;
+        mem_pc   <= dut.id_ex_q.pc;
+        mem_rs1  <= dut.op_a;
+        mem_rs2  <= dut.op_b;
+        mem_next <= dut.redirect_taken ? dut.redirect_target : dut.id_ex_q.pc + 32'd4;
+    end
+
+    // MEM -> WB: plus the memory access MEM made
+    logic [31:0] wb_insn, wb_pc, wb_rs1, wb_rs2, wb_next, wb_maddr, wb_mwdata;
+    logic        wb_mwe, wb_mre;
+    logic [2:0]  wb_mf3;
+    always @(posedge clk) begin
+        wb_insn   <= mem_insn;
+        wb_pc     <= mem_pc;
+        wb_rs1    <= mem_rs1;
+        wb_rs2    <= mem_rs2;
+        wb_next   <= mem_next;
+        wb_maddr  <= dmem_addr;
+        wb_mwdata <= dmem_wdata;
+        wb_mwe    <= dmem_we;
+        wb_mre    <= dmem_re;
+        wb_mf3    <= funct3;
+    end
+
+    // retirement: the instruction in WB this cycle
+    logic        rvfi_valid, rd_we;
+    logic [4:0]  rd;
+    logic [31:0] rd_wdata;
+    assign rvfi_valid = rst_n && dut.mem_wb_q.valid;
+    assign rd_we      = dut.mem_wb_q.RegWrite;
+    assign rd         = dut.mem_wb_q.rd;
+    assign rd_wdata   = dut.wb_data;
+
+    logic [4:0] rs1, rs2;
+    assign rs1 = wb_insn[19:15];
+    assign rs2 = wb_insn[24:20];
+
+    // ---- assumptions: the instruction stream --------------------------------------------
+    always @(*) begin
+        if (rst_n && dut.if_id_q.valid) assume(legal(dut.id_instr));
+        // the instruction in EX goes somewhere 4-byte aligned (no misaligned-fetch trap).
+        // Stated on the *spec's* next pc, not the pipeline's: assuming the pipeline's own
+        // target is aligned would hide a pipeline that computes it wrong (a JALR that forgets
+        // to clear bit 0 was missed exactly that way, see mutate.py)
+        if (rst_n && dut.id_ex_q.valid) assume(spec_next(ex_insn, dut.id_ex_q.pc, dut.op_a, dut.op_b) % 4 == 0);
+    end
+
+    // ---- insn: each retired instruction against the spec -----------------------------------
+    logic [31:0] exp_rd, exp_next;
+    assign exp_rd   = spec_rd(wb_insn, wb_pc, wb_rs1, wb_rs2, dmem_rdata);
+    assign exp_next = spec_next(wb_insn, wb_pc, wb_rs1, wb_rs2);
+
+    logic is_alu, is_ctrl, is_mem, chk_insn;
+    assign is_alu   = wb_insn[6:0] == 7'b0110011 || wb_insn[6:0] == 7'b0010011;
+    assign is_mem   = wb_insn[6:0] == 7'b0000011 || wb_insn[6:0] == 7'b0100011 || wb_insn[6:0] == 7'b0001111;
+    assign is_ctrl  = !is_alu && !is_mem;
+    assign chk_insn = (CHK_INSN_ALU && is_alu) || (CHK_INSN_CTRL && is_ctrl) || (CHK_INSN_MEM && is_mem);
+
+    always @(*) begin
+        if (rvfi_valid && chk_insn) begin
+            if (writes_rd(wb_insn) && wb_insn[11:7] != 5'd0) begin
+                insn_rd_we:   assert(rd_we && rd == wb_insn[11:7]);
+                insn_rd_data: assert(rd_wdata == exp_rd);
+            end else begin
+                insn_no_rd:   assert(!rd_we || rd == 5'd0);
+            end
+            insn_next: assert(wb_next == exp_next);
+            if (wb_insn[6:0] == 7'b0100011) begin
+                insn_st:      assert(wb_mwe && !wb_mre && wb_mf3 == wb_insn[14:12]
+                                     && wb_maddr == wb_rs1 + imm_s(wb_insn) && wb_mwdata == wb_rs2);
+            end else if (wb_insn[6:0] == 7'b0000011) begin
+                insn_ld:      assert(wb_mre && !wb_mwe && wb_mf3 == wb_insn[14:12]
+                                     && wb_maddr == wb_rs1 + imm_i(wb_insn));
+            end else begin
+                insn_nomem:   assert(!wb_mwe && !wb_mre);
+            end
+        end
+    end
+
+    // ---- mem: no store from a bubble or a killed instruction --------------------------------
+    always @(*) if (CHK_PC && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
+
+    // ---- reg: operands are what the register file holds, architecturally -------------------
+    // One register is watched, chosen by the solver (a free constant: a flop that keeps its
+    // unconstrained initial value). The register file resets to zero.
+    logic [4:0]  wr;
+    always @(posedge clk) wr <= wr;
+    logic [31:0] shadow;
+    always @(posedge clk) begin
+        if (!rst_n)                                  shadow <= 32'd0;
+        else if (rvfi_valid && rd_we && rd == wr)    shadow <= (wr == 5'd0) ? 32'd0 : rd_wdata;
+    end
+    always @(*) begin
+        if (CHK_REG && rvfi_valid) begin
+            if (uses_rs1(wb_insn) && rs1 == wr) reg_rs1: assert(wb_rs1 == shadow);
+            if (uses_rs2(wb_insn) && rs2 == wr) reg_rs2: assert(wb_rs2 == shadow);
+        end
+    end
+
+    // ---- pc: retired instructions form one unbroken path from the reset vector -------------
+    logic        seen;
+    logic [31:0] expect_pc;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            seen      <= 1'b0;
+            expect_pc <= 32'd0;                      // reset vector
+        end else if (rvfi_valid) begin
+            seen      <= 1'b1;
+            expect_pc <= wb_next;
+        end
+    end
+    always @(*) if (CHK_PC && rvfi_valid) pc_cont: assert(wb_pc == expect_pc);
+
+    // ---- live: something retires at least every LIVE cycles ---------------------------------
+    logic [3:0] idle;
+    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : (idle == 4'hf ? idle : idle + 4'd1);
+    always @(*) if (CHK_PC && rst_n) live: assert(idle < 4'(LIVE));
+
+    // ---- cover: the interesting hazards actually happen -------------------------------------
+    always @(*) begin
+        c_fwd_mem:  cover(rst_n && dut.id_ex_q.valid && dut.fwd_a == 2'b01);
+        c_fwd_wb:   cover(rst_n && dut.id_ex_q.valid && dut.fwd_b == 2'b10);
+        c_loaduse:  cover(rst_n && dut.load_use && dut.if_id_q.valid);
+        c_taken:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100011 && wb_next != wb_pc + 4);
+        c_store:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b0100011);
+        c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);
+    end
+endmodule
