@@ -50,6 +50,8 @@ def run(name):
     r = subprocess.run(["sby", "-f", "isa.sby", task], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
+    if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby
+        m = ["FAIL"]
     fails = re.findall(r"failed assertion \S+\.(\w+)", r.stdout)
     shutil.rmtree(tmp)
     return name, task, (m[-1] if m else "ERROR"), (fails[0] if fails else "")

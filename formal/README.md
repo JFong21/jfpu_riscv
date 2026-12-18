@@ -2,7 +2,7 @@
 
 A small, home-made [riscv-formal](https://github.com/YosysHQ/riscv-formal): the pipeline's
 *retired instructions* are checked against the RV32I spec, for every instruction sequence the
-solver can find, up to 12 cycles from reset. The harness and the reasoning behind every check
+solver can find, up to 12 cycles from reset (20 for the register checks). The harness and the reasoning behind every check
 are in `rv32i_isa_formal.sv`; the JFPU-CNN-SOC repo's `docs/learn/15-formal.md` (section 15.11)
 explains the method for beginners.
 
@@ -33,13 +33,15 @@ boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is 
 
 ```sh
 pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby to the yowasp-* names
+apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
 formal/run_all.sh 4                       # all 21 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
 python3 formal/mutate.py 4                # inject 6 known pipeline bugs, check each is caught
 ```
 
-Results on the cloud container (4 cores), 2026-12-18: all 21 tasks pass, about 19 minutes in
-total. alu/ctrl/mem tasks take 1.5 to 4 minutes each, reg 8 to 10, pc under 1.
+Results on the cloud container (4 cores), 2026-12-18: all 21 tasks pass, about 12 minutes in
+total with 3 jobs. alu/ctrl/mem tasks take 1.5 to 4 minutes each, pc under 1, reg (ABC,
+depth 20) about 15 seconds.
 
 ## Bug injection
 

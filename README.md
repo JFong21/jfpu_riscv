@@ -124,10 +124,10 @@ For the deeper check, `make -C dv regress` runs the cocotb/pyuvm testbench. It
 scoreboards every instruction against a Python ISS and runs constrained-random
 programs. See `dv/README.md`.
 
-For a check that covers *every* instruction sequence up to 12 cycles from reset rather than
-sampled ones, `formal/run_all.sh 4` runs the formal ISA checks (RVFI-style: each retired
+For a check that covers *every* instruction sequence up to 12 cycles from reset (20 for
+the register checks) rather than sampled ones, `formal/run_all.sh 4` runs the formal ISA checks (RVFI-style: each retired
 instruction against the RV32I spec, register and pc consistency, no deadlock, no wrong-path
-stores) in all four memory configs. About 19 minutes on 4 cores. See `formal/README.md`.
+stores) in all four memory configs. About 12 minutes on 4 cores. See `formal/README.md`.
 
 One module at a time:
 
