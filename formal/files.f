@@ -1,0 +1,17 @@
+rv32i_pkg.sv
+rv32i_pipe_if_id.sv
+rv32i_pipe_id_ex.sv
+rv32i_pipe_ex_mem.sv
+rv32i_pipe_mem_wb.sv
+rv32i_control_unit.sv
+rv32i_pc_reg.sv
+rv32i_regfile.sv
+rv32i_imm_gen.sv
+rv32i_target_adder.sv
+rv32i_pc_mux.sv
+rv32i_alu.sv
+rv32i_wb_mux.sv
+rv32i_branch_unit.sv
+rv32i_forwarding_unit.sv
+rv32i_hazard_unit.sv
+rv32i_datapath.sv

@@ -105,6 +105,7 @@ tests/c/          C tests
 tests/env/        crt0, linker script, test.h
 tests/hand_asm/   hand-encoded hex, from before the toolchain existed
 docs/             integration guide, control unit and pipeline specs
+formal/           ISA-level formal checks (SymbiYosys), riscv-formal style, see formal/README.md
 tools/            bin2hex.py
 sim/ waves/       build output and VCDs (gitignored)
 ```
@@ -122,6 +123,11 @@ before committing.
 For the deeper check, `make -C dv regress` runs the cocotb/pyuvm testbench. It
 scoreboards every instruction against a Python ISS and runs constrained-random
 programs. See `dv/README.md`.
+
+For a check that covers *every* instruction sequence up to 12 cycles from reset (20 for
+the register checks) rather than sampled ones, `formal/run_all.sh 4` runs the formal ISA checks (RVFI-style: each retired
+instruction against the RV32I spec, register and pc consistency, no deadlock, no wrong-path
+stores) in all four memory configs. About 12 minutes on 4 cores. See `formal/README.md`.
 
 One module at a time:
 

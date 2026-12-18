@@ -14,6 +14,9 @@ means a minor bump while this is still 0.x.
 - `scripts/ooc_impl.tcl` places and routes an OOC checkpoint, and `IMPL=1 scripts/ooc_sweep.sh`
   runs it for all four configs
 - `dv/`: cocotb + pyuvm testbench with an ISS scoreboard and constrained-random programs
+- `formal/`: SymbiYosys ISA checks in the style of riscv-formal (insn, reg, pc, liveness,
+  no wrong-path stores) for all four memory configs, and `formal/mutate.py`, which injects
+  six pipeline bugs and checks each is caught. No RTL change
 - the in-repo Nexys A7 demo is gone. board designs are separate projects that add
   this repo as a submodule, which is what `docs/integration.md` describes - keeping
   a second copy of gpio/xdc here only made the two drift
