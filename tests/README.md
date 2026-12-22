@@ -72,5 +72,6 @@ coverage in itself. Wrap operands in `opaque()` where the point is to make
 the *core* do the work - otherwise gcc folds the whole test to a constant
 and it proves nothing.
 
-The core has no CSRs and treats `ecall`/`ebreak`/`fence` as no-ops, so
-tests must not rely on traps.
+`csr.S`, `trap.S` and `irq.S` cover the CSRs, traps and interrupts (docs/interrupts.md).
+A test that traps installs its own `mtvec`. MMIO registers 14 and 15 double as the
+external interrupt line: writing 1 to 14 raises it, any write to 15 drops it (test.h).

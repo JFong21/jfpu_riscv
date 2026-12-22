@@ -3,6 +3,7 @@ rtl/rv32i_pipe_if_id.sv
 rtl/rv32i_pipe_id_ex.sv
 rtl/rv32i_pipe_ex_mem.sv
 rtl/rv32i_pipe_mem_wb.sv
+rtl/rv32i_csr.sv
 rtl/rv32i_control_unit.sv
 rtl/rv32i_pc_reg.sv
 rtl/rv32i_regfile.sv
@@ -19,4 +20,5 @@ rtl/rv32i_instr_mem.sv
 rtl/rv32i_data_mem.sv
 rtl/rv32i_base_mem.sv
 rtl/rv32i_dbus.sv
+rtl/rv32i_timer.sv
 rtl/rv32i_core.sv

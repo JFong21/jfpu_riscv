@@ -3,6 +3,7 @@ rv32i_pipe_if_id.sv
 rv32i_pipe_id_ex.sv
 rv32i_pipe_ex_mem.sv
 rv32i_pipe_mem_wb.sv
+rv32i_csr.sv
 rv32i_control_unit.sv
 rv32i_pc_reg.sv
 rv32i_regfile.sv

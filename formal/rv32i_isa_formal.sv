@@ -24,10 +24,22 @@
 // forwarding combination up to the depth of the check. It is bounded: BMC from reset,
 // DEPTH cycles, like riscv-formal. Every instruction sequence of that length is covered.
 //
-// What is assumed (each one is a feature the core does not have, not a shortcut):
-//   - only legal RV32I encodings: the core has no illegal-instruction trap
-//   - no ECALL/EBREAK/CSR (SYSTEM): no traps or CSRs yet; FENCE is a nop, which is legal
+// What is assumed:
+//   - without TRAPS: only legal RV32I encodings, no SYSTEM, interrupt lines low. The insn
+//     checks are about the base ISA, and the trap tasks below cover the rest
+//   - with TRAPS: any instruction word at all, and the three interrupt lines are free
 //   - jump and branch targets (per the spec) are 4-byte aligned: no misaligned-fetch trap
+//
+// trap (TRAPS, CHK_TRAP): the machine-mode trap architecture, against a shadow of the CSRs
+// kept here from the spec (mstatus.MIE/MPIE, mie, mtvec, mepc, mscratch), updated as
+// instructions retire and as traps reach WB:
+//   - no illegal instruction, ecall or ebreak ever retires; each one traps, with the right
+//     mcause and mtval; nothing else takes an exception
+//   - a trap is precise: the instruction it kills is the next one on the path, mepc is its
+//     pc, and execution continues at mtvec (BASE + 4*cause for a vectored interrupt)
+//   - an interrupt is taken only when MIE and its mie bit are set and its line was high,
+//     and it is the highest-priority one; and no instruction retires while one was due
+//   - mret goes to mepc; a CSR read returns the shadow's value, and its write updates it
 // Loads are checked at the datapath boundary (rd gets dmem_rdata); the byte-lane
 // extraction lives in rv32i_dbus, which this harness does not include.
 //
@@ -43,11 +55,14 @@ module rv32i_isa_formal #(
     parameter bit CHK_INSN_CTRL = 1,    // insn, for LUI AUIPC JAL JALR and branches
     parameter bit CHK_INSN_MEM  = 1,    // insn, for loads, stores and FENCE
     parameter bit CHK_REG       = 1,    // reg
-    parameter bit CHK_PC        = 1     // pc, live, mem
+    parameter bit CHK_PC        = 1,    // pc, live, mem
+    parameter bit TRAPS         = 0,    // free instruction words and interrupt lines
+    parameter bit CHK_TRAP      = 0     // trap (needs TRAPS)
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
-    input logic [31:0] dmem_rdata
+    input logic [31:0] dmem_rdata,
+    input logic [2:0]  irq_in            // {ext, timer, soft}, only used with TRAPS
 );
     // reset for the first two cycles, then never again
     logic [1:0] rcnt = 0;
@@ -58,11 +73,14 @@ module rv32i_isa_formal #(
     logic [31:0] imem_addr, dmem_addr, dmem_wdata;
     logic        dmem_re, dmem_we;
     logic [2:0]  funct3;
+    logic [2:0]  mip;                    // {MEIP, MTIP, MSIP}
+    assign mip = TRAPS ? irq_in : 3'b000;
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
-        .dmem_rdata(dmem_rdata), .funct3(funct3)
+        .dmem_rdata(dmem_rdata), .funct3(funct3),
+        .irq_soft(mip[0]), .irq_timer(mip[1]), .irq_ext(mip[2]), .mtime(64'd0)
     );
 
     // ---- the spec -----------------------------------------------------------------------
@@ -90,9 +108,26 @@ module rv32i_isa_formal #(
         endcase
     endfunction
 
+    // SYSTEM, from the privileged spec: ecall, ebreak, mret, wfi, and Zicsr on a CSR that
+    // exists (rv32i_pkg's list: which CSRs exist is the implementation's choice), never a
+    // write to a read-only one
+    function automatic logic is_csr(input logic [31:0] x);
+        return x[6:0] == 7'b1110011 && x[14:12] != 3'b000 && x[14:12] != 3'b100;
+    endfunction
+    function automatic logic csr_writes(input logic [31:0] x);
+        return x[13:12] == 2'b01 || x[19:15] != 5'd0;
+    endfunction
+    function automatic logic legal_sys(input logic [31:0] x);
+        if (x[6:0] != 7'b1110011) return 1'b0;
+        if (x[14:12] == 3'b000)
+            return x == 32'h00000073 || x == 32'h00100073 || x == 32'h30200073 || x == 32'h10500073;
+        return is_csr(x) && rv32i_pkg::csr_exists(x[31:20]) && !(x[31:30] == 2'b11 && csr_writes(x));
+    endfunction
+
     function automatic logic uses_rs1(input logic [31:0] x);
         case (x[6:0])
             7'b1100111, 7'b1100011, 7'b0000011, 7'b0100011, 7'b0010011, 7'b0110011: return 1'b1;
+            7'b1110011: return is_csr(x) && !x[14];
             default: return 1'b0;
         endcase
     endfunction
@@ -102,6 +137,7 @@ module rv32i_isa_formal #(
     function automatic logic writes_rd(input logic [31:0] x);
         case (x[6:0])
             7'b0110111, 7'b0010111, 7'b1101111, 7'b1100111, 7'b0000011, 7'b0010011, 7'b0110011: return 1'b1;
+            7'b1110011: return is_csr(x);
             default: return 1'b0;
         endcase
     endfunction
@@ -159,20 +195,34 @@ module rv32i_isa_formal #(
     always @(posedge clk) ex_insn <= dut.id_instr;
 
     // EX -> MEM: operands as used (after forwarding), and the next pc as EX decided it
+    // a trap leaves a bubble behind it: the record carries it on, marked, with where the
+    // trap sent the pc, so the pc check sees the trap at the point it took effect
     logic [31:0] mem_insn, mem_pc, mem_rs1, mem_rs2, mem_next;
+    logic        mem_trap = 1'b0, mem_irq;
+    logic [3:0]  mem_cause;
+    logic [2:0]  mem_mip;
     always @(posedge clk) begin
-        mem_insn <= ex_insn;
-        mem_pc   <= dut.id_ex_q.pc;
-        mem_rs1  <= dut.op_a;
-        mem_rs2  <= dut.op_b;
-        mem_next <= dut.redirect_taken ? dut.redirect_target : dut.id_ex_q.pc + 32'd4;
+        mem_insn  <= ex_insn;
+        mem_pc    <= dut.id_ex_q.pc;
+        mem_rs1   <= dut.op_a;
+        mem_rs2   <= dut.op_b;
+        mem_next  <= dut.redirect_any ? dut.redirect_any_target : dut.id_ex_q.pc + 32'd4;
+        mem_trap  <= rst_n && dut.trap;
+        mem_irq   <= dut.irq_take;
+        mem_cause <= dut.trap_code;
+        mem_mip   <= mip;            // the lines as EX saw them
     end
 
     // MEM -> WB: plus the memory access MEM made
     logic [31:0] wb_insn, wb_pc, wb_rs1, wb_rs2, wb_next, wb_maddr, wb_mwdata;
-    logic        wb_mwe, wb_mre;
-    logic [2:0]  wb_mf3;
+    logic        wb_mwe, wb_mre, wb_trap = 1'b0, wb_irq;
+    logic [3:0]  wb_cause;
+    logic [2:0]  wb_mf3, wb_mip;
     always @(posedge clk) begin
+        wb_trap   <= rst_n && mem_trap;
+        wb_irq    <= mem_irq;
+        wb_cause  <= mem_cause;
+        wb_mip    <= mem_mip;
         wb_insn   <= mem_insn;
         wb_pc     <= mem_pc;
         wb_rs1    <= mem_rs1;
@@ -200,7 +250,7 @@ module rv32i_isa_formal #(
 
     // ---- assumptions: the instruction stream --------------------------------------------
     always @(*) begin
-        if (rst_n && dut.if_id_q.valid) assume(legal(dut.id_instr));
+        if (!TRAPS && rst_n && dut.if_id_q.valid) assume(legal(dut.id_instr));
         // the instruction in EX goes somewhere 4-byte aligned (no misaligned-fetch trap).
         // Stated on the *spec's* next pc, not the pipeline's: assuming the pipeline's own
         // target is aligned would hide a pipeline that computes it wrong (a JALR that forgets
@@ -241,7 +291,7 @@ module rv32i_isa_formal #(
     end
 
     // ---- mem: no store from a bubble or a killed instruction --------------------------------
-    always @(*) if (CHK_PC && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
 
     // ---- reg: operands are what the register file holds, architecturally -------------------
     // One register is watched, chosen by the solver (a free constant: a flop that keeps its
@@ -267,17 +317,106 @@ module rv32i_isa_formal #(
         if (!rst_n) begin
             seen      <= 1'b0;
             expect_pc <= 32'd0;                      // reset vector
-        end else if (rvfi_valid) begin
+        end else if (rvfi_valid || wb_trap) begin
             seen      <= 1'b1;
             expect_pc <= wb_next;
         end
     end
-    always @(*) if (CHK_PC && rvfi_valid) pc_cont: assert(wb_pc == expect_pc);
+    always @(*) if ((CHK_PC || CHK_TRAP) && (rvfi_valid || wb_trap)) pc_cont: assert(wb_pc == expect_pc);
 
     // ---- live: something retires at least every LIVE cycles ---------------------------------
     logic [3:0] idle;
     always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : (idle == 4'hf ? idle : idle + 4'd1);
-    always @(*) if (CHK_PC && rst_n) live: assert(idle < 4'(LIVE));
+    // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
+    always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
+
+    // ---- trap: the trap architecture, against a shadow of the CSRs ---------------------------
+    logic        sh_mie_bit, sh_mpie;
+    logic [2:0]  sh_mie;                     // {MEIE, MTIE, MSIE}
+    logic [31:0] sh_mtvec, sh_mepc, sh_mscratch;
+
+    logic [11:0] wb_csr;
+    logic [31:0] csr_old, csr_src, csr_new;
+    logic        wb_is_csr, wb_mret, wb_ecall, wb_ebreak, wb_legal, shadowed;
+    assign wb_csr    = wb_insn[31:20];
+    assign wb_is_csr = is_csr(wb_insn);
+    assign wb_mret   = wb_insn == 32'h30200073;
+    assign wb_ecall  = wb_insn == 32'h00000073;
+    assign wb_ebreak = wb_insn == 32'h00100073;
+    assign wb_legal  = legal(wb_insn) || legal_sys(wb_insn);
+    always @(*) begin
+        shadowed = 1'b1;
+        case (wb_csr)
+            12'h300: csr_old = {19'd0, 2'b11, 3'd0, sh_mpie, 3'd0, sh_mie_bit, 3'd0};
+            12'h304: csr_old = {20'd0, sh_mie[2], 3'd0, sh_mie[1], 3'd0, sh_mie[0], 3'd0};
+            12'h305: csr_old = sh_mtvec;
+            12'h340: csr_old = sh_mscratch;
+            12'h341: csr_old = sh_mepc;
+            12'h344: csr_old = {20'd0, wb_mip[2], 3'd0, wb_mip[1], 3'd0, wb_mip[0], 3'd0};
+            default: begin csr_old = 32'd0; shadowed = 1'b0; end
+        endcase
+        csr_src = wb_insn[14] ? {27'd0, wb_insn[19:15]} : wb_rs1;
+        case (wb_insn[13:12])
+            2'b01:   csr_new = csr_src;
+            2'b10:   csr_new = csr_old | csr_src;
+            default: csr_new = csr_old & ~csr_src;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sh_mie_bit <= 1'b0; sh_mpie <= 1'b0; sh_mie <= 3'd0;
+            sh_mtvec <= 32'd0; sh_mepc <= 32'd0; sh_mscratch <= 32'd0;
+        end else if (wb_trap) begin
+            sh_mepc    <= wb_pc;
+            sh_mpie    <= sh_mie_bit;
+            sh_mie_bit <= 1'b0;
+        end else if (rvfi_valid) begin
+            if (wb_mret) begin
+                sh_mie_bit <= sh_mpie;
+                sh_mpie    <= 1'b1;
+            end
+            if (wb_is_csr && csr_writes(wb_insn)) case (wb_csr)
+                12'h300: begin sh_mie_bit <= csr_new[3]; sh_mpie <= csr_new[7]; end
+                12'h304: sh_mie      <= {csr_new[11], csr_new[7], csr_new[3]};
+                12'h305: sh_mtvec    <= {csr_new[31:2], 1'b0, csr_new[0]};   // MODE 0/1 only
+                12'h340: sh_mscratch <= csr_new;
+                12'h341: sh_mepc     <= {csr_new[31:2], 2'b00};
+                default: ;
+            endcase
+        end
+    end
+
+    // what is pending and enabled, as EX saw it for the instruction now in WB
+    logic [2:0] due;
+    assign due = sh_mie_bit ? (sh_mie & wb_mip) : 3'd0;
+    logic [3:0] exp_irq;                     // the highest priority: external, software, timer
+    assign exp_irq = due[2] ? 4'd11 : due[0] ? 4'd3 : 4'd7;
+    logic [31:0] exp_vec;
+    assign exp_vec = {sh_mtvec[31:2], 2'b00} + ((wb_irq && sh_mtvec[0]) ? {26'd0, wb_cause, 2'b00} : 32'd0);
+
+    always @(*) begin
+        if (CHK_TRAP && rvfi_valid) begin
+            trap_no_illegal: assert(wb_legal && !wb_ecall && !wb_ebreak);
+            irq_not_missed:  assert(due == 3'd0);
+            if (wb_mret) mret_next: assert(wb_next == sh_mepc);
+            if (wb_is_csr && shadowed && wb_insn[11:7] != 5'd0) csr_read: assert(rd_we && rd_wdata == csr_old);
+        end
+        if (CHK_TRAP && wb_trap) begin
+            trap_vector: assert(wb_next == exp_vec);
+            trap_mepc:   assert(dut.u_csr.mepc == wb_pc[31:2]);
+            trap_cause:  assert(dut.u_csr.mcause_irq == wb_irq && dut.u_csr.mcause_code == wb_cause);
+            if (wb_irq) begin
+                irq_enabled: assert(due != 3'd0 && wb_cause == exp_irq);
+            end else begin
+                exc_due:     assert(!wb_legal || wb_ecall || wb_ebreak);
+                exc_cause:   assert(wb_cause == (!wb_legal ? 4'd2 : wb_ebreak ? 4'd3 : 4'd11));
+                exc_tval:    assert(dut.u_csr.mtval == (!wb_legal ? (wb_insn[1:0] == 2'b11 ? wb_insn : {16'd0, wb_insn[15:0]})
+                                                  : wb_ebreak ? wb_pc : 32'd0));
+                exc_no_irq:  assert(due == 3'd0);    // an interrupt due would have won
+            end
+        end
+    end
 
     // ---- cover: the interesting hazards actually happen -------------------------------------
     always @(*) begin
@@ -287,5 +426,14 @@ module rv32i_isa_formal #(
         c_taken:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100011 && wb_next != wb_pc + 4);
         c_store:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b0100011);
         c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);
+        if (TRAPS) begin
+            c_irq:        cover(wb_trap && wb_irq);
+            c_irq_vec:    cover(wb_trap && wb_irq && sh_mtvec[0]);
+            c_illegal:    cover(wb_trap && !wb_irq && !wb_legal);
+            c_ecall:      cover(wb_trap && !wb_irq && wb_ecall);
+            c_mret:       cover(rvfi_valid && wb_mret && sh_mpie);
+            c_csr_fwd:    cover(rst_n && dut.id_ex_q.valid && dut.id_ex_q.Csr && dut.fwd_a == 2'b01);
+            c_irq_branch: cover(rst_n && dut.irq_take && dut.redirect_taken);
+        end
     end
 endmodule

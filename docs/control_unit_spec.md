@@ -59,11 +59,11 @@ below the main table).
 | `fence` | `0001111` | — | — | — | — | 0 | 0 | 0 | — | 0 | 0 | — |
 | `ecall`/`ebreak` | `1110011` | — | — | — | — | 0 | 0 | 0 | — | 0 | 0 | — |
 
-`x` = don't care (safe to tie to 0 in your default case). `fence` and
-`ecall`/`ebreak` are listed for completeness per the reference doc, but
-per that doc's build order, treat them as no-ops for now (RegWrite=0,
-MemRead=0, MemWrite=0, PC just advances normally) — full trap handling
-is a later-stage concern.
+`x` = don't care (safe to tie to 0 in your default case). `fence` is a nop.
+`ecall`/`ebreak` set the `Ecall`/`Ebreak` outputs and nothing else; SYSTEM also decodes
+`mret` and the six Zicsr instructions (`Csr`, `RegWrite`, `uses_rs1` for the register forms),
+and anything that isn't a legal encoding raises `Illegal` with every other output off. The
+datapath turns those into traps in EX: see [interrupts.md](interrupts.md).
 
 ### R-type ALUOp sub-table (needs funct3 + funct7)
 

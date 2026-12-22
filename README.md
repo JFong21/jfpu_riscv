@@ -21,10 +21,14 @@ In order, no branch prediction.
 - `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
   forwarding them works like anything else
 - the register file reads write-first, which is what covers a producer and consumer three apart
+- machine-mode traps and interrupts, taken in EX: Zicsr, the M-mode CSRs and counters,
+  illegal-instruction/`ecall`/`ebreak` exceptions, `mret`, software/timer/external interrupts,
+  and a CLINT-style timer. See `docs/interrupts.md`
 
 ## Using it
 
-`rv32i_core` is the block. Ports are `clk`, `rst_n`, and a Wishbone B4 pipelined master.
+`rv32i_core` is the block. Ports are `clk`, `rst_n`, `irq_ext_i` (the machine external
+interrupt, tie to 0 if unused), and a Wishbone B4 pipelined master.
 
 | parameter | default | |
 |---|---|---|
@@ -32,6 +36,8 @@ In order, no branch prediction.
 | `IMEM_WORDS` / `DMEM_WORDS` | 1024 | memory depth in 32-bit words |
 | `IMEM_SYNC` / `DMEM_SYNC` | 0 | 0 = LUTRAM, 1 = block RAM. same cycle timing either way |
 | `IO_BASE` / `IO_MASK` | `0x1000_0000` / `0xF000_0000` | an address is MMIO when `(addr & IO_MASK) == IO_BASE` |
+| `TIMER_EN` / `TIMER_BASE` | 1 / `0x1F00_0000` | the core's own mtime/mtimecmp/msip, 64 KiB that never reach the bus |
+| `TIMER_DIV` | 1 | mtime counts every `TIMER_DIV` clocks |
 
 Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
 
@@ -190,7 +196,7 @@ to catch.
   missed 100 MHz by 0.195 ns before the branch comparator went in
 - a MEM-stage stall, so Wishbone slaves can take more than one cycle
 - `riscv-tests` compliance binaries
-- no CSRs. `ecall`/`ebreak`/`fence` decode to nops, so nothing can lean on traps
+- misaligned load/store traps (they drop the low address bits), a PLIC, debug mode
 
 ## References
 

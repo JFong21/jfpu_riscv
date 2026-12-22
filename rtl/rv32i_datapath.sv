@@ -1,6 +1,10 @@
 // 5-stage in-order rv32i rv32i_datapath
 // IMEM_SYNC has to match rv32i_instr_mem's SYNCHRONOUS - rv32i_core passes the same value to both
 // data reads always come back in WB, see rv32i_dbus
+//
+// traps and interrupts are taken in EX, see rv32i_csr for why that is the commit point. A trap
+// kills the instruction in EX (nothing it does reaches EX/MEM) and everything younger, and
+// redirects fetch the same way a taken branch does
 
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
@@ -19,7 +23,13 @@ module rv32i_datapath import rv32i_pkg::*; #(
     output logic         dmem_re,
     output logic         dmem_we,
     input  logic [31:0]  dmem_rdata,        // the WB-stage load's data, not the MEM one's
-    output logic [2:0]   funct3
+    output logic [2:0]   funct3,
+
+    // interrupt lines, each straight from a flop in clk's domain - see rv32i_csr
+    input  logic         irq_soft,
+    input  logic         irq_timer,
+    input  logic         irq_ext,
+    input  logic [63:0]  mtime
 );
 
     if_id_t  if_id_d,  if_id_q;
@@ -28,8 +38,12 @@ module rv32i_datapath import rv32i_pkg::*; #(
     mem_wb_t mem_wb_d, mem_wb_q;
 
     logic        pc_en, if_id_en, if_id_flush, id_ex_flush, load_use;
-    logic        redirect_taken;
+    logic        redirect_taken;            // a branch or jump in EX
     logic [31:0] redirect_target;
+    logic        sys_redirect;              // a trap or mret in EX
+    logic [31:0] sys_target;
+    logic        redirect_any;              // either: what the PC and the flushes act on
+    logic [31:0] redirect_any_target;
     logic [31:0] wb_data;
 
     // IF stage
@@ -44,9 +58,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     );
 
     rv32i_pc_mux  u_pc_mux (
-        .pc_plus_4        (pc_plus_4      ),
-        .redirect_target  (redirect_target),
-        .redirect_taken   (redirect_taken ),
+        .pc_plus_4        (pc_plus_4          ),
+        .redirect_target  (redirect_any_target),
+        .redirect_taken   (redirect_any       ),
         .pc_next          (pc_next        )
     );
 
@@ -102,6 +116,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic       ALUSrcA, ALUSrcB, RegWrite, MemRead, MemWrite, Branch, Jump, JumpSrc;
     logic [1:0] WBSel;
     logic       uses_rs1, uses_rs2;
+    logic       Csr, Mret, Ecall, Ebreak, Illegal;
 
     assign opcode    = id_instr[6:0];
     assign id_funct3 = id_instr[14:12];
@@ -114,6 +129,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .opcode      (opcode   ),
         .funct3      (id_funct3),
         .funct7      (funct7   ),
+        .instr       (id_instr ),
 
         .ALUOp       (ALUOp    ),
         .ALUSrcA     (ALUSrcA  ),
@@ -127,7 +143,12 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .Jump        (Jump     ),
         .JumpSrc     (JumpSrc  ),
         .uses_rs1    (uses_rs1 ),
-        .uses_rs2    (uses_rs2 )
+        .uses_rs2    (uses_rs2 ),
+        .Csr         (Csr      ),
+        .Mret        (Mret     ),
+        .Ecall       (Ecall    ),
+        .Ebreak      (Ebreak   ),
+        .Illegal     (Illegal  )
     );
 
     rv32i_regfile  u_regfile (
@@ -168,6 +189,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
         Jump:      Jump,
         JumpSrc:   JumpSrc,
         WBSel:     WBSel,
+        Csr:       Csr,
+        Mret:      Mret,
+        Trap:      Illegal || Ecall || Ebreak,
+        TrapCause: Illegal ? EXC_ILLEGAL : Ebreak ? EXC_EBREAK : EXC_ECALL,
+        instr:     id_instr,
         valid:     if_id_q.valid
     };
 
@@ -180,7 +206,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .ex_rd           (id_ex_q.rd      ),
         .mem_MemRead     (ex_mem_q.MemRead),
         .mem_rd          (ex_mem_q.rd     ),
-        .redirect_taken  (redirect_taken  ),
+        .redirect_taken  (redirect_any    ),
         .pc_en           (pc_en           ),
         .if_id_en        (if_id_en        ),
         .if_id_flush     (if_id_flush     ),
@@ -262,10 +288,64 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .redirect_taken  (redirect_taken)
     );
 
+    // ---- traps
+    // an interrupt goes on the next valid instruction to reach EX; it beats that instruction's
+    // own exception, which comes back after mret re-runs it. irq_pending is all flops, so the
+    // trap decision is early; only redirect_taken is late, and it just gets OR'd in after
+    logic        irq_pending, ex_v, irq_take, exc_take, trap, mret_take, retire;
+    logic [3:0]  irq_code, trap_code;
+    logic [31:0] trap_vector, mepc, trap_tval, csr_rdata;
+
+    assign ex_v      = id_ex_q.valid;
+    assign irq_take  = ex_v && irq_pending;
+    assign exc_take  = ex_v && id_ex_q.Trap && !irq_pending;
+    assign trap      = irq_take || exc_take;
+    assign mret_take = ex_v && id_ex_q.Mret && !irq_pending;
+    assign trap_code = irq_take ? irq_code : id_ex_q.TrapCause;
+    // mtval: the instruction bits for an illegal one (only the low 16 for a 16-bit-length
+    // encoding, bits 1:0 != 11), the pc for ebreak, 0 otherwise
+    assign trap_tval = irq_take                         ? 32'd0         :
+                       id_ex_q.TrapCause == EXC_ILLEGAL ? (id_ex_q.instr[1:0] == 2'b11 ? id_ex_q.instr
+                                                          : {16'd0, id_ex_q.instr[15:0]}) :
+                       id_ex_q.TrapCause == EXC_EBREAK  ? id_ex_q.pc    : 32'd0;
+
+    assign sys_redirect        = trap || mret_take;
+    assign sys_target          = mret_take ? mepc : trap_vector;
+    assign redirect_any        = sys_redirect || redirect_taken;
+    assign redirect_any_target = sys_redirect ? sys_target : redirect_target;
+    assign retire              = ex_v && !trap;
+
+    rv32i_csr  u_csr (
+        .clk         (clk                       ),
+        .rst_n       (rst_n                     ),
+        .csr_en      (ex_v && id_ex_q.Csr && !irq_pending),
+        .csr_op      (id_ex_q.funct3            ),
+        .csr_addr    (id_ex_q.imm[11:0]         ),
+        .csr_zimm    (id_ex_q.rs1               ),
+        .csr_src     (op_a                      ),
+        .csr_rdata   (csr_rdata                 ),
+        .trap        (trap                      ),
+        .trap_irq    (irq_take                  ),
+        .trap_code   (trap_code                 ),
+        .trap_pc     (id_ex_q.pc                ),
+        .trap_tval   (trap_tval                 ),
+        .mret        (mret_take                 ),
+        .retire      (retire                    ),
+        .irq_soft    (irq_soft                  ),
+        .irq_timer   (irq_timer                 ),
+        .irq_ext     (irq_ext                   ),
+        .mtime       (mtime                     ),
+        .irq_pending (irq_pending               ),
+        .irq_code    (irq_code                  ),
+        .trap_vector (trap_vector               ),
+        .mepc_o      (mepc                      )
+    );
+
     // lui/jal/jalr writeback values are already known at EX, so fold them in here
-    // otherwise forwarding ex_result hands the consumer raw ALU garbage
+    // otherwise forwarding ex_result hands the consumer raw ALU garbage. a CSR read too
     always_comb begin
-        case (id_ex_q.WBSel)
+        if (id_ex_q.Csr) ex_result = csr_rdata;
+        else case (id_ex_q.WBSel)
             2'b10:   ex_result = id_ex_q.pc_plus_4;
             2'b11:   ex_result = id_ex_q.imm;
             default: ex_result = alu_result;
@@ -274,16 +354,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     // store_data taps op_b, upstream of the ALUSrcB mux
     // a store sets ALUSrcB, so the ALU never sees rs2 at all
+    // a trap kills the instruction here: none of its effects go on to MEM
     assign ex_mem_d = '{
         ex_result:  ex_result,
         store_data: op_b,
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
         WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite,
-        MemRead:    id_ex_q.MemRead,
-        MemWrite:   id_ex_q.MemWrite,
-        valid:      id_ex_q.valid
+        RegWrite:   id_ex_q.RegWrite && !trap,
+        MemRead:    id_ex_q.MemRead  && !trap,
+        MemWrite:   id_ex_q.MemWrite && !trap,
+        valid:      retire
     };
 
     rv32i_pipe_ex_mem  u_pipe_ex_mem (

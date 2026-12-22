@@ -12,6 +12,17 @@
 // Wishbone port here (+0x00..+0x3c), reset to zero for every test
 #define MMIO_BASE   0x10000000
 
+// the testbench's external interrupt line: a write of 1 to MMIO register 14 raises it,
+// any write to register 15 drops it (tb_firmware.cpp, dv/tb/env.py)
+#define IRQ_RAISE   (MMIO_BASE + 0x38)
+#define IRQ_ACK     (MMIO_BASE + 0x3c)
+
+// rv32i_core's timer (rv32i_timer.sv), CLINT layout
+#define TIMER_BASE  0x1f000000
+#define MSIP        (TIMER_BASE + 0x0000)
+#define MTIMECMP    (TIMER_BASE + 0x4000)
+#define MTIME       (TIMER_BASE + 0xbff8)
+
 #ifdef __ASSEMBLER__
 
 // x27 carries the subtest number so a failure says which check broke;

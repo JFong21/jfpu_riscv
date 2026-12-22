@@ -1,10 +1,15 @@
 // main control - opcode/funct3/funct7 in, every rv32i_datapath control signal out
+//
+// also the illegal-instruction check: anything that isn't an rv32i + Zicsr encoding this core
+// runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
+// rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
 
 
 module rv32i_control_unit import rv32i_pkg::*; (
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
     input  logic [6:0] funct7,
+    input  logic [31:0] instr,     // the whole word, for SYSTEM and the CSR address
 
     output logic [3:0] ALUOp,
     output logic       ALUSrcA,
@@ -19,8 +24,21 @@ module rv32i_control_unit import rv32i_pkg::*; (
     output logic       JumpSrc,
     // lui/auipc/jal park immediate bits where rs1/rs2 live - these say when the field is really a register
     output logic       uses_rs1,   // so rv32i_hazard_unit doesn't stall on a coincidence
-    output logic       uses_rs2
+    output logic       uses_rs2,
+    output logic       Csr,        // csrrw/csrrs/csrrc and their immediate forms
+    output logic       Mret,
+    output logic       Ecall,
+    output logic       Ebreak,
+    output logic       Illegal
 );
+
+    logic legal;     // the encoding exists; Illegal is its inverse, with every other output off
+
+    // a CSR instruction writes unless it is csrrs/csrrc with rs1 (or uimm) = 0
+    logic       csr_writes;
+    logic [11:0] csr_addr;
+    assign csr_addr   = instr[31:20];
+    assign csr_writes = (funct3[1:0] == 2'b01) || (instr[19:15] != 5'd0);
 
 
     always_comb begin
@@ -37,9 +55,16 @@ module rv32i_control_unit import rv32i_pkg::*; (
         JumpSrc  = 1'b0;
         uses_rs1 = 1'b0;
         uses_rs2 = 1'b0;
+        Csr      = 1'b0;
+        Mret     = 1'b0;
+        Ecall    = 1'b0;
+        Ebreak   = 1'b0;
+        legal    = 1'b1;
 
         case (opcode)
             OP_RTYPE: begin
+                legal    = (funct7 == 7'b0000000) ||
+                           (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101));
                 RegWrite = 1'b1;
                 uses_rs1 = 1'b1;
                 uses_rs2 = 1'b1;
@@ -57,6 +82,9 @@ module rv32i_control_unit import rv32i_pkg::*; (
             end
 
             OP_ITYPE: begin
+                // shift amounts are 5 bits: slli needs funct7 0, srli/srai 0 or 0100000
+                legal    = funct3 == 3'b001 ? (funct7 == 7'b0000000) :
+                           funct3 == 3'b101 ? (funct7 == 7'b0000000 || funct7 == 7'b0100000) : 1'b1;
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 uses_rs1 = 1'b1;
@@ -74,6 +102,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
             end
 
             OP_LOAD: begin
+                legal    = funct3 != 3'b011 && funct3 != 3'b110 && funct3 != 3'b111;
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 MemRead  = 1'b1;
@@ -82,6 +111,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
             end
 
             OP_STORE: begin
+                legal    = funct3[2:1] == 2'b00 || funct3 == 3'b010;
                 ALUSrcB  = 1'b1;
                 imm_fmt  = IMM_S;
                 MemWrite = 1'b1;
@@ -90,6 +120,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
             end
 
             OP_BRANCH: begin
+                legal    = funct3[2:1] != 2'b01;
                 imm_fmt  = IMM_B;
                 Branch   = 1'b1;
                 uses_rs1 = 1'b1;
@@ -113,6 +144,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
             end
 
             OP_JALR: begin
+                legal    = funct3 == 3'b000;
                 ALUSrcB  = 1'b1;
                 RegWrite = 1'b1;
                 WBSel    = 2'b10;
@@ -134,10 +166,44 @@ module rv32i_control_unit import rv32i_pkg::*; (
                 RegWrite = 1'b1;
             end
 
-            OP_FENCE, OP_SYSTEM: ; // treated as nops for now
+            // fence orders nothing on a single in-order hart with no caches, so it runs as a nop.
+            // fence.i (funct3 001) isn't implemented: there is no way to write the IMEM anyway
+            OP_FENCE: legal = funct3 == 3'b000;
 
-            default: ;
+            OP_SYSTEM: begin
+                if (funct3 == 3'b000) begin
+                    // wfi is a legal nop: the spec lets it return at once
+                    Ecall  = instr == INSN_ECALL;
+                    Ebreak = instr == INSN_EBREAK;
+                    Mret   = instr == INSN_MRET;
+                    legal  = Ecall || Ebreak || Mret || instr == INSN_WFI;
+                end else begin
+                    // funct3 100 is not a CSR op. The top two address bits 11 mean read-only
+                    legal    = funct3 != 3'b100 && csr_exists(csr_addr) &&
+                               !(csr_addr[11:10] == 2'b11 && csr_writes);
+                    Csr      = 1'b1;
+                    RegWrite = 1'b1;
+                    uses_rs1 = !funct3[2];          // csrrwi/si/ci take uimm from the rs1 field
+                end
+            end
+
+            default: legal = 1'b0;
         endcase
+
+        // an illegal instruction does nothing on its way down the pipe
+        if (!legal) begin
+            RegWrite = 1'b0;
+            MemRead  = 1'b0;
+            MemWrite = 1'b0;
+            Branch   = 1'b0;
+            Jump     = 1'b0;
+            WBSel    = 2'b00;
+            uses_rs1 = 1'b0;
+            uses_rs2 = 1'b0;
+            Csr      = 1'b0;
+        end
     end
+
+    assign Illegal = !legal;
 
 endmodule
