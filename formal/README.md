@@ -20,18 +20,23 @@ access MEM made. Then:
 | pc | `pc_` | each retired pc is the previous one's next pc, from the reset vector |
 | live | `pc_` | an instruction retires at least every 7 cycles |
 | mem | `pc_`, `trap_` | only valid instructions drive a store onto the data bus |
-| trap | `trap_` | the trap architecture (docs/interrupts.md) against a shadow of the CSRs kept from the spec: no illegal/ecall/ebreak retires and each traps with the right mcause/mtval; traps are precise (the killed instruction is the next on the path, mepc is its pc, the pc goes to mtvec or BASE+4*cause); an interrupt is taken only when enabled and pending and is the highest priority, and no instruction retires while one was due; mret goes to mepc; CSR reads return the shadow's value |
+| trap | `trap_` | the trap architecture (docs/interrupts.md) against a shadow of the CSRs kept from the spec: no illegal/ecall/ebreak and no misaligned load, store, jump or taken branch retires, and each traps with the right mcause/mtval (address or target for a misaligned one); traps are precise (the killed instruction is the next on the path, mepc is its pc, the pc goes to mtvec or BASE+4*cause); an interrupt is taken only when enabled and pending and is the highest priority, and no instruction retires while one was due; mret goes to mepc; CSR reads return the shadow's value |
 | reg, with traps | `regtrap_` | the reg check with any instruction word and free interrupt lines: forwarding into and out of CSR instructions, and around traps |
+| all, with bus waits | `stall_` | mem, pc, reg and trap again with `STALLS=1`: whenever MEM holds a load or store, the solver may hold the bus (`mem_stall`) for any number of cycles. Nothing may retire, commit, trap or write twice, and forwarding must survive the frozen pipeline. i0d0 and i1d1 only, depth 12 |
 
 Each runs in all four memory configurations, suffix `iXdY` = `IMEM_SYNC=X, DMEM_SYNC=Y`.
 `covertrap` shows an interrupt (direct and vectored), an illegal instruction, an ecall, an mret,
-a forwarded CSR source and an interrupt on a taken branch are all reachable.
+a forwarded CSR source, an interrupt on a taken branch, and misaligned load, store, jalr and
+branch traps (plus a not-taken branch to a misaligned target that retires) are all reachable.
+`coverstall` adds a load held by a 2-cycle wait, a forward right after a wait, and an
+interrupt taken the cycle a wait ends.
 `cover` shows the hazards the checks exist for actually happen: EX/MEM and MEM/WB forwards, a
 load-use stall, a taken branch, a store, a JALR depending on a recent write.
 
-Assumptions: without traps (`alu_` to `pc_`), legal RV32I encodings only and interrupt lines low;
-the `trap_`/`regtrap_` tasks take any instruction word and any interrupt lines. Spec
-jump/branch targets are 4-byte aligned everywhere. Loads are checked at the datapath
+Assumptions: without traps (`alu_` to `pc_`), legal RV32I encodings only, interrupt lines low,
+and no misaligned access or jump/branch target (assumed on the spec's values);
+the `trap_`/`regtrap_` tasks take any instruction word and any interrupt lines, so misaligned
+accesses and targets happen there. Bus waits only in the `stall_` tasks and `coverstall`. Loads are checked at the datapath
 boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is not included.
 
 ## Running
@@ -39,15 +44,17 @@ boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is 
 ```sh
 pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby to the yowasp-* names
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
-formal/run_all.sh 4                       # all 30 tasks, 4 at a time; writes formal/results.txt
+formal/run_all.sh 4                       # all 39 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 18 known bugs (6 pipeline, 12 trap), check each is caught
+python3 formal/mutate.py 4                # inject 28 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall), check each is caught
 ```
 
-Results on the cloud container (4 cores), 2026-12-22: all 30 tasks pass, about 25 minutes in
-total with 3 jobs (another simulation was sharing the cores). alu/ctrl/mem tasks take 1.5 to
-4 minutes each, pc under 1, reg (ABC, depth 20) about 15 seconds, trap/regtrap (ABC, depth 16)
-about 5 minutes each.
+Results on the cloud container (4 cores), 2026-12-22: all 39 tasks pass in 24.5 minutes with
+4 jobs (a simulation was sharing one core). alu/ctrl/mem tasks take 1.5 to 4 minutes each, pc
+under 1, reg (ABC, depth 20) about 15 seconds, trap/regtrap (ABC, depth 16) about 5 minutes
+each, stall_* (depth 12) 1 to 5 minutes. A free bus wait makes every step much harder for the
+solver (trap at depth 11 took 134 s with waits against 6 s without), hence the lower depth and
+the two extreme memory configurations only.
 
 ## Bug injection
 
@@ -73,6 +80,16 @@ about 5 minutes each.
 | mret leaves MIE off | trap (`irq_not_missed`) |
 | ebreak mtval 0 | trap (`exc_tval`) |
 | CSR rs1 not counted for the load-use stall | regtrap (`reg_rs1`) |
+| lh/lhu/sh at an odd address not checked | trap (`no_misaligned`) |
+| lw/sw checks only address bit 1 | trap (`no_misaligned`) |
+| a branch to a misaligned target traps even when not taken | trap |
+| jal/jalr target checked on bit 0 instead of bit 1 | trap |
+| misaligned load/store mtval = pc | trap (`exc_tval`) |
+| misaligned store reported as a load (mcause 4) | trap (`exc_cause`) |
+| ID/EX keeps moving during a bus wait | stall_pc |
+| IF/ID keeps moving during a bus wait | stall_pc |
+| EX commits (traps, retires) during a bus wait | stall_trap |
+| MEM/WB keeps moving during a bus wait | stall_reg |
 
 The JALR mutant was first *missed*: the harness assumed the pipeline's own jump target was
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption

@@ -1,4 +1,4 @@
-// same deal as tb_pipe_ex_mem - no stall, no flush, just advance and clear
+// same deal as tb_pipe_ex_mem - no flush: advance with en, hold without it, clear on reset
 
 #include <cstdio>
 #include <verilated.h>
@@ -54,12 +54,31 @@ int main(int argc, char** argv) {
     check(q_is_zero(dut), "reset clears the payload");
 
     dut->rst_n = 1;
+    dut->en = 1;
+    uint64_t last = 0;
     for (int i = 0; i < 16; i++) {
         Pay r;
         r.randomize(rng);
         dut->d = as_q(r);
         tick(dut, tfp);
         check(dut->q == as_q(r), "payload advances one stage per edge");
+        last = as_q(r);
+    }
+    dut->en = 0;
+    for (int i = 0; i < 8; i++) {
+        Pay r;
+        r.randomize(rng);
+        dut->d = as_q(r);
+        tick(dut, tfp);
+        check(dut->q == last, "payload holds while en is low");
+    }
+    dut->en = 1;
+    {
+        Pay r;
+        r.randomize(rng);
+        dut->d = as_q(r);
+        tick(dut, tfp);
+        check(dut->q == as_q(r), "payload advances again once en is back");
     }
 
     dut->rst_n = 0;

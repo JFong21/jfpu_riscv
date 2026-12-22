@@ -201,6 +201,29 @@ PIPE_EVENTS = [
     "trap:prio_soft_over_timer", "trap:prio_ext_over_soft",
     "trap:irq_after_mret",                  # interrupt on the first instruction back
     "trap:squashed_exc",                    # an illegal/ecall flushed out of EX: no trap
+    # misaligned exceptions (the ISS stream has the per-instruction bins)
+    "trap:misalign_br_not_taken",           # a branch to a misaligned target, not taken: no trap
+    "trap:misalign_store_behind_store",     # the older store in MEM still lands
+    "trap:misalign_base_fwd",               # the faulting address came through a forward
+    "trap:misalign_br_fwd",                 # a taken misaligned branch on forwarded operands
+    "trap:irq_beats_misalign",              # an interrupt on an instruction that would fault
+    # bus wait states: the whole pipeline frozen (rv32i_dbus stall)
+    "wait:ack",                             # WB's access waits for its ack
+    "wait:stall_i",                         # MEM's request held off by stall_i
+    "wait:both",                            # never: no request goes out while one waits
+    "wait:load_use",                        # frozen on top of a load-use stall
+    "wait:redirect",                        # a taken branch/jump waits in EX
+    "wait:irq_due",                         # an interrupt waits for the freeze to end
+    "wait:exc_in_ex",                       # an exception waits for it too
+    "wait:csr_in_ex",                       # a CSR access waits (no double write)
+    "wait:timer_in_mem",                    # a timer access waits (a write lands once)
+    "wait:ram_store_in_mem",                # a RAM store sits in MEM while frozen
+    "wait:held_timer", "wait:held_ram", "wait:held_io",  # WB's load data kept while MEM stalls
+    "wait:load", "wait:store",              # the access waiting for its ack
+    "wait:ack_long",                        # three or more cycles waiting for one ack
+    "wait:stb_on_ack",                      # the next request goes out in the ack cycle
+    "wait:stall_i_idle",                    # stall_i high with no request: ignored
+    "wait:stb_while_waiting",               # never: a second request before the ack
 ]
 
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
@@ -211,12 +234,25 @@ CFG_ONLY = {
 # a hit on one of these is a bug
 ILLEGAL = {
     "stall:ld_x0": "load to x0 must never stall its consumer",
+    "wait:both": "MEM must not issue a request while WB still waits for an ack",
+    "wait:stb_while_waiting": "a second Wishbone request went out before the first was acked",
 }
 ILLEGAL_CFG = {
     "d1": {"fwd_wb:load": "with DMEM_SYNC=1 WB must never forward a load (the timing fix)"},
 }
 
 WB_SELS = ["0001", "0010", "0100", "1000", "0011", "1100", "1111"]
+
+# misaligned exceptions: every bad offset of every size, IO and timer addresses (nothing must
+# reach the bus or the timer), jumps and every taken branch kind
+MIS_OFFS = {"lh": (1, 3), "lhu": (1, 3), "sh": (1, 3), "lw": (1, 2, 3), "sw": (1, 2, 3)}
+MIS_BINS = ([f"misalign:{n}:off{o}" for n, offs in MIS_OFFS.items() for o in offs]
+            + [f"misalign:{n}:io" for n in MIS_OFFS] + ["misalign:ld:timer", "misalign:st:timer"]
+            + ["misalign:jal", "misalign:jalr"]
+            + [f"misalign:{b}_taken" for b in BR_OPS.values()])
+# the offsets a load or store may use without trapping
+LEGAL_OFFS = {"lb": range(4), "lbu": range(4), "sb": range(4), "lh": (0, 2), "lhu": (0, 2),
+              "sh": (0, 2), "lw": (0,), "sw": (0,)}
 
 
 class Coverage:
@@ -275,16 +311,16 @@ class Coverage:
               "auipc:rd_x0", "auipc:imm_zero", "auipc:imm_neg", "auipc:pc_nonzero"]
         # memory
         for n in LD_OPS.values():
-            b += [f"{n}:off{o}" for o in range(4)]
+            b += [f"{n}:off{o}" for o in LEGAL_OFFS[n]]
             b += [f"{n}:io", f"{n}:ram", f"{n}:alias", f"{n}:rd_x0", f"{n}:rd_eq_rs1",
                   f"{n}:imm_neg", f"{n}:imm_pos"]
         b += ["lb:val_neg", "lb:val_pos", "lh:val_neg", "lh:val_pos",
               "lbu:val_msb", "lhu:val_msb", "lw:val_neg"]
-        b += [f"{n}:io_off{o}" for n in LD_OPS.values() for o in range(4)]
+        b += [f"{n}:io_off{o}" for n in LD_OPS.values() for o in LEGAL_OFFS[n]]
         for n in ST_OPS.values():
-            b += [f"{n}:off{o}" for o in range(4)]
+            b += [f"{n}:off{o}" for o in LEGAL_OFFS[n]]
             b += [f"{n}:io", f"{n}:ram", f"{n}:alias", f"{n}:data_x0", f"{n}:imm_neg", f"{n}:imm_pos"]
-        b += [f"{n}:io_off{o}" for n in ST_OPS.values() for o in range(4)]
+        b += [f"{n}:io_off{o}" for n in ST_OPS.values() for o in LEGAL_OFFS[n]]
         b += ["mem:st_ld_same_word:d1", "mem:st_ld_same_word:d2", "mem:st_ld_same_word:d3",
               "mem:st_st_same_word:d1"]
         # registers: every one written, every one read on each port
@@ -315,7 +351,9 @@ class Coverage:
         b += [f"{n}:rd_x0" for n in CSR_OPS.values()]
         b += [f"{n}:no_write" for n in ("csrrs", "csrrc", "csrrsi", "csrrci")]
         b += [f"illegal:{k}" for k in ILLEGAL_KINDS]
-        b += ["trap:exc:illegal", "trap:exc:ebreak", "trap:exc:ecall",
+        b += MIS_BINS
+        b += ["trap:exc:illegal", "trap:exc:ebreak", "trap:exc:ecall", "trap:exc:misalign_fetch",
+              "trap:exc:misalign_load", "trap:exc:misalign_store",
               "trap:irq:msi", "trap:irq:mti", "trap:irq:mei",
               "trap:vectored:irq", "trap:vectored:exc", "trap:direct:irq",
               "trap:pc_high", "mret:mpie0", "mret:mpie1", "mret:pc_high"]
@@ -323,7 +361,8 @@ class Coverage:
               for w in (0, 1)]
         # reset, sampled by ResetTest
         b += ["reset:mid_program", "reset:during_wb_req", "reset:during_wb_ack",
-              "reset:during_stall", "reset:during_redirect", "reset:rf_cleared"]
+              "reset:during_stall", "reset:during_redirect", "reset:during_bus_wait",
+              "reset:rf_cleared"]
         return b
 
     # ------------------------------------------------------------ instruction stream
@@ -591,11 +630,22 @@ class Coverage:
                 H["ctrl:pc_wrap_down"] += 1
         self.prev = (pc, i, redirected)
 
-    def sample_trap(self, kind, code, vectored, pc, ins=None, reason=None):
-        """A trap the ISS took: kind "exc" (ins/reason set for an illegal one) or "irq"."""
+    def sample_trap(self, kind, code, vectored, pc, ins=None, reason=None, mis=None):
+        """A trap the ISS took: kind "exc" (ins/reason set for an illegal one, mis = the ISS's
+        (cause, mtval, kind) for a misaligned one) or "irq"."""
         H = self.bins
         if kind == "exc":
-            H[f"trap:exc:{ {2: 'illegal', 3: 'ebreak', 11: 'ecall'}[code] }"] += 1
+            H[f"trap:exc:{ {0: 'misalign_fetch', 2: 'illegal', 3: 'ebreak', 4: 'misalign_load', 6: 'misalign_store', 11: 'ecall'}[code] }"] += 1
+            if mis is not None:
+                _, addr, n = mis
+                if code == 0:
+                    H[f"misalign:{n}"] += 1
+                elif addr >> 16 == TIMER_BASE >> 16:
+                    H[f"misalign:{'st' if code == 6 else 'ld'}:timer"] += 1
+                elif (addr & IO_MASK) == IO_BASE:
+                    H[f"misalign:{n}:io"] += 1
+                else:
+                    H[f"misalign:{n}:off{addr & 3}"] += 1
             if code in (3, 11):
                 H[f"op:{ {3: 'ebreak', 11: 'ecall'}[code] }"] += 1
             if reason:

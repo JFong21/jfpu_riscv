@@ -9,6 +9,10 @@
 // out of WB any more, which lets rv32i_datapath cut that path out of the mux altogether.
 // The cost is one more bubble: two for a consumer right behind a load, one for a
 // consumer two behind.
+//
+// mem_stall (rv32i_dbus: a Wishbone access is waiting on the bus) freezes everything: no
+// stage moves, nothing is flushed, and the redirect waits too (EX doesn't commit while
+// frozen, see rv32i_datapath). It outranks both the load-use stall and the redirect.
 
 module rv32i_hazard_unit #(
     parameter LATE_LOAD = 0
@@ -22,9 +26,11 @@ module rv32i_hazard_unit #(
     input  logic       mem_MemRead,  // only looked at with LATE_LOAD
     input  logic [4:0] mem_rd,
     input  logic       redirect_taken,
+    input  logic       mem_stall,
     output logic       pc_en,
     output logic       if_id_en,
     output logic       if_id_flush,
+    output logic       id_ex_en,
     output logic       id_ex_flush,
     output logic       load_use      // raw stall, no redirect in it - IMEM_SYNC steers rv32i_instr_mem's address off this
 );
@@ -41,9 +47,10 @@ module rv32i_hazard_unit #(
 
     // redirect outranks the stall - whatever's stalled is wrong-path anyway,
     // and holding the PC would deadlock on a target that never gets fetched
-    assign pc_en       = redirect_taken || !load_use;
-    assign if_id_en    = redirect_taken || !load_use;
-    assign if_id_flush = redirect_taken;
-    assign id_ex_flush = redirect_taken || load_use;
+    assign pc_en       = !mem_stall && (redirect_taken || !load_use);
+    assign if_id_en    = !mem_stall && (redirect_taken || !load_use);
+    assign if_id_flush = !mem_stall && redirect_taken;
+    assign id_ex_en    = !mem_stall;
+    assign id_ex_flush = !mem_stall && (redirect_taken || load_use);
 
 endmodule

@@ -5,6 +5,13 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- misaligned exceptions (docs/interrupts.md): `lh`/`lhu`/`sh` at an odd address and `lw`/`sw`
+  at one that isn't a multiple of 4 trap (mcause 4/6, mtval = the address) instead of dropping
+  the low address bits; `jal`, `jalr` and taken branches to a target with bit 1 set trap
+  (mcause 0, mtval = the target). Firmware that relied on the old behaviour now traps
+- Wishbone wait states: `wb_stall_i` is honoured and an ack may come any number of cycles
+  late; the whole pipeline freezes meanwhile. An ack on the next cycle still costs nothing.
+  A missing ack now hangs the core instead of reading 0. 100 MHz timing not re-checked yet
 - machine-mode traps and interrupts (docs/interrupts.md): Zicsr, the M-mode CSRs and the
   Zicntr counters (`rv32i_csr`), illegal-instruction/`ecall`/`ebreak` exceptions, `mret`,
   software/timer/external interrupts with direct or vectored `mtvec`, and a CLINT-style

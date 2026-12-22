@@ -3,7 +3,8 @@
 The core implements the machine-mode trap architecture of the RISC-V privileged spec, for
 one hart with only M-mode, plus Zicsr and the Zicntr counters. With it, firmware can react to
 events instead of polling for them: a timer tick, a byte arriving at a UART, a software
-interrupt, and can catch its own mistakes (an illegal instruction, `ecall`, `ebreak`).
+interrupt, and can catch its own mistakes (an illegal instruction, `ecall`, `ebreak`, a
+misaligned load, store or jump).
 
 RTL: `rtl/rv32i_csr.sv` (CSRs, trap entry/return, the interrupt request),
 `rtl/rv32i_timer.sv` (mtime/mtimecmp/msip), the trap logic in the EX stage of
@@ -13,7 +14,10 @@ RTL: `rtl/rv32i_csr.sv` (CSRs, trap entry/return, the interrupt request),
 
 | cause | `mcause` | `mepc` | `mtval` |
 |---|---|---|---|
+| instruction address misaligned: `jal`, `jalr` or a **taken** branch to a target with bit 1 set | 0 | the jump's pc | the target |
 | illegal instruction | 2 | its pc | the instruction word (its low 16 bits for a 16-bit-length encoding, bits 1:0 ≠ 11) |
+| load address misaligned: `lh`/`lhu` at an odd address, `lw` at one that isn't a multiple of 4 | 4 | its pc | the address |
+| store address misaligned: `sh`/`sw`, likewise | 6 | its pc | the address |
 | `ebreak` | 3 | its pc | its pc |
 | `ecall` | 11 | its pc | 0 |
 | machine software interrupt (msip) | `0x8000_0003` | the instruction it interrupted | 0 |
@@ -25,10 +29,15 @@ opcode, a bad funct3 or funct7, a compressed or all-zero word, `fence.i`, `sret`
 that doesn't exist, or a write to a read-only CSR (address bits 11:10 = 11). `wfi` is legal and
 runs as a nop, which the spec allows. `fence` is a nop.
 
-Not trapped, by choice (the spec says they should): misaligned loads and stores (they drop
-the low address bits, as before), and a misaligned jump or branch target (a `jalr` whose
-target has bit 1 set, or a hand-encoded offset that is 2 mod 4). Compilers never produce the
-second without the C extension; the core fetches the aligned word and the pc keeps bit 1.
+A misaligned access never reaches memory, the bus or the timer, and a misaligned jump writes
+no link register: the instruction is killed in EX like any other exception. A branch to a
+misaligned target that is *not* taken doesn't trap (the spec's rule), and `jalr` clears bit 0
+of its target first, as always, so only bit 1 counts. Without the C extension the pc is always
+a multiple of 4, so the target is misaligned exactly when the offset's bit 1 is set (or, for
+`jalr`, bit 1 of `rs1 + imm`). There is no hardware support for misaligned accesses: a
+handler that wants them emulates them with byte loads and stores. gcc never emits one
+unless the code casts a misaligned pointer.
+
 The hardware performance counters (`mhpmcounter3..31`, `mhpmevent3..31`) and
 `mcountinhibit` don't exist, so touching them is an illegal instruction; the spec expects
 them to read as zero, which matters only to a compliance suite.
@@ -88,6 +97,35 @@ gets microseconds. The timer interrupt is pending while `mtime >= mtimecmp`; a h
 it by moving `mtimecmp` on. Set it with the usual three writes, so it is never below both the
 old and the new value: high word to all ones, then the low word, then the high word.
 
+## Bus wait states
+
+The data bus (`rv32i_dbus`) is a Wishbone B4 pipelined master with one access in flight. A
+slave that acks on the very next cycle costs nothing; the access has moved on to WB by then.
+A slower slave can:
+
+- raise `wb_stall_i` while it can't take the request: `stb` stays up, and
+- ack later than the next cycle: the access waits in WB.
+
+Either way the core freezes the **whole pipeline** (`mem_stall`) until the bus is done: no
+stage moves, nothing is flushed, the register file isn't written, and EX commits nothing (no
+trap, no interrupt, no CSR write, no `mret`, `minstret` doesn't count). The cycle the wait
+ends, everything moves on as if it had never happened. `mcycle` and the timer keep counting.
+While frozen the MEM stage keeps presenting its access: a RAM store just repeats (same
+address, same data), a timer access waits for the last cycle (a write to `mtime` must land
+once), and a bus request goes out only once the one before it is acked. The WB load's data is
+captured once it arrives (`held_d`), since the RAM's read register and the bus move on.
+
+Interrupts wait too: one that is due while frozen is taken on the instruction in EX the cycle
+the freeze ends. So a device that acknowledges an interrupt still has to drop its line by
+the edge that acks the access (see below).
+
+There is no timeout. A slave that never acks hangs the core.
+
+The cost is two flops in `rv32i_dbus` plus a 32-bit hold register, and one more input on
+the pipeline enables: `mem_stall` comes straight off `wb_ack_i` and `wb_stall_i`, so the
+slave should drive both from flops (a combinational `stall_i` from `stb` is fine too, since
+`stb` comes from flops). Timing at 100 MHz is not confirmed yet.
+
 ## Wiring the external interrupt
 
 `irq_ext_i` is level-sensitive and must come **straight from flops in `clk`'s domain**, and the
@@ -106,9 +144,9 @@ there is no PLIC.
 
 ## How it fits the pipeline
 
-Everything happens in EX. Once an instruction is valid in EX nothing can stop it any more:
-MEM and WB never stall or flush, and loads and stores never fault. So EX is where an
-instruction commits, and that is where a CSR instruction reads and writes its CSR and where a
+Everything happens in EX. Once an instruction leaves EX nothing can stop it any more:
+MEM and WB never flush, loads and stores fault in EX (misalignment is the only fault), and a
+bus wait only delays them. So EX is where an instruction commits, and that is where a CSR instruction reads and writes its CSR and where a
 trap is taken:
 
 - the trapping instruction is killed in EX: its RegWrite, MemRead, MemWrite and valid are
@@ -119,7 +157,14 @@ trap is taken:
 An interrupt is taken on the next valid instruction to reach EX (a bubble can't be
 interrupted, since it has no pc to return to). The request (`mstatus.MIE` & `mie` & `mip`) is
 built from flops only, so it is early in the cycle; the only late signal in the redirect is
-still the branch decision, which it is OR'd with. A CSR write that enables interrupts takes
+still the branch decision, which it is OR'd with.
+
+The misaligned checks are cheap: a load/store or `jalr` needs only the low two bits of
+`rs1 + imm` (a two-bit add after the forwarding mux), `jal` and branches bit 1 of the target
+adder. A misaligned *branch* only traps if taken, which is the latest signal in EX, so it is
+kept out of the early trap redirect: a taken branch redirects anyway, and an early flag only
+switches that redirect's target to the trap vector. The late part reaches the trap's CSR
+writes and the EX/MEM valid bit, not the pc mux select. A CSR write that enables interrupts takes
 effect for the very next instruction.
 
 Cost, counted from the RTL: the CSR file is about 260 flops (128 of them are
@@ -149,7 +194,7 @@ example (timer tick, UART receive by interrupt).
 
 ## Verification
 
-- `tests/asm/csr.S`, `trap.S`, `irq.S`: directed, in `make fwsim` and the cocotb `FirmwareTest`
+- `tests/asm/csr.S`, `trap.S`, `irq.S`, `misalign.S`: directed, in `make fwsim` and the cocotb `FirmwareTest`
 - `dv/`: the ISS models every CSR and trap; random programs (`dv/tb/rvgen.py`) install a
   handler, use every CSR op, illegal words, `ecall`/`ebreak`/`mret`/`wfi`, the timer, and the
   testbench raises the external interrupt at random. The core's interrupts are replayed into
@@ -158,7 +203,10 @@ example (timer tick, UART receive by interrupt).
   `mcycle`, `time`, `mip` and the timer registers are predicted exactly, every interrupt
   taken must be the highest-priority one due in that cycle, and no instruction may run
   while one is due. The timer's `mtip`, `msip` and `mtime` are compared with the model
-  every cycle
+  every cycle. Every program also runs against a Wishbone slave with its own wait-state
+  profile (none, light or heavy: random `stall_i`, acks up to 8 cycles late), and random
+  programs make misaligned accesses and jumps on purpose
 - `formal/`: `trap_*` checks the trap architecture against a spec shadow of the CSRs (see
   `formal/README.md`); `regtrap_*` re-runs the forwarding/hazard check with traps and
-  interrupts in the instruction stream
+  interrupts in the instruction stream. `mem_stall` is a free input in every task (raised
+  only while a load or store is in MEM or WB), so every check also holds under bus waits

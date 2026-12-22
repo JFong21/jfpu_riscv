@@ -13,7 +13,8 @@ Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
 In order, no branch prediction.
 
 - forwarding into EX from EX/MEM and MEM/WB, EX/MEM wins when both hit
-- load-use is the only stall - one bubble, since there's deliberately no MEM->EX bypass.
+- load-use is the only pipeline stall - one bubble, since there's deliberately no MEM->EX bypass
+  (a slow Wishbone slave can also freeze the whole pipeline, see below).
   With `DMEM_SYNC=1` a load's data is never forwarded out of WB either, so the consumer
   right behind a load waits two cycles and the one two behind waits one. That keeps the
   block RAM's read off the EX paths, and that path was what stopped 100 MHz
@@ -22,8 +23,8 @@ In order, no branch prediction.
   forwarding them works like anything else
 - the register file reads write-first, which is what covers a producer and consumer three apart
 - machine-mode traps and interrupts, taken in EX: Zicsr, the M-mode CSRs and counters,
-  illegal-instruction/`ecall`/`ebreak` exceptions, `mret`, software/timer/external interrupts,
-  and a CLINT-style timer. See `docs/interrupts.md`
+  illegal-instruction/`ecall`/`ebreak` and misaligned load/store/jump exceptions, `mret`,
+  software/timer/external interrupts, and a CLINT-style timer. See `docs/interrupts.md`
 
 ## Using it
 
@@ -41,11 +42,11 @@ interrupt, tie to 0 if unused), and a Wishbone B4 pipelined master.
 
 Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
 
-The bus: a request is one cycle of `stb` from the MEM stage, `cyc` holds through
-the ack, and the read data comes back to the CPU in WB. **Slaves must ack on the
-very next cycle.** There's no MEM-stage stall yet, so `stall_i` is ignored and a
-missing ack reads as 0. Plenty for register blocks - a slow device or a bridge to
-APB/AXI needs that stall first. `docs/integration.md` has a minimal slave to copy.
+The bus: a request is `stb` from the MEM stage, `cyc` holds through the ack, and the
+read data comes back to the CPU in WB. A slave that acks on the very next cycle costs
+nothing; a slow one raises `stall_i` or acks later, and the whole pipeline waits for it
+(one cycle per wait cycle, docs/interrupts.md). One access is in flight at a time, and a
+slave that never acks hangs the core. `docs/integration.md` has a minimal slave to copy.
 
 ### Dropping it into another project
 
@@ -194,9 +195,8 @@ to catch.
 
 - the block RAM configs haven't been through Vivado yet. The LUTRAM one has, and
   missed 100 MHz by 0.195 ns before the branch comparator went in
-- a MEM-stage stall, so Wishbone slaves can take more than one cycle
 - `riscv-tests` compliance binaries
-- misaligned load/store traps (they drop the low address bits), a PLIC, debug mode
+- a PLIC, debug mode, a Wishbone timeout/err
 
 ## References
 

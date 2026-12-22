@@ -1,9 +1,11 @@
 // machine-mode CSRs, trap entry/return and the interrupt request
 //
-// Everything here happens in EX. Once an instruction is valid in EX nothing can kill it any
-// more (MEM and WB never stall or flush, and loads and stores never fault), so EX is where
-// instructions commit: a CSR instruction reads and writes its CSR there, and a trap takes
-// effect there, with mepc = the pc of the instruction in EX, which the trap kills.
+// Everything here happens in EX. Once an instruction leaves EX nothing can kill it any more
+// (MEM and WB never flush, and a load or store faults only on a misaligned address, which EX
+// already sees), so EX is where instructions commit: a CSR instruction reads and writes its
+// CSR there, and a trap takes effect there, with mepc = the pc of the instruction in EX, which
+// the trap kills. While a bus wait freezes the pipeline (mem_stall) EX commits nothing: the
+// datapath holds csr_en, trap, mret and retire low until the access in MEM is acked.
 //
 // The interrupt request is built from flops only (mstatus.MIE, mie, and the three mip lines,
 // which must themselves come straight from flops in clk's domain), so it is early in the cycle
