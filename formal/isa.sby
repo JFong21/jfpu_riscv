@@ -23,7 +23,16 @@ pc_i0d0 bmc pc i0d0
 pc_i0d1 bmc pc i0d1
 pc_i1d0 bmc pc i1d0
 pc_i1d1 bmc pc i1d1
+trap_i0d0 bmc trap i0d0
+trap_i0d1 bmc trap i0d1
+trap_i1d0 bmc trap i1d0
+trap_i1d1 bmc trap i1d1
+regtrap_i0d0 bmc reg regtrap i0d0
+regtrap_i0d1 bmc reg regtrap i0d1
+regtrap_i1d0 bmc reg regtrap i1d0
+regtrap_i1d1 bmc reg regtrap i1d1
 cover cover
+covertrap ctrap
 
 [options]
 bmc: mode bmc
@@ -34,6 +43,9 @@ pc: depth 12
 reg: depth 20
 cover: mode cover
 cover: depth 16
+ctrap: mode cover
+ctrap: depth 16
+trap: depth 14
 
 [engines]
 # The register checks are slow word-level problems for an SMT solver (an hour or more at
@@ -65,6 +77,15 @@ pc_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_is
 pc_i0d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1
 pc_i1d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1
 pc_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1
+trap_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
+trap_i0d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
+trap_i1d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
+trap_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
+regtrap_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
+regtrap_i0d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
+regtrap_i1d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
+regtrap_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
+covertrap: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G TRAPS=1
 cover: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1
 prep -top rv32i_isa_formal
 
@@ -76,6 +97,7 @@ files.f
 ../rtl/rv32i_pipe_id_ex.sv
 ../rtl/rv32i_pipe_ex_mem.sv
 ../rtl/rv32i_pipe_mem_wb.sv
+../rtl/rv32i_csr.sv
 ../rtl/rv32i_control_unit.sv
 ../rtl/rv32i_pc_reg.sv
 ../rtl/rv32i_regfile.sv
