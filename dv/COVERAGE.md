@@ -143,15 +143,8 @@ the target, so holding IF/ID's payload changes nothing visible.
 
 ## What can't be closed yet
 
-These need RTL features before there is anything to cover:
+Wait states and misaligned traps, once listed here, are covered since 2026-12-22 (above). What's left:
 
-- **Memory wait states and backpressure.** The core has no MEM-stage stall, so a
-  slave must ack on the next cycle; `wb_stall_i` is ignored and a late ack reads
-  back as 0. Once the stall exists, the slave can insert random wait states and
-  stall cycles, and bins for them go into `fcov.py`.
-- **Misaligned traps.** Misaligned fetches and loads/stores don't trap (a non-goal,
-  docs/interrupts.md). Misaligned data accesses are generated and checked against the
-  core's defined behaviour (low address bits dropped).
 - **Toggle coverage inside the memories and the register file.** Verilator 5.020
   doesn't instrument unpacked arrays. The `rd:`/`rs1:`/`rs2:` bins cover each
   register being written and read.
