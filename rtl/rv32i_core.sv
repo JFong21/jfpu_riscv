@@ -1,4 +1,4 @@
-// the CPU as a drop-in block: rv32i pipeline, instruction + data memory, and a Wishbone B4
+// the CPU as a drop-in block: rv32i(m) pipeline, instruction + data memory, and a Wishbone B4
 // pipelined master for everything at IO_BASE. no board knowledge in here - see boards/
 //
 // IMEM_SYNC/DMEM_SYNC: 0 is LUTRAM with a combinational read, 1 is block RAM
@@ -24,7 +24,8 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter logic [31:0] IO_MASK      = 32'hF000_0000,
     parameter bit          TIMER_EN     = 1'b1,
     parameter logic [31:0] TIMER_BASE   = 32'h1F00_0000,  // 64 KiB aligned, inside the IO window
-    parameter int          TIMER_DIV    = 1               // mtime counts every TIMER_DIV clocks
+    parameter int          TIMER_DIV    = 1,              // mtime counts every TIMER_DIV clocks
+    parameter bit          M_EXT        = 1'b1            // M extension: hardware mul/div
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -128,7 +129,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .wb_stall_i (wb_stall_i)
     );
 
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dp (
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),

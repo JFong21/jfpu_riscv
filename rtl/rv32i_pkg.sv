@@ -100,6 +100,7 @@ package rv32i_pkg;
     typedef struct packed {
         // traps, up top so the older fields keep their bit positions. a flush doesn't clear
         // these: everything in EX that reads them is gated by valid, which it does clear
+        logic        Mdu;        // M extension: funct3 is the op, rv32i_mdu computes it
         logic        Csr;        // csrrw/s/c(i): funct3 is the op, imm[11:0] the address
         logic        Mret;
         logic        Trap;       // ecall, ebreak or an illegal instruction, cause in TrapCause

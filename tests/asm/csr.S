@@ -5,7 +5,7 @@
 TEST_BEGIN
         // identity: RV32I, everything else zero
         csrr    t0, misa
-        CHECK(1, t0, 0x40000100)
+        CHECK(1, t0, 0x40001100)
         csrr    t0, mhartid
         CHECK(2, t0, 0)
         csrr    t0, mvendorid
@@ -71,7 +71,7 @@ TEST_BEGIN
         CHECK(20, t0, 0)
         csrw    misa, x0
         csrr    t0, misa
-        CHECK(21, t0, 0x40000100)
+        CHECK(21, t0, 0x40001100)
         csrw    mtval, t1
         csrr    t0, mtval
         CHECK(22, t0, 0xffffffff)

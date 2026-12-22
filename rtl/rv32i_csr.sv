@@ -13,7 +13,7 @@
 //
 // What exists (anything else is an illegal instruction, see rv32i_pkg csr_exists):
 //   mstatus   MIE (3), MPIE (7); MPP (12:11) reads 11, there is only M-mode
-//   misa      RV32I, read-only (writes ignored, which WARL allows)
+//   misa      RV32I, plus M with M_EXT, read-only (writes ignored, which WARL allows)
 //   mie/mip   MSIE/MSIP (3), MTIE/MTIP (7), MEIE/MEIP (11). mip is read-only: each pending
 //             bit follows its source, and the source is cleared at the device
 //   mtvec     BASE (31:2), MODE bit 0: 0 direct, 1 vectored (interrupts go to BASE + 4*cause)
@@ -21,7 +21,9 @@
 //   mcycle/minstret (+h), and the read-only cycle/time/instret (+h) user shadows
 //   mvendorid, marchid, mimpid, mhartid, mconfigptr, mstatush read 0
 
-module rv32i_csr import rv32i_pkg::*; (
+module rv32i_csr import rv32i_pkg::*; #(
+    parameter bit M_EXT = 1'b1
+)(
     input  logic        clk,
     input  logic        rst_n,
 
@@ -88,7 +90,7 @@ module rv32i_csr import rv32i_pkg::*; (
     always_comb begin
         case (csr_addr)
             CSR_MSTATUS:   csr_rdata = mstatus_r;
-            CSR_MISA:      csr_rdata = 32'h4000_0100;        // MXL=1 (32-bit), I
+            CSR_MISA:      csr_rdata = M_EXT ? 32'h4000_1100 : 32'h4000_0100;  // MXL=1 (32-bit), I, M
             CSR_MIE:       csr_rdata = mie_r;
             CSR_MTVEC:     csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             CSR_MSCRATCH:  csr_rdata = mscratch;

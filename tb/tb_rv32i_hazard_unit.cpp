@@ -1,7 +1,8 @@
 // input space is small enough to go fully exhaustive
 // the one worth staring at is load_use and redirect_taken together - the redirect has to
 // win on pc_en, or the pipe sits on a PC nothing will ever fetch. mem_stall (a bus wait)
-// beats both: nothing moves and nothing is flushed
+// beats both: nothing moves and nothing is flushed. ex_busy (an M instruction waiting in EX)
+// holds IF/ID/EX the same way
 //
 // argv[2] says what LATE_LOAD the module was built with ("0"/"1", default "0"). With 1, a
 // load in MEM stalls its consumer in ID too, and the MEM-side inputs get their own sweep.
@@ -23,6 +24,7 @@ struct Inputs {
     uint32_t mem_rd = 0;
     bool mem_mem_read = false;
     bool mem_stall = false;
+    bool ex_busy = false;
 };
 
 struct Outputs {
@@ -40,7 +42,7 @@ static Outputs model(const Inputs& in) {
     bool mem_hit  = late_load && in.mem_mem_read && in.mem_rd != 0 && (mhit_rs1 || mhit_rs2);
     bool load_use = ex_hit || mem_hit;
     bool hold     = load_use && !in.redirect;
-    if (in.mem_stall) return { false, false, false, false, load_use, false };
+    if (in.mem_stall || in.ex_busy) return { false, false, false, false, load_use, false };
     return { !hold, !hold, in.redirect, in.redirect || load_use, load_use, true };
 }
 
@@ -55,6 +57,7 @@ static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
     dut->mem_MemRead    = in.mem_mem_read;
     dut->mem_rd         = in.mem_rd;
     dut->mem_stall      = in.mem_stall;
+    dut->ex_busy        = in.ex_busy;
     dut->eval();
 }
 
@@ -92,6 +95,8 @@ static const Case kCases[] = {
     {"bus wait freezes",        {5, 6, 9,  true, true,  false, false, 0, false, true}, {0,0,0,0,0,false}},
     {"bus wait beats load_use", {5, 6, 5,  true, true,  true,  false, 0, false, true}, {0,0,0,0,1,false}},
     {"bus wait beats redirect", {5, 6, 5,  true, true,  true,  true,  0, false, true}, {0,0,0,0,1,false}},
+    {"mdu busy holds",          {5, 6, 9,  true, true,  false, false, 0, false, false, true}, {0,0,0,0,0,false}},
+    {"mdu busy beats load_use", {5, 6, 5,  true, true,  true,  false, 0, false, false, true}, {0,0,0,0,1,false}},
 };
 
 int main(int argc, char** argv) {
@@ -121,9 +126,10 @@ int main(int argc, char** argv) {
     for (int u2 = 0; u2 < 2; u2++)
     for (int mr = 0; mr < 2; mr++)
     for (int rt = 0; rt < 2; rt++)
-    for (int st = 0; st < 2; st++) {
+    for (int st = 0; st < 4; st++) {
         Inputs in = {rs1, rs2, rd, (bool)u1, (bool)u2, (bool)mr, (bool)rt};
-        in.mem_stall = st;
+        in.mem_stall = st & 1;
+        in.ex_busy = st >> 1;
         drive(dut, in);
         check(dut, model(in), "sweep", &reported);
     }
@@ -137,9 +143,10 @@ int main(int argc, char** argv) {
     for (int mmr = 0; mmr < 2; mmr++)
     for (int ex = 0; ex < 2; ex++)
     for (int rt = 0; rt < 2; rt++)
-    for (int st = 0; st < 2; st++) {
+    for (int st = 0; st < 4; st++) {
         Inputs in = {rs1, rs2, ex ? rs1 : 0u, (bool)u1, (bool)u2, (bool)ex, (bool)rt};
-        in.mem_stall = st;
+        in.mem_stall = st & 1;
+        in.ex_busy = st >> 1;
         in.mem_rd = mrd;
         in.mem_mem_read = mmr;
         drive(dut, in);

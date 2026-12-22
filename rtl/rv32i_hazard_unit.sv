@@ -10,6 +10,11 @@
 // The cost is one more bubble: two for a consumer right behind a load, one for a
 // consumer two behind.
 //
+// ex_busy (rv32i_mdu: an M instruction in EX has no result yet) holds IF, ID and EX but lets
+// MEM and WB drain; rv32i_datapath sends bubbles into EX/MEM meanwhile. It is all flops, and
+// nothing redirects while it is high (the instruction in EX is the M one, and it commits
+// nothing until its result is in).
+//
 // mem_stall (rv32i_dbus: a Wishbone access is waiting on the bus) freezes everything: no
 // stage moves, nothing is flushed, and the redirect waits too (EX doesn't commit while
 // frozen, see rv32i_datapath). It outranks both the load-use stall and the redirect.
@@ -27,6 +32,7 @@ module rv32i_hazard_unit #(
     input  logic [4:0] mem_rd,
     input  logic       redirect_taken,
     input  logic       mem_stall,
+    input  logic       ex_busy,
     output logic       pc_en,
     output logic       if_id_en,
     output logic       if_id_flush,
@@ -47,10 +53,13 @@ module rv32i_hazard_unit #(
 
     // redirect outranks the stall - whatever's stalled is wrong-path anyway,
     // and holding the PC would deadlock on a target that never gets fetched
-    assign pc_en       = !mem_stall && (redirect_taken || !load_use);
-    assign if_id_en    = !mem_stall && (redirect_taken || !load_use);
-    assign if_id_flush = !mem_stall && redirect_taken;
-    assign id_ex_en    = !mem_stall;
-    assign id_ex_flush = !mem_stall && (redirect_taken || load_use);
+    logic hold;
+    assign hold = mem_stall || ex_busy;
+
+    assign pc_en       = !hold && (redirect_taken || !load_use);
+    assign if_id_en    = !hold && (redirect_taken || !load_use);
+    assign if_id_flush = !hold && redirect_taken;
+    assign id_ex_en    = !hold;
+    assign id_ex_flush = !hold && (redirect_taken || load_use);
 
 endmodule

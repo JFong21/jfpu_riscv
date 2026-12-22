@@ -15,6 +15,7 @@ rtl/rv32i_wb_mux.sv
 rtl/rv32i_branch_unit.sv
 rtl/rv32i_forwarding_unit.sv
 rtl/rv32i_hazard_unit.sv
+rtl/rv32i_mdu.sv
 rtl/rv32i_datapath.sv
 rtl/rv32i_instr_mem.sv
 rtl/rv32i_data_mem.sv

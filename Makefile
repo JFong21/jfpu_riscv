@@ -32,7 +32,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
@@ -128,7 +128,7 @@ wave:
 
 UNIT_MODULES := rv32i_alu rv32i_regfile rv32i_imm_gen rv32i_control_unit rv32i_base_mem rv32i_instr_mem rv32i_data_mem rv32i_dbus \
                 rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_pipe_if_id rv32i_pipe_id_ex \
-                rv32i_pipe_ex_mem rv32i_pipe_mem_wb
+                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu
 
 # IMEM_SYNC DMEM_SYNC, as two digits
 MEM_CFGS := 00 01 10 11
@@ -181,6 +181,10 @@ $(FW_BUILD)/%.elf: $(FW_DIR)/asm/%.S $(FW_DEPS)
 $(FW_BUILD)/%.elf: $(FW_DIR)/c/%.c $(FW_DEPS)
 	@mkdir -p $(FW_BUILD)
 	$(RISCV)gcc $(FW_CFLAGS) $(FW_LDFLAGS) $(FW_ENV)/crt0.S $< -o $@ -lgcc
+
+# a C test named *_m.c is built for rv32im, so gcc emits mul/div instead of libgcc calls.
+# arith_m.c is arith.c again that way: the same checks through the hardware unit
+$(FW_BUILD)/%_m.elf: FW_CFLAGS := $(subst -march=rv32i_zicsr,-march=rv32im_zicsr,$(FW_CFLAGS))
 
 $(FW_BUILD)/%.hex: $(FW_BUILD)/%.elf
 	$(RISCV)objcopy -O binary $< $(FW_BUILD)/$*.bin
