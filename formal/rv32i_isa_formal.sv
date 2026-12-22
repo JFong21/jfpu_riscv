@@ -411,7 +411,8 @@ module rv32i_isa_formal #(
             end else begin
                 exc_due:     assert(!wb_legal || wb_ecall || wb_ebreak);
                 exc_cause:   assert(wb_cause == (!wb_legal ? 4'd2 : wb_ebreak ? 4'd3 : 4'd11));
-                exc_tval:    assert(dut.u_csr.mtval == (!wb_legal ? wb_insn : wb_ebreak ? wb_pc : 32'd0));
+                exc_tval:    assert(dut.u_csr.mtval == (!wb_legal ? (wb_insn[1:0] == 2'b11 ? wb_insn : {16'd0, wb_insn[15:0]})
+                                                  : wb_ebreak ? wb_pc : 32'd0));
                 exc_no_irq:  assert(due == 3'd0);    // an interrupt due would have won
             end
         end

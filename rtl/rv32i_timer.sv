@@ -16,8 +16,9 @@
 //
 // irq_timer and irq_soft come straight from flops, which rv32i_csr needs. irq_timer is computed
 // from what mtime and mtimecmp become on this edge, not what they were, so the write that clears
-// it takes effect on the same edge as the write itself. Otherwise an mret two instructions
-// after that write would see the stale pending bit and re-enter the handler.
+// it takes effect on the same edge as the write itself. Otherwise an instruction right behind
+// that write that turns interrupts on (csrsi mstatus, 8) would let the next one see the stale
+// pending bit and take a spurious interrupt.
 
 module rv32i_timer #(
     parameter int DIV = 1               // mtime ticks every DIV clocks: CLK_HZ/1e6 gives microseconds

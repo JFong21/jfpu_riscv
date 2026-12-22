@@ -87,7 +87,7 @@ class BaseTest(uvm_test):
         await FallingEdge(d.clk)
         self.load(image)
         self.env.slave.reset(irq_rate, seed)
-        self.env.mon.retired = 0
+        self.env.mon.restart()
         bad = []
         for _ in range(3):
             bad += self.reset_errors()

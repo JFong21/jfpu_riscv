@@ -39,14 +39,15 @@ boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is 
 ```sh
 pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby to the yowasp-* names
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
-formal/run_all.sh 4                       # all 21 tasks, 4 at a time; writes formal/results.txt
+formal/run_all.sh 4                       # all 30 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 6 known pipeline bugs, check each is caught
+python3 formal/mutate.py 4                # inject 18 known bugs (6 pipeline, 12 trap), check each is caught
 ```
 
-Results on the cloud container (4 cores), 2026-12-18: all 21 tasks pass, about 12 minutes in
-total with 3 jobs. alu/ctrl/mem tasks take 1.5 to 4 minutes each, pc under 1, reg (ABC,
-depth 20) about 15 seconds.
+Results on the cloud container (4 cores), 2026-12-22: all 30 tasks pass, about 25 minutes in
+total with 3 jobs (another simulation was sharing the cores). alu/ctrl/mem tasks take 1.5 to
+4 minutes each, pc under 1, reg (ABC, depth 20) about 15 seconds, trap/regtrap (ABC, depth 16)
+about 5 minutes each.
 
 ## Bug injection
 

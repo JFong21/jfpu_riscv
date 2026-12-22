@@ -6,15 +6,22 @@ hangs off the port. Each step returns the architectural events the instruction
 causes, in the same form the retire monitor reports them:
     ("rf", rd, value)               a register write, rd != 0
     ("st", addr, rs2_value, funct3) a store, with rs2 before lane alignment
-    ("rf", rd, value, "volatile")   a read the ISS can't predict: mcycle/cycle, time, mip,
-                                    and loads from the core's timer. The scoreboard takes
-                                    the core's value and writes it back with set_reg()
+    ("rf", rd, value, "volatile")   a read the ISS couldn't predict because it has no clock
+                                    (see below); the scoreboard reports it as an error
+
+Some reads depend on *when* an instruction runs: mcycle/cycle, time, mip, and loads from
+the core's timer. The testbench gives the ISS a clock: `clock(k)` is the cycle the k-th
+retired instruction was in EX, `exc_clock(n)` the cycle the n-th exception was taken, and
+`hw(c)` what the timer model (env.TimerModel) and the external line held in cycle c. With
+them those reads are exact: mcycle counts cycles from reset and from the last write, mtime
+and mip come from the timer model, a timer load reads it in MEM (one cycle after EX).
 
 Machine-mode traps (docs/interrupts.md): ecall, ebreak and illegal instructions trap
 to mtvec, mret returns, and the CSRs behave as rv32i_csr does. Interrupts are
 asynchronous, so the ISS can't know when one arrives: the scoreboard tells it with
-take_interrupt() at the instruction the core took it on, and the ISS checks that the
-interrupt was enabled there.
+take_interrupt() at the instruction the core took it on. With the clock, the ISS checks
+that it was the highest-priority interrupt due in that cycle (pending in the model, enabled
+in mie and mstatus), and due_irq() says whether one was due when an instruction ran instead.
 """
 
 MASK32 = 0xFFFFFFFF
@@ -35,7 +42,12 @@ CSR_NAMES = {
     0xC82: "instreth", 0xF11: "mvendorid", 0xF12: "marchid", 0xF13: "mimpid",
     0xF14: "mhartid", 0xF15: "mconfigptr",
 }
-VOLATILE_CSRS = {"mcycle", "mcycleh", "cycle", "cycleh", "time", "timeh", "mip"}
+CLOCKED_CSRS = {"mcycle", "mcycleh", "cycle", "cycleh", "time", "timeh", "mip"}
+IRQ_PRIORITY = (IRQ_MEI, IRQ_MSI, IRQ_MTI)        # the spec's order: external, software, timer
+
+
+class NoClock(Exception):
+    """A clocked read with no cycle to read it at: the ISS ran ahead of the core."""
 
 
 def sext(v, bits):
@@ -109,7 +121,39 @@ class RV32I:
         self.mscratch = self.mepc = self.mtval = 0
         self.mcause = 0                       # bit 31 + 4-bit code
         self.minstret = 0
+        self.mcycle_base = (0, 0)             # (value, free-running count when it held it)
+        self.n_exc = 0                        # exceptions taken so far
+        self.unclocked = 0                    # clocked reads made with no clock (an error)
         self.last_trap = None                 # (kind, code, vectored) of the last trap taken
+        # the testbench's clock (see the top); None: clocked reads come back volatile
+        self.clock = self.exc_clock = self.hw = None
+
+    def _hw_at(self, c):
+        st = self.hw(c) if (self.hw and c is not None) else None
+        if st is None:
+            raise NoClock(f"no timer state for cycle {c}")
+        return st
+
+    def ex_cycle(self):
+        """The cycle the instruction being stepped was in EX (it retires)."""
+        c = self.clock(self.retired) if self.clock else None
+        if c is None:
+            raise NoClock(f"no EX cycle for retired instruction {self.retired}")
+        return c
+
+    @staticmethod
+    def mip_of(st):
+        return (st["ext"] << IRQ_MEI) | (st["mtip"] << IRQ_MTI) | (st["msip"] << IRQ_MSI)
+
+    def due_irq(self, c):
+        """The interrupt the core must take in cycle c with the CSRs as they are, or None."""
+        if not self.mie_bit:
+            return None
+        due = self.mie & self.mip_of(self._hw_at(c))
+        for code in IRQ_PRIORITY:
+            if due >> code & 1:
+                return code
+        return None
 
     def set_reg(self, rd, v):
         if rd:
@@ -129,16 +173,37 @@ class RV32I:
     def irq_enabled(self, code):
         return bool(self.mie_bit and (self.mie >> code) & 1)
 
-    def take_interrupt(self, code):
-        """The core took interrupt `code` with the next instruction in EX. Returns an
-        error string if the ISS says that interrupt was disabled there."""
+    def take_interrupt(self, code, cycle=None):
+        """The core took interrupt `code` in cycle `cycle`, with the next instruction in EX.
+        Returns an error string if that wasn't the interrupt due there."""
         why = None
         if not self.mie_bit:
             why = f"interrupt {code} taken with mstatus.MIE = 0"
         elif not (self.mie >> code) & 1:
             why = f"interrupt {code} taken with its mie bit clear (mie={self.mie:#x})"
+        elif cycle is not None and self.hw:
+            try:
+                want = self.due_irq(cycle)
+                if want != code:
+                    mip = self.mip_of(self._hw_at(cycle))
+                    why = (f"interrupt {code} taken, but the one due is {want} "
+                           f"(mip={mip:#x}, mie={self.mie:#x})")
+            except NoClock as e:
+                why = str(e)
         self._trap(1, code, 0)
         return why
+
+    # clocked reads --------------------------------------------------------
+    def mcycle_at(self, c):
+        val, free0 = self.mcycle_base
+        return (val + self._hw_at(c)["free"] - free0) & ((1 << 64) - 1)
+
+    def timer_word(self, addr, c):
+        st = self._hw_at(c)
+        off = (addr - TIMER_BASE) & 0xFFFC
+        return {0x0000: st["msip"], 0x4000: st["mtimecmp"] & MASK32,
+                0x4004: st["mtimecmp"] >> 32, 0xBFF8: st["mtime"] & MASK32,
+                0xBFFC: st["mtime"] >> 32}.get(off, 0)
 
     def csr_read(self, addr):
         n = CSR_NAMES[addr]
@@ -149,7 +214,20 @@ class RV32I:
             "mtval": self.mtval, "minstret": self.minstret & MASK32,
             "minstreth": self.minstret >> 32, "instret": self.minstret & MASK32,
             "instreth": self.minstret >> 32,
-        }.get(n, 0)
+        }.get(n, 0) if n not in CLOCKED_CSRS else self._clocked_csr(n)
+
+    def _clocked_csr(self, n):
+        c = self.ex_cycle()
+        if n in ("mcycle", "cycle"):
+            return self.mcycle_at(c) & MASK32
+        if n in ("mcycleh", "cycleh"):
+            return self.mcycle_at(c) >> 32
+        st = self._hw_at(c)
+        if n == "time":
+            return st["mtime"] & MASK32
+        if n == "timeh":
+            return st["mtime"] >> 32
+        return self.mip_of(st)                          # mip
 
     def csr_write(self, addr, v):
         """Returns True when the write replaced minstret, which then doesn't count this one."""
@@ -169,6 +247,12 @@ class RV32I:
             self.mcause = v & 0x8000000F
         elif n == "mtval":
             self.mtval = v
+        elif n in ("mcycle", "mcycleh"):
+            c = self.ex_cycle()
+            old = self.mcycle_at(c)
+            new = (old & ~MASK32) | v if n == "mcycle" else (old & MASK32) | (v << 32)
+            # the write replaces this cycle's increment: the next cycle holds it
+            self.mcycle_base = (new, self._hw_at(c)["free"] + 1)
         elif n == "minstret":
             self.minstret = (self.minstret & ~MASK32) | v
             return True
@@ -184,7 +268,7 @@ class RV32I:
 
     def _word(self, addr):
         if is_timer(addr):
-            return 0                    # volatile: the scoreboard takes the core's value
+            return self.timer_word(addr, self.ex_cycle() + 1)   # read in MEM
         if self.is_io(addr):
             idx = ((addr - IO_BASE) & MASK32) >> 2
             return self.io[idx] if idx < IO_REGS else 0
@@ -208,7 +292,7 @@ class RV32I:
         lanes = ((1 << size) - 1) << off
         data = (value << (8 * off)) & MASK32
         if is_timer(addr):
-            return                      # the timer isn't modelled, only its reads are taken
+            return                      # the testbench's timer model sees the core's stores
         if self.is_io(addr):
             idx = ((addr - IO_BASE) & MASK32) >> 2
             if idx < IO_REGS:
@@ -257,8 +341,10 @@ class RV32I:
 
         bad = illegal_reason(ins)
         if bad is not None or ins in (0x00000073, 0x00100073):
+            self.n_exc += 1
             if bad is not None:
-                self._trap(0, EXC_ILLEGAL, ins)
+                # mtval: the instruction's own bits, 16 of them for a 16-bit-length encoding
+                self._trap(0, EXC_ILLEGAL, ins if ins & 3 == 3 else ins & 0xFFFF)
             elif ins == 0x00100073:
                 self._trap(0, EXC_EBREAK, pc)
             else:
@@ -286,8 +372,10 @@ class RV32I:
             if f3 not in (0, 1, 2, 4, 5):
                 raise IllegalInstruction(hex(ins))
             addr = (a + imm_i) & MASK32
-            wr = self.load(addr, f3)
-            volatile = is_timer(addr)
+            try:
+                wr = self.load(addr, f3)
+            except NoClock:
+                wr, volatile = 0, True
         elif op == 0x23:                                # stores
             if f3 not in (0, 1, 2):
                 raise IllegalInstruction(hex(ins))
@@ -324,17 +412,24 @@ class RV32I:
             # wfi: a nop
         elif op == 0x73:                                # csrrw/s/c(i)
             addr = ins >> 20
-            old = self.csr_read(addr)
+            try:
+                old = self.csr_read(addr)
+            except NoClock:
+                old, volatile = 0, True
             src = rs1 if f3 & 4 else a
             writes = (f3 & 3) == 1 or rs1 != 0
-            if writes:
+            if writes and not volatile:
                 new = {1: src, 2: old | src, 3: old & ~src}[f3 & 3]
-                no_count = self.csr_write(addr, new)
+                try:
+                    no_count = self.csr_write(addr, new)
+                except NoClock:
+                    volatile = True
             wr = old
-            volatile = CSR_NAMES[addr] in VOLATILE_CSRS
         else:
             raise IllegalInstruction(hex(ins))
 
+        if volatile:
+            self.unclocked += 1
         if wr is not None and rd != 0:
             wr &= MASK32
             self.x[rd] = wr

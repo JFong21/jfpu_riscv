@@ -13,6 +13,12 @@
 Interrupts: the monitor reports each one the core takes, with the number of instructions
 that retire ahead of it, and the scoreboard has the ISS take it at that same point.
 
+Time: the monitor also runs TimerModel, a cycle-accurate model of the core's CLINT fed by the
+stores the core makes, and records the cycle each instruction was in EX. That clock lets the
+ISS predict every time-dependent read exactly (mcycle, time, mip, timer loads), check that an
+interrupt the core took was the one due in that cycle, and flag an instruction that ran while
+one was due. The model's mtip, msip and mtime are also compared with the core's every cycle.
+
 The ISS and the core are compared per event stream. Register writes leave WB in
 program order, and stores leave MEM in program order. The two streams interleave
 differently from the ISS, since a store reaches MEM while the instruction ahead
@@ -24,12 +30,13 @@ import json
 
 import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge
+import cocotb as _cocotb
 from pyuvm import (uvm_component, uvm_env, uvm_analysis_port, uvm_subscriber,
                    ConfigDB)
 
 import random
 
-from iss import RV32I, IO_BASE, IO_MASK, IO_REGS, TOHOST, illegal_reason
+from iss import RV32I, IO_BASE, IO_MASK, IO_REGS, TOHOST, TIMER_BASE, illegal_reason, is_timer
 from fcov import Coverage, PIPE_EVENTS  # noqa: F401  (Coverage re-exported for the tests)
 
 MASK32 = 0xFFFFFFFF
@@ -142,6 +149,57 @@ class WbSlave(uvm_component):
             d.irq_ext_i.value = self.irq
 
 
+# ---------------------------------------------------------------- timer model
+class TimerModel:
+    """rv32i_timer with TIMER_DIV = 1, written from the spec rather than the RTL: mtime counts
+    every clock out of reset, a store to it replaces that clock's count, mtimecmp resets to
+    all ones, the timer interrupt is pending while mtime >= mtimecmp, msip is bit 0.
+    `free` counts clocks since reset, for mcycle. State is what the flops hold in a cycle;
+    step() applies the store that was in MEM during it."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.mtime, self.mtimecmp, self.msip, self.mtip, self.free = 0, (1 << 64) - 1, 0, 0, 0
+
+    @staticmethod
+    def _merge(old, data, lanes):
+        for i in range(4):
+            if lanes >> i & 1:
+                old = (old & ~(0xFF << 8 * i)) | (data & (0xFF << 8 * i))
+        return old & MASK32
+
+    def step(self, store):
+        mtime = (self.mtime + 1) & ((1 << 64) - 1)
+        cmp, msip = self.mtimecmp, self.msip
+        if store:
+            addr, value, f3 = store
+            size = {0: 1, 1: 2, 2: 4}[f3 & 3]
+            off = addr & 3 & ~(size - 1)
+            lanes = ((1 << size) - 1) << off
+            data = (value << (8 * off)) & MASK32
+            reg = (addr - TIMER_BASE) & 0xFFFC
+            lo, hi = self.mtime & MASK32, self.mtime >> 32
+            if reg == 0xBFF8:
+                mtime = (hi << 32) | self._merge(lo, data, lanes)
+            elif reg == 0xBFFC:
+                mtime = (self._merge(hi, data, lanes) << 32) | lo
+            elif reg == 0x4000:
+                cmp = (cmp & ~MASK32) | self._merge(cmp & MASK32, data, lanes)
+            elif reg == 0x4004:
+                cmp = (self._merge(cmp >> 32, data, lanes) << 32) | (cmp & MASK32)
+            elif reg == 0x0000 and lanes & 1:
+                msip = data & 1
+        self.mtime, self.mtimecmp, self.msip = mtime, cmp, msip
+        self.mtip = int(mtime >= cmp)
+        self.free += 1
+
+    def state(self, ext):
+        return {"mtime": self.mtime, "mtimecmp": self.mtimecmp, "msip": self.msip,
+                "mtip": self.mtip, "free": self.free, "ext": ext}
+
+
 # ---------------------------------------------------------------- monitor
 class RetireMonitor(uvm_component):
     def build_phase(self):
@@ -152,14 +210,60 @@ class RetireMonitor(uvm_component):
         self.active = False
         self.cov = None
         self.sb = None          # interrupts go straight to the scoreboard
+        self.timer = TimerModel()
+        self.hist = {}          # cycle -> TimerModel.state()
+        self.restart()
+
+    def restart(self):
+        """A new program: the EX clock starts again (the core is in reset)."""
+        self.retired = 0
+        self.ex_cycles = []     # cycle each retired instruction was in EX, in order
+        self.exc_cycles = []    # cycle each exception was taken, in order
+        self.timer_errors = 0
+
+    async def _rise(self):
+        d = self.dut
+        while True:
+            await RisingEdge(d.clk)
+            self.rst_at_rise = int(d.rst_n.value)
+
+    def _timer_check(self, d):
+        st = self.timer
+        got = (int(d.tr_mtip.value), int(d.tr_msip.value), int(d.tr_mtime.value))
+        want = (st.mtip, st.msip, st.mtime)
+        if got != want and self.sb and self.sb.iss is not None and self.timer_errors < 3:
+            self.timer_errors += 1
+            self.sb.errors.append(f"cycle {self.cycle}: timer (mtip, msip, mtime) = {got}, "
+                                  f"the model has {want}")
+            self.sb.tohost = -1
 
     async def run_phase(self):
         d = self.dut
+        self.rst_at_rise = 0
+        _cocotb.start_soon(self._rise())
+        pending = None
         while True:
             await FallingEdge(d.clk)
             self.cycle += 1
+            # the timer model: the edge that just passed either was in reset or took
+            # last cycle's store
+            if not int(d.rst_n.value) or not self.rst_at_rise:
+                self.timer.reset()
+            else:
+                self.timer.step(pending)
+            pending = None
+            self.hist[self.cycle] = self.timer.state(int(d.irq_ext_i.value))
+            self.hist.pop(self.cycle - 20000, None)
+            if int(d.tr_st_we.value) and is_timer(int(d.tr_st_addr.value)):
+                pending = (int(d.tr_st_addr.value), int(d.tr_st_data.value),
+                           int(d.tr_st_funct3.value))
             if not self.active or not int(d.rst_n.value):
                 continue
+            self._timer_check(d)
+            if int(d.tr_ex_ret.value):
+                self.ex_cycles.append(self.cycle)
+            if int(d.tr_exc.value):
+                self.exc_cycles.append(self.cycle)
             if int(d.tr_ret.value):
                 self.retired += 1
             if self.cov:
@@ -187,9 +291,15 @@ class Scoreboard(uvm_subscriber):
     def build_phase(self):
         self.iss = None
         self.cov = None
+        self.mon = None         # the clock: RetireMonitor.ex_cycles / exc_cycles / hist
 
     def start(self, image, cov):
         self.iss = RV32I(image)
+        mon = self.mon
+        if mon is not None:
+            self.iss.clock = lambda k: mon.ex_cycles[k] if k < len(mon.ex_cycles) else None
+            self.iss.exc_clock = lambda n: mon.exc_cycles[n] if n < len(mon.exc_cycles) else None
+            self.iss.hw = mon.hist.get
         self.cov = cov
         if cov:
             cov.new_program()
@@ -218,7 +328,7 @@ class Scoreboard(uvm_subscriber):
                                f"the ISS is at pc {self.iss.pc:#x} after {idx} instructions")
             self.tohost = -1
             return
-        why = self.iss.take_interrupt(code)
+        why = self.iss.take_interrupt(code, cycle)
         if why:
             self.errors.append(f"cycle {cycle}: pc {pc:#x}: {why}")
         self.n_irq += 1
@@ -230,7 +340,24 @@ class Scoreboard(uvm_subscriber):
             self._take_irq()
         regs = list(self.iss.x)
         mpie = self.iss.mpie
+        iss = self.iss
+        # an instruction may only run if no interrupt was due in its EX cycle
+        if iss.clock is not None and self.tohost != -1:
+            nxt = iss.fetch()
+            exc = illegal_reason(nxt) is not None or nxt in (0x00000073, 0x00100073)
+            c = iss.exc_clock(iss.n_exc) if exc else iss.clock(iss.retired)
+            if c is not None:
+                due = iss.due_irq(c)
+                if due is not None:
+                    self.errors.append(f"cycle {c}: interrupt {due} was due (mie={iss.mie:#x}), "
+                                       f"but pc {iss.pc:#x} ran instead")
+                    self.tohost = -1
+        unclocked = iss.unclocked
         pc, ins, events = self.iss.step()
+        if iss.unclocked != unclocked:
+            self.errors.append(f"pc {pc:#x} ({ins:08x}): a clocked read (counter, mip, timer) "
+                               f"ran before the core had put the instruction through EX")
+            self.tohost = -1
         self.history.append((pc, ins))
         if self.cov and self.iss.last_trap:
             kind, code, vec = self.iss.last_trap
@@ -265,11 +392,6 @@ class Scoreboard(uvm_subscriber):
                 self.tohost = -1
                 return
         exp, pc, ins = q.popleft()
-        if exp.c == "volatile" and exp.kind == "rf" and exp.a == act.a:
-            # a counter, mip or timer read: the core's value stands, and the ISS carries on with it
-            self.iss.set_reg(act.a, act.b)
-            self.matched += 1
-            return
         if exp.key() != act.key():
             ctx = ", ".join(f"{p:#x}:{i:08x}" for p, i in self.history)
             self.errors.append(f"cycle {act.cycle}: pc {pc:#06x} ({ins:08x}) expected "
@@ -291,3 +413,4 @@ class RV32IEnv(uvm_env):
     def connect_phase(self):
         self.mon.ap.connect(self.sb.analysis_export)
         self.mon.sb = self.sb
+        self.sb.mon = self.mon

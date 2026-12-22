@@ -13,7 +13,7 @@ RTL: `rtl/rv32i_csr.sv` (CSRs, trap entry/return, the interrupt request),
 
 | cause | `mcause` | `mepc` | `mtval` |
 |---|---|---|---|
-| illegal instruction | 2 | its pc | the instruction word |
+| illegal instruction | 2 | its pc | the instruction word (its low 16 bits for a 16-bit-length encoding, bits 1:0 ≠ 11) |
 | `ebreak` | 3 | its pc | its pc |
 | `ecall` | 11 | its pc | 0 |
 | machine software interrupt (msip) | `0x8000_0003` | the instruction it interrupted | 0 |
@@ -23,9 +23,15 @@ RTL: `rtl/rv32i_csr.sv` (CSRs, trap entry/return, the interrupt request),
 Illegal means anything that isn't an RV32I or Zicsr encoding this core runs: an unknown
 opcode, a bad funct3 or funct7, a compressed or all-zero word, `fence.i`, `sret`/`dret`, a CSR
 that doesn't exist, or a write to a read-only CSR (address bits 11:10 = 11). `wfi` is legal and
-runs as a nop, which the spec allows. `fence` is a nop. Misaligned loads and stores still don't
-trap (they drop the low address bits, as before), and jump targets are never misaligned in
-practice because the core has no compressed instructions to land between.
+runs as a nop, which the spec allows. `fence` is a nop.
+
+Not trapped, by choice (the spec says they should): misaligned loads and stores (they drop
+the low address bits, as before), and a misaligned jump or branch target (a `jalr` whose
+target has bit 1 set, or a hand-encoded offset that is 2 mod 4). Compilers never produce the
+second without the C extension; the core fetches the aligned word and the pc keeps bit 1.
+The hardware performance counters (`mhpmcounter3..31`, `mhpmevent3..31`) and
+`mcountinhibit` don't exist, so touching them is an illegal instruction; the spec expects
+them to read as zero, which matters only to a compliance suite.
 
 Priority among interrupts is the spec's: external, then software, then timer. An interrupt
 beats an exception on the same instruction (the exception comes back when `mret` re-runs it).
@@ -86,9 +92,12 @@ old and the new value: high word to all ones, then the low word, then the high w
 
 `irq_ext_i` is level-sensitive and must come **straight from flops in `clk`'s domain**, and the
 device should drop it **on the same edge** that takes the write or read that acknowledges it.
-A handler typically acknowledges the device and then runs `mret` an instruction or two later;
-if the line fell a cycle late, the core would see it still high once `mret` re-enabled
-interrupts and enter the handler a second time. The timer and msip follow the same rule
+Code that acknowledges the device and turns interrupts on in the very next instruction
+(`sw ack; csrsi mstatus, 8`, common in a polled section or a nested handler) gives the
+line no slack: the store is taken at the end of MEM while the `csrsi` is in EX, so the
+instruction after it is in EX one cycle later, and a line that fell a cycle late would still
+be high there and cause a spurious interrupt. (An `mret` right behind the acknowledgement is
+more forgiving: its target takes three cycles to reach EX.) The timer and msip follow the same rule
 inside the core (the timer's pending bit is computed from what mtime and mtimecmp become on
 the edge, not what they were).
 
@@ -115,7 +124,7 @@ effect for the very next instruction.
 
 Cost, counted from the RTL: the CSR file is about 260 flops (128 of them are
 `mcycle`/`minstret`), the timer about 160 (64-bit `mtime` and `mtimecmp`, the read register,
-the divider), and the pipeline carries 38 more bits from ID to EX. Plus three 64-bit
+the divider), and the pipeline carries 39 more bits from ID to EX. Plus three 64-bit
 incrementers and one 64-bit comparator. Build with `TIMER_EN=0` to drop the timer.
 
 ## Firmware
@@ -144,7 +153,12 @@ example (timer tick, UART receive by interrupt).
 - `dv/`: the ISS models every CSR and trap; random programs (`dv/tb/rvgen.py`) install a
   handler, use every CSR op, illegal words, `ecall`/`ebreak`/`mret`/`wfi`, the timer, and the
   testbench raises the external interrupt at random. The core's interrupts are replayed into
-  the ISS at the same instruction, and the ISS checks each one was enabled there
+  the ISS at the same instruction. The testbench also keeps a cycle-accurate model of the
+  timer (fed by the core's stores) and the cycle every instruction was in EX, so reads of
+  `mcycle`, `time`, `mip` and the timer registers are predicted exactly, every interrupt
+  taken must be the highest-priority one due in that cycle, and no instruction may run
+  while one is due. The timer's `mtip`, `msip` and `mtime` are compared with the model
+  every cycle
 - `formal/`: `trap_*` checks the trap architecture against a spec shadow of the CSRs (see
   `formal/README.md`); `regtrap_*` re-runs the forwarding/hazard check with traps and
   interrupts in the instruction stream

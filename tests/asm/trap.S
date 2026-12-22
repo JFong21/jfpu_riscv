@@ -108,6 +108,10 @@ TEST_BEGIN
         CHECK(24, t1, 0x5a5a5a5b)
         CHECK(25, s3, 2)
 
+        // a 16-bit-length encoding (bits 1:0 != 11): mtval holds only its 16 bits
+        .word   0x12344501
+        CHECK(26, s2, 0x4501)
+
         TEST_END
 
         .balign 4

@@ -302,9 +302,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign trap      = irq_take || exc_take;
     assign mret_take = ex_v && id_ex_q.Mret && !irq_pending;
     assign trap_code = irq_take ? irq_code : id_ex_q.TrapCause;
-    // mtval: the instruction word for an illegal one, the pc for ebreak, 0 otherwise
+    // mtval: the instruction bits for an illegal one (only the low 16 for a 16-bit-length
+    // encoding, bits 1:0 != 11), the pc for ebreak, 0 otherwise
     assign trap_tval = irq_take                         ? 32'd0         :
-                       id_ex_q.TrapCause == EXC_ILLEGAL ? id_ex_q.instr :
+                       id_ex_q.TrapCause == EXC_ILLEGAL ? (id_ex_q.instr[1:0] == 2'b11 ? id_ex_q.instr
+                                                          : {16'd0, id_ex_q.instr[15:0]}) :
                        id_ex_q.TrapCause == EXC_EBREAK  ? id_ex_q.pc    : 32'd0;
 
     assign sys_redirect        = trap || mret_take;

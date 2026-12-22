@@ -8,6 +8,10 @@
 //   tr_ret   WB holds a real instruction rather than a bubble
 //   tr_irq   the core takes an interrupt this cycle, on the instruction in EX (tr_irq_pc).
 //            tr_mem_v says whether MEM holds an instruction that will still retire ahead of it
+//   tr_ex_ret / tr_exc  the instruction in EX commits this cycle / takes an exception: the
+//            scoreboard's clock for when each instruction read its CSRs and saw the
+//            interrupt lines
+//   tr_mtip, tr_msip, tr_mtime  the core's timer, checked every cycle against a model
 //
 // Memories are loaded through the backdoor: u_core.u_instr_mem.u_base_mem.mem and
 // u_core.dm.u_base_mem.mem are marked verilator public.
@@ -43,6 +47,11 @@ module rv32i_tb_top #(
     output logic [3:0]  tr_irq_code,
     output logic [31:0] tr_irq_pc,
     output logic        tr_mem_v,
+    output logic        tr_ex_ret,
+    output logic        tr_exc,
+    output logic        tr_mtip,
+    output logic        tr_msip,
+    output logic [63:0] tr_mtime,
 
     // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
     output logic [63:0] cov_ev
@@ -82,6 +91,11 @@ module rv32i_tb_top #(
     assign tr_irq_code  = u_core.dp.irq_code;
     assign tr_irq_pc    = u_core.dp.id_ex_q.pc;
     assign tr_mem_v     = u_core.dp.ex_mem_q.valid;
+    assign tr_ex_ret    = u_core.dp.retire;
+    assign tr_exc       = u_core.dp.exc_take;
+    assign tr_mtip      = u_core.irq_timer;
+    assign tr_msip      = u_core.irq_soft;
+    assign tr_mtime     = u_core.mtime;
 
     // ------------------------------------------------------------ coverage events
     // Everything here is what the RTL did this cycle, read off the real control signals,

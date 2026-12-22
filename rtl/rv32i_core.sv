@@ -10,7 +10,8 @@
 // the core carries its own CLINT-style timer (rv32i_timer) at TIMER_BASE, which raises the timer
 // and software interrupts; irq_ext_i is the machine external interrupt. It has to come straight
 // from a flop in clk's domain, and the device should drop it on the edge that takes the write
-// (or read) that acknowledges it, or an mret right behind that access re-enters the handler
+// (or read) that acknowledges it: an instruction right behind that access that turns interrupts
+// on (csrsi mstatus, 8) makes the next one see a line that is a cycle late
 
 module rv32i_core import rv32i_pkg::*; #(
     parameter              IMEM_HEXFILE = "tests/hand_asm/program1.hex",

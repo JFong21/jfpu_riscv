@@ -653,15 +653,18 @@ class Gen:
             self.emit(f"li {t}, {TIMER + off:#x}")
             self.emit(f"lw {self.dst()}, 0({t})")
         elif k < 0.75:
-            # arm the timer a few ticks out; the handler disarms it again
+            # arm the timer a few ticks out; the handler disarms it again. The usual three
+            # writes: high word out of reach, low word, high word (mtime's is always 0 here)
             u = self.reg(avoid=(t,))
             self.emit(f"li {u}, {TIMER + 0x4000:#x}")
-            self.emit(f"sw x0, 4({u})")                 # high word first: no early match
             v = self.reg(avoid=(t, u))
+            self.emit(f"li {v}, -1")
+            self.emit(f"sw {v}, 4({u})")
             self.emit(f"li {v}, {TIMER + 0xBFF8:#x}")
             self.emit(f"lw {v}, 0({v})")
             self.emit(f"addi {v}, {v}, {self.r.randint(1, 60)}")
             self.emit(f"sw {v}, 0({u})")
+            self.emit(f"sw x0, 4({u})")
         elif k < 0.85:
             self.emit(f"sw {self.r.choice(['x0', 'x30', self.reg()])}, 0({t})")   # msip = bit 0
         else:
