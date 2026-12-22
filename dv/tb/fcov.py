@@ -45,8 +45,26 @@ R_NAMES = list(R_OPS.values())
 I_NAMES = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
 SHIFTS_R = ["sll", "srl", "sra"]
 SHIFTS_I = ["slli", "srli", "srai"]
+CSR_OPS = {1: "csrrw", 2: "csrrs", 3: "csrrc", 5: "csrrwi", 6: "csrrsi", 7: "csrrci"}
 ALL_OPS = (R_NAMES + I_NAMES + list(LD_OPS.values()) + list(ST_OPS.values())
-           + list(BR_OPS.values()) + ["lui", "auipc", "jal", "jalr", "fence", "ecall", "ebreak"])
+           + list(BR_OPS.values()) + ["lui", "auipc", "jal", "jalr", "fence", "ecall", "ebreak",
+                                      "mret", "wfi"] + list(CSR_OPS.values()))
+
+# rv32i_pkg's CSR list. writes to the read-only ones (address bits 11:10 = 11) are illegal
+CSR_NAMES = {
+    0x300: "mstatus", 0x301: "misa", 0x304: "mie", 0x305: "mtvec", 0x310: "mstatush",
+    0x340: "mscratch", 0x341: "mepc", 0x342: "mcause", 0x343: "mtval", 0x344: "mip",
+    0xB00: "mcycle", 0xB02: "minstret", 0xB80: "mcycleh", 0xB82: "minstreth",
+    0xC00: "cycle", 0xC01: "time", 0xC02: "instret", 0xC80: "cycleh", 0xC81: "timeh",
+    0xC82: "instreth", 0xF11: "mvendorid", 0xF12: "marchid", 0xF13: "mimpid",
+    0xF14: "mhartid", 0xF15: "mconfigptr",
+}
+CSR_WRITABLE = [n for a, n in CSR_NAMES.items() if a >> 10 != 3]
+ILLEGAL_KINDS = ["compressed", "zero", "opcode", "funct3", "funct7", "system", "csr_addr",
+                 "csr_ro_write"]
+TIMER_BASE = 0x1F000000
+TIMER_REGS = {0x0000: "msip", 0x4000: "mtimecmp", 0x4004: "mtimecmp", 0xBFF8: "mtime",
+              0xBFFC: "mtime"}
 
 
 class Insn:
@@ -92,13 +110,19 @@ class Insn:
             self.imm = sext(w >> 20, 12)
         elif op == 0x0F:
             n, cls = "fence", "sys"
-        elif op == 0x73:
-            n = {0x00000073: "ecall", 0x00100073: "ebreak"}.get(w)
+        elif op == 0x73 and self.f3 == 0:
+            n = {0x00000073: "ecall", 0x00100073: "ebreak", 0x30200073: "mret",
+                 0x10500073: "wfi"}.get(w)
             cls = "sys"
+        elif op == 0x73:
+            n = CSR_OPS.get(self.f3)
+            cls = "csr" if n else None
+            self.imm = w >> 20                     # the CSR address
         self.name, self.cls = n, cls
-        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr")
+        csr_reg = cls == "csr" and not self.f3 & 4
+        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr") or csr_reg
         self.uses2 = cls in ("alu_rr", "store", "branch")
-        self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr")
+        self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr", "csr")
 
 
 # ---------------------------------------------------------------- value classes
@@ -164,6 +188,19 @@ PIPE_EVENTS = [
     "redirect:kills_id",                    # a valid instruction in ID was flushed
     "fwd_wb:load",                          # WB forwards a load's data into EX
     "stall:ld_x0",                          # load to x0 in EX with a consumer reading x0
+    # traps and interrupts, all taken in EX
+    "trap:irq_kills_id", "trap:exc_kills_id",   # the flush behind a trap hit a valid ID
+    "trap:irq_beats_redirect",              # interrupt on a taken branch/jump: trap wins
+    "trap:irq_kills_load", "trap:irq_kills_store", "trap:irq_kills_csr", "trap:irq_kills_mret",
+    "trap:irq_beats_exc",                   # interrupt on an ecall/ebreak/illegal
+    "trap:irq_during_stall",                # interrupt while ID waits on a load
+    "trap:irq_older_load",                  # the load ahead in MEM still completes
+    "trap:csr_src_fwd_mem", "trap:csr_src_fwd_wb",  # a CSR write's rs1 forwarded
+    "trap:pending_masked_ie",               # a line high but its mie bit clear
+    "trap:pending_masked_mie",              # enabled in mie, but mstatus.MIE = 0
+    "trap:prio_soft_over_timer", "trap:prio_ext_over_soft",
+    "trap:irq_after_mret",                  # interrupt on the first instruction back
+    "trap:squashed_exc",                    # an illegal/ecall flushed out of EX: no trap
 ]
 
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
@@ -256,6 +293,10 @@ class Coverage:
         b += [f"rs2:x{r}" for r in range(32)]
         # RAW producer x consumer x distance
         b += [f"raw:{p}:{c}:d{d}" for p in PRODUCERS for c in CONSUMERS for d in DISTANCES]
+        # a CSR read as the producer, and a CSR write's rs1 as the consumer
+        b += [f"raw:csr:{c}:d{d}" for c in ("alu_rs1", "alu_rs2", "br_rs1", "st_data")
+              for d in DISTANCES]
+        b += [f"raw:{p}:csr_src:d{d}" for p in ("alu", "load") for d in DISTANCES]
         b += ["raw:both_ops_d1", "raw:rs1_d1_rs2_d2", "raw:rs1_d2_rs2_d1",
               "raw:prio_d1_over_d2", "raw:prio_d2_over_d3", "raw:x0_producer_d1",
               "raw:io_load:d1", "raw:io_load:d2"]
@@ -268,6 +309,18 @@ class Coverage:
               if e not in ILLEGAL and CFG_ONLY.get(e, dsync) == dsync]
         b += [f"wb:rd_sel_{s}" for s in WB_SELS] + [f"wb:wr_sel_{s}" for s in WB_SELS]
         b += ["wb:b2b:rd_rd", "wb:b2b:rd_wr", "wb:b2b:wr_rd", "wb:b2b:wr_wr"]
+        # CSRs and traps, from the ISS stream (sample_insn, sample_trap)
+        b += [f"csr:rd:{n}" for n in CSR_NAMES.values()]
+        b += [f"csr:wr:{n}" for n in CSR_WRITABLE]
+        b += [f"{n}:rd_x0" for n in CSR_OPS.values()]
+        b += [f"{n}:no_write" for n in ("csrrs", "csrrc", "csrrsi", "csrrci")]
+        b += [f"illegal:{k}" for k in ILLEGAL_KINDS]
+        b += ["trap:exc:illegal", "trap:exc:ebreak", "trap:exc:ecall",
+              "trap:irq:msi", "trap:irq:mti", "trap:irq:mei",
+              "trap:vectored:irq", "trap:vectored:exc", "trap:direct:irq",
+              "trap:pc_high", "mret:mpie0", "mret:mpie1", "mret:pc_high"]
+        b += [f"timer:{'wr' if w else 'rd'}:{r}" for r in ("msip", "mtimecmp", "mtime")
+              for w in (0, 1)]
         # reset, sampled by ResetTest
         b += ["reset:mid_program", "reset:during_wb_req", "reset:during_wb_ack",
               "reset:during_stall", "reset:during_redirect", "reset:rf_cleared"]
@@ -353,6 +406,20 @@ class Coverage:
                 H["auipc:pc_nonzero"] += 1
         elif i.cls in ("load", "store"):
             self._mem(i, n, a, b, after)
+            addr = (a + i.imm) & MASK32
+            if addr >> 16 == TIMER_BASE >> 16 and (addr & 0xFFFC) in TIMER_REGS:
+                H[f"timer:{'wr' if i.cls == 'store' else 'rd'}:{TIMER_REGS[addr & 0xFFFC]}"] += 1
+        elif i.cls == "csr":
+            cn = CSR_NAMES.get(i.imm)
+            writes = (i.f3 & 3) == 1 or i.rs1 != 0
+            if cn and i.rd:
+                H[f"csr:rd:{cn}"] += 1
+            if cn and writes:
+                H[f"csr:wr:{cn}"] += 1
+            if i.rd == 0:
+                H[f"{n}:rd_x0"] += 1
+            if not writes:
+                H[f"{n}:no_write"] += 1
 
         self._raw(i, n)
         self._ctrl(pc, i, next_pc)
@@ -464,7 +531,7 @@ class Coverage:
         ports = []
         if i.uses1:
             c = {"alu_rr": "alu_rs1", "alu_ri": "alu_rs1", "branch": "br_rs1", "load": "ld_base",
-                 "store": "st_base", "jalr": "jalr_base"}[i.cls]
+                 "store": "st_base", "jalr": "jalr_base", "csr": "csr_src"}[i.cls]
             ports.append((i.rs1, c))
         if i.uses2:
             c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data"}[i.cls]
@@ -523,6 +590,31 @@ class Coverage:
             if next_pc < RAM_BYTES:
                 H["ctrl:pc_wrap_down"] += 1
         self.prev = (pc, i, redirected)
+
+    def sample_trap(self, kind, code, vectored, pc, ins=None, reason=None):
+        """A trap the ISS took: kind "exc" (ins/reason set for an illegal one) or "irq"."""
+        H = self.bins
+        if kind == "exc":
+            H[f"trap:exc:{ {2: 'illegal', 3: 'ebreak', 11: 'ecall'}[code] }"] += 1
+            if code in (3, 11):
+                H[f"op:{ {3: 'ebreak', 11: 'ecall'}[code] }"] += 1
+            if reason:
+                H[f"illegal:{reason}"] += 1
+            if vectored:
+                H["trap:vectored:exc"] += 1
+        else:
+            H[f"trap:irq:{ {3: 'msi', 7: 'mti', 11: 'mei'}[code] }"] += 1
+            H["trap:vectored:irq" if vectored else "trap:direct:irq"] += 1
+        if pc >= RAM_BYTES:
+            H["trap:pc_high"] += 1
+        # a trap flushes the pipe, so no forward spans it: push the distances out of reach
+        self.prev = None
+        self.idx += 3
+
+    def sample_mret(self, mpie, target):
+        self.bins[f"mret:mpie{mpie}"] += 1
+        if target >= RAM_BYTES:
+            self.bins["mret:pc_high"] += 1
 
     def sample_squash(self, slot, w, target_insn):
         """slot 1/2: the word statically after a redirecting instruction, which the core

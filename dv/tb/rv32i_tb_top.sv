@@ -6,6 +6,8 @@
 //   tr_rf_*  the register write committing in WB this cycle (rd != 0 only)
 //   tr_st_*  the store leaving MEM this cycle, RAM or MMIO alike, before lane alignment
 //   tr_ret   WB holds a real instruction rather than a bubble
+//   tr_irq   the core takes an interrupt this cycle, on the instruction in EX (tr_irq_pc).
+//            tr_mem_v says whether MEM holds an instruction that will still retire ahead of it
 //
 // Memories are loaded through the backdoor: u_core.u_instr_mem.u_base_mem.mem and
 // u_core.dm.u_base_mem.mem are marked verilator public.
@@ -26,6 +28,7 @@ module rv32i_tb_top #(
     input  logic        wb_ack_i,
     input  logic [31:0] wb_dat_i,
     input  logic        wb_stall_i,
+    input  logic        irq_ext_i,
 
     output logic        tr_ret,
     output logic        tr_rf_we,
@@ -36,6 +39,10 @@ module rv32i_tb_top #(
     output logic [31:0] tr_st_data,
     output logic [2:0]  tr_st_funct3,
     output logic [3:0]  tr_valid,        // IF/ID, ID/EX, EX/MEM, MEM/WB valid bits
+    output logic        tr_irq,
+    output logic [3:0]  tr_irq_code,
+    output logic [31:0] tr_irq_pc,
+    output logic        tr_mem_v,
 
     // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
     output logic [63:0] cov_ev
@@ -57,7 +64,8 @@ module rv32i_tb_top #(
         .wb_sel_o   (wb_sel_o),
         .wb_ack_i   (wb_ack_i),
         .wb_dat_i   (wb_dat_i),
-        .wb_stall_i (wb_stall_i)
+        .wb_stall_i (wb_stall_i),
+        .irq_ext_i  (irq_ext_i)
     );
 
     assign tr_ret       = u_core.dp.mem_wb_q.valid;
@@ -70,6 +78,10 @@ module rv32i_tb_top #(
     assign tr_st_funct3 = u_core.dp.ex_mem_q.funct3;
     assign tr_valid     = {u_core.dp.mem_wb_q.valid, u_core.dp.ex_mem_q.valid,
                            u_core.dp.id_ex_q.valid, u_core.dp.if_id_q.valid};
+    assign tr_irq       = u_core.dp.irq_take;
+    assign tr_irq_code  = u_core.dp.irq_code;
+    assign tr_irq_pc    = u_core.dp.id_ex_q.pc;
+    assign tr_mem_v     = u_core.dp.ex_mem_q.valid;
 
     // ------------------------------------------------------------ coverage events
     // Everything here is what the RTL did this cycle, read off the real control signals,
@@ -109,8 +121,40 @@ module rv32i_tb_top #(
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) lu_q <= 1'b0; else lu_q <= lu;
 
+    // traps, see fcov.PIPE_EVENTS
+    wire        irq     = u_core.dp.irq_take;
+    wire        exc     = u_core.dp.exc_take;
+    wire        ex_csr  = ex_v && u_core.dp.id_ex_q.Csr;
+    wire [2:0]  mip3    = {u_core.irq_ext_i, u_core.irq_timer, u_core.irq_soft};
+    wire [2:0]  mie3    = {u_core.dp.u_csr.mie_meie, u_core.dp.u_csr.mie_mtie, u_core.dp.u_csr.mie_msie};
+    wire        gie     = u_core.dp.u_csr.mstatus_mie;
+    // set by an mret, cleared once the first instruction behind it has been in EX
+    logic       mret_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                     mret_q <= 1'b0;
+        else if (u_core.dp.mret_take)   mret_q <= 1'b1;
+        else if (ex_v)                  mret_q <= 1'b0;
+
     assign cov_ev = {
-        30'd0,
+        12'd0,
+        u_core.dp.id_ex_q.Trap && !ex_v,                             // trap:squashed_exc
+        irq && mret_q,                                               // trap:irq_after_mret
+        irq && mip3[2] && mie3[2] && (mip3[0] && mie3[0]),           // trap:prio_ext_over_soft
+        irq && !mip3[2] && (mip3[0] && mie3[0]) && (mip3[1] && mie3[1]), // trap:prio_soft_over_timer
+        !gie && |(mip3 & mie3),                                      // trap:pending_masked_mie
+        gie && |mip3 && !(|(mip3 & mie3)),                           // trap:pending_masked_ie
+        ex_csr && !irq && fa == 2'b10,                               // trap:csr_src_fwd_wb
+        ex_csr && !irq && fa == 2'b01,                               // trap:csr_src_fwd_mem
+        irq && u_core.dp.ex_mem_q.MemRead,                           // trap:irq_older_load
+        irq && lu,                                                   // trap:irq_during_stall
+        irq && u_core.dp.id_ex_q.Trap,                               // trap:irq_beats_exc
+        irq && u_core.dp.id_ex_q.Mret,                               // trap:irq_kills_mret
+        irq && u_core.dp.id_ex_q.Csr,                                // trap:irq_kills_csr
+        irq && u_core.dp.id_ex_q.MemWrite,                           // trap:irq_kills_store
+        irq && u_core.dp.id_ex_q.MemRead,                            // trap:irq_kills_load
+        irq && redir,                                                // trap:irq_beats_redirect
+        exc && id_v,                                                 // trap:exc_kills_id
+        irq && id_v,                                                 // trap:irq_kills_id
         // stall:ld_x0 - load to x0 in EX, ID reads x0: must not stall
         lu && u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd == 0 &&
             ((u_core.dp.uses_rs1 && u_core.dp.id_rs1 == 0) || (u_core.dp.uses_rs2 && u_core.dp.id_rs2 == 0)) &&

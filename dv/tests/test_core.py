@@ -28,6 +28,12 @@ from env import RV32IEnv, Coverage
 from rvgen import build_image
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+
+
+def irq_rate(seed):
+    """How often the testbench raises the external interrupt, per cycle, for one program:
+    a third get none, the rest a light or a heavy storm."""
+    return random.Random(seed * 7919).choice([0.0, 0.0, 0.002, 0.01, 0.03, 0.05])
 WORDS = 1024
 TIMEOUT = int((os.environ.get("TIMEOUT_CYCLES") or "200000"))
 
@@ -72,7 +78,7 @@ class BaseTest(uvm_test):
             why.append(f"pc {int(u.dp.pc.value):#x} during reset")
         return why
 
-    async def reset_core(self, image, phase_ns=0):
+    async def reset_core(self, image, phase_ns=0, irq_rate=0.0, seed=0):
         d = cocotb.top
         if phase_ns:
             await Timer(phase_ns, units="ns")    # the reset is asynchronous: land it mid-cycle
@@ -80,7 +86,8 @@ class BaseTest(uvm_test):
         self.env.mon.active = False
         await FallingEdge(d.clk)
         self.load(image)
-        self.env.slave.reset()
+        self.env.slave.reset(irq_rate, seed)
+        self.env.mon.retired = 0
         bad = []
         for _ in range(3):
             bad += self.reset_errors()
@@ -94,11 +101,11 @@ class BaseTest(uvm_test):
             self.cov.hit("reset:rf_cleared")
         return sorted(set(bad))
 
-    async def run_program(self, name, image, phase_ns=0):
+    async def run_program(self, name, image, phase_ns=0, irq_rate=0.0, seed=0):
         d = cocotb.top
         env = self.env
         env.sb.start(image, self.cov)
-        bad = await self.reset_core(image, phase_ns)
+        bad = await self.reset_core(image, phase_ns, irq_rate, seed)
         env.sb.errors += [f"reset: {b}" for b in bad]
         d.rst_n.value = 1
         env.mon.active = True
@@ -133,7 +140,8 @@ class BaseTest(uvm_test):
             self.failures.append(name)
         else:
             self.logger.info(f"pass {name}: {sb.matched} events matched, "
-                             f"{sb.iss.instret} instructions, {cycles} cycles")
+                             f"{sb.iss.instret} instructions, {sb.n_irq} interrupts, "
+                             f"{cycles} cycles")
 
     async def run_all(self):
         raise NotImplementedError
@@ -187,7 +195,8 @@ class RandomTest(BaseTest):
         work = os.path.join(HERE, "..", "build", "rand")
         os.makedirs(work, exist_ok=True)
         for seed in range(base, base + count):
-            await self.run_program(f"rand_{seed}", build_image(seed, length, work))
+            await self.run_program(f"rand_{seed}", build_image(seed, length, work),
+                                   irq_rate=irq_rate(seed), seed=seed)
 
 
 @pyuvm.test()
@@ -241,7 +250,8 @@ class ResetTest(BaseTest):
                         self.cov.hit(f"reset:{t}")
                 # program B starts from this reset and has to run clean
                 b = build_image(base + 2 * k + 1, 400, work)
-                await self.run_program(f"reset_{tgt}_{rep}", b, phase_ns=rng.randint(1, 4))
+                await self.run_program(f"reset_{tgt}_{rep}", b, phase_ns=rng.randint(1, 4),
+                                       irq_rate=irq_rate(base + 2 * k + 1), seed=base + 2 * k + 1)
 
 
 # pyuvm registers each test as test_<n>, so TESTCASE=RandomTest finds the class instead of

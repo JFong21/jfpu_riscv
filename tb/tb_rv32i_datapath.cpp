@@ -40,7 +40,9 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
 
 // strips the "// mnemonic" trailing comments the hand_asm files carry
 static std::vector<uint32_t> load_hex(const char* path) {
-    std::vector<uint32_t> words(kImemWords, 0);
+    // past the program is nops, not zeros: an all-zero word is an illegal instruction
+    // now, and the trap would send the pc back to 0 to run the program a second time
+    std::vector<uint32_t> words(kImemWords, 0x00000013);
     FILE* f = fopen(path, "r");
     if (!f) {
         printf("FAIL: cannot open %s\n", path);

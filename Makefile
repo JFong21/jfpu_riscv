@@ -32,7 +32,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
@@ -45,7 +45,7 @@ DEPS_rv32i_pipe_id_ex  := rv32i_pkg
 DEPS_rv32i_pipe_ex_mem := rv32i_pkg
 DEPS_rv32i_pipe_mem_wb := rv32i_pkg
 DEPS_rv32i_datapath    := $(PIPE_REGS) $(CORE_DEPS)
-DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus
+DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus rv32i_timer
 
 # Firmware tests: real assembly and C, built with the riscv64-unknown-elf
 # toolchain and linked flat into the 4 KiB the core can address. Each one
@@ -55,7 +55,7 @@ RISCV      ?= riscv64-unknown-elf-
 FW_DIR     := tests
 FW_ENV     := $(FW_DIR)/env
 FW_BUILD   := $(FW_DIR)/build
-FW_CFLAGS  := -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles               -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -I$(FW_ENV)
+FW_CFLAGS  := -march=rv32i_zicsr -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles               -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -I$(FW_ENV)
 FW_LDFLAGS := -T $(FW_ENV)/link.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments -Wl,--fatal-warnings
 FW_DEPS    := $(FW_ENV)/crt0.S $(FW_ENV)/link.ld $(FW_ENV)/test.h
 

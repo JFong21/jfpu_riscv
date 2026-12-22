@@ -26,6 +26,24 @@ The menu leans on targeted items as well as plain random ones:
     branch()      puts loads, stores, branches and writers in the two slots a redirect
                   squashes, and sometimes reads the squashed writer's rd at the target
     far_jump()    runs a stretch of code at an aliased high PC and comes back down
+    csr()         a Zicsr instruction on a CSR the program may touch, sometimes with its
+                  rs1 produced or its rd consumed right next to it
+    illegal()     a word the core must trap on; ecall/ebreak trap too
+    mret_to()     mret to a label, with MPIE whatever it is
+    timer()       reads mtime, arms mtimecmp a few ticks ahead, or raises msip
+
+Traps: every program starts with a handler (and, for one in two, a vector table with
+mtvec in vectored mode). The handler steps mepc over an exception, or acknowledges every
+interrupt source (the testbench's line at IO register 15, msip, and mtimecmp) for an
+interrupt. It saves x28 in mscratch and x29 at 0xF80 and gives both back, so random code
+around it never sees it.
+
+mret in random code: an interrupt landing between "csrw mepc" and "mret" would overwrite
+mepc, and the mret would then loop back to where it was interrupted. So random code always
+writes mepc right before the mret, and also leaves the target at 0xF84. An interrupt can
+then only land on the csrw (which runs again) or on the mret itself; for that one the
+handler sees an mret at mepc and finishes it, by returning to the target at 0xF84. mie gets a random subset of MSIE/MTIE/MEIE and mstatus.MIE is set
+for most programs; the testbench raises the external line at random (test_core.irq_rate).
 """
 
 import os
@@ -52,6 +70,21 @@ CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st
              "jalr_base"]
 
 RESERVED_READ = ["x27", "x28", "x29", "x30", "x31"]
+
+TIMER = 0x1F000000
+# what random csr() may write. CSR_RO is only ever read - mtvec because a random write would
+# lose the handler, the rest because they are read-only and a write is illegal. The missing
+# ones are illegal whatever the op
+CSR_RW = ["mscratch", "mepc", "mcause", "mtval", "mstatus", "mie", "minstret", "minstreth",
+          "mcycle", "mcycleh", "mip", "misa", "mstatush"]
+CSR_RO = ["mtvec", "cycle", "cycleh", "instret", "instreth", "time", "timeh", "mvendorid",
+          "marchid", "mimpid", "mhartid", "mconfigptr"]
+CSR_MISSING = [0x302, 0x303, 0x7C0, 0x7B0, 0x320, 0xB03, 0xC03, 0x100, 0xFFF]
+# words the core has to call illegal, one family per illegal_reason() kind
+ILLEGAL_WORDS = [0x00000000, 0xFFFFFFFF, 0x00004501, 0x0000100F, 0x02000033, 0x0200D013,
+                 0x40001013, 0x0000B003, 0x00003023, 0x00002063, 0x00001067, 0x10200073,
+                 0x7B200073, 0x00004073, 0x0000000B, 0x0000007F, 0x00200073, 0x40005033,
+                 0x02B50533, 0x00106013]
 
 
 class TextOverflow(Exception):
@@ -445,9 +478,13 @@ class Gen:
         k = self.r.random()
         base = "x31"
         if k < 0.1:
-            # IO space but past the 16 registers: reads 0, writes vanish, on both sides
+            # IO space but past the 16 registers: reads 0, writes vanish, on both sides.
+            # never the timer's 64 KiB at 0x1F00_0000, which timer() covers
             t = self.reg()
-            self.li(t, 0x10000000 | (self.r.getrandbits(24) << 4))
+            hi = self.r.getrandbits(24)
+            while (hi >> 12) == 0xF00:
+                hi = self.r.getrandbits(24)
+            self.li(t, 0x10000000 | (hi << 4))
             base = t
         if self.r.random() < 0.5:
             op, size = self.r.choice(STORES)
@@ -478,7 +515,163 @@ class Gen:
                 self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
 
     def system(self):
-        self.emit(self.r.choice(["fence", "ecall", "ebreak", "fence rw, rw"]))
+        self.emit(self.r.choice(["fence", "ecall", "ebreak", "fence rw, rw", "wfi"]))
+
+    # traps and CSRs ------------------------------------------------------
+    def csr(self):
+        k = self.r.random()
+        if k < 0.75:
+            name = self.r.choice(CSR_RW)
+        elif k < 0.92:
+            name = self.r.choice(CSR_RO)            # a read, or an illegal write
+        else:
+            name = f"{self.r.choice(CSR_MISSING):#x}"   # illegal whatever the op
+        op = self.r.choice(["csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"])
+        if name == "mtvec" or (name in CSR_RO and self.r.random() < 0.7):
+            # mtvec is writable, but a random write would lose the handler: only read it
+            op = self.r.choice(["csrrs", "csrrc", "csrrsi", "csrrci"])   # mostly a plain read
+            src = "x0" if not op.endswith("i") else "0"
+        elif op.endswith("i"):
+            src = str(self.r.choice([0, 0, 1, 8, 31, self.r.randrange(32)]))
+        else:
+            src = self.src()
+            if self.r.random() < 0.3:
+                # produce rs1 right before it: an ALU result or a load
+                src = self.reg()
+                if self.r.random() < 0.5:
+                    self.emit(f"addi {src}, {self.src()}, {self.imm12()}")
+                else:
+                    self.emit(f"lw {src}, {self.daddr()}(x30)")
+                for _ in range(self.r.choice([0, 0, 1, 2])):
+                    self.alu(avoid=(src,))
+        rd = "x0" if self.r.random() < 0.15 else self.dst()    # csrw/csrs/csrc/csrwi...
+        self.emit(f"{op} {rd}, {name}, {src}")
+        if rd != "x0" and self.r.random() < 0.4:
+            for _ in range(self.r.choice([0, 1, 2])):
+                self.alu(avoid=(rd,))
+            c = self.r.choice(["alu_rs1", "alu_rs2", "br", "st"])
+            if c == "alu_rs1":
+                self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {rd}, {self.src()}")
+            elif c == "alu_rs2":
+                self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {self.src()}, {rd}")
+            elif c == "br":
+                lbl = self.new_label()
+                self.emit(f"{self.r.choice(BRANCH)} {rd}, {self.src()}, {lbl}")
+                self.alu()
+                self.place(lbl)
+            else:
+                self.emit(f"sw {rd}, {self.daddr()}(x30)")
+
+    def illegal(self):
+        w = self.r.choice(ILLEGAL_WORDS)
+        if self.r.random() < 0.2:
+            # a missing CSR, as a raw word, any op
+            w = (self.r.choice(CSR_MISSING) << 20) | (self.r.randrange(32) << 15) | \
+                (self.r.choice([1, 2, 3, 5, 6, 7]) << 12) | (self.r.randrange(32) << 7) | 0x73
+        self.emit(f".word {w:#010x}")
+
+    def mret_to(self):
+        lbl = self.new_label()
+        t = self.reg()
+        self.emit(f"la {t}, {lbl}")
+        self.emit(f"sw {t}, -124(x0)")
+        if self.r.random() < 0.3:
+            self.emit("csrsi mstatus, 0")            # just a read
+        self.emit(f"csrw mepc, {t}")
+        self.emit("mret")
+        self.alu()                                   # skipped
+        self.place(lbl)
+
+    def irq_poke(self):
+        """Raise interrupts from the program itself, so they land on a chosen instruction:
+        a store to IO register 14 is taken at the end of MEM and the line is high the next
+        cycle, which is when the instruction two behind the store is in EX."""
+        t, u = self.reg(), None
+        v = self.r.random()
+        self.emit(f"li {t}, 0x888")
+        self.emit(f"csrw mie, {t}")
+        self.emit(f"li {t}, 1")
+        if v < 0.35:
+            # the interrupt meets an mret, an ecall/ebreak/illegal word, or a taken branch in EX
+            lbl = self.new_label()
+            u = self.reg(avoid=(t,))
+            self.emit(f"la {u}, {lbl}")
+            self.emit(f"sw {u}, -124(x0)")
+            self.emit("csrsi mstatus, 8")
+            self.emit(f"sw {t}, 56(x31)")
+            k = self.r.choice(["mret", "ecall", "ebreak", "illegal", "branch"])
+            if k == "mret":
+                self.emit(f"csrw mepc, {u}")         # right before the mret, see the top
+            else:
+                self.alu(avoid=(t,))
+            if k == "illegal":
+                self.emit(f".word {self.r.choice(ILLEGAL_WORDS):#010x}")
+            elif k == "branch":
+                self.emit(f"beq x0, x0, {lbl}")
+            else:
+                self.emit(k)
+            self.alu()
+            self.place(lbl)
+        elif v < 0.7:
+            # several sources pending at once, then enabled together: priority decides
+            self.emit("csrci mstatus, 8")
+            k = self.r.random()
+            if k < 0.5:
+                self.emit(f"sw {t}, 56(x31)")               # external
+            u = self.reg(avoid=(t,))
+            self.emit(f"li {u}, {TIMER:#x}")
+            self.emit(f"sw {t}, 0({u})")                     # msip
+            if k >= 0.25:
+                self.emit(f"li {u}, {TIMER + 0x4000:#x}")
+                self.emit(f"sw x0, 4({u})")
+                self.emit(f"sw x0, 0({u})")                  # mtimecmp = 0: due now
+            self.alu(avoid=(t, u))
+            self.emit("csrsi mstatus, 8")
+        else:
+            # pending while disabled, then mret turns MIE back on: taken on the first
+            # instruction back
+            lbl = self.new_label()
+            u = self.reg(avoid=(t,))
+            self.emit("csrci mstatus, 8")
+            self.emit(f"sw {t}, 56(x31)")
+            self.emit(f"li {u}, 0x80")
+            self.emit(f"csrs mstatus, {u}")                 # MPIE
+            self.emit(f"la {u}, {lbl}")
+            self.emit(f"sw {u}, -124(x0)")
+            self.emit(f"csrw mepc, {u}")
+            self.emit("mret")
+            self.alu()
+            self.place(lbl)
+        self.alu()
+
+    def timer(self):
+        k = self.r.random()
+        t = self.reg()
+        self.emit(f"li {t}, {TIMER:#x}")
+        if k < 0.3:
+            off = self.r.choice([0xBFF8, 0xBFFC, 0x4000, 0x4004, 0])
+            self.emit(f"li {t}, {TIMER + off:#x}")
+            self.emit(f"lw {self.dst()}, 0({t})")
+        elif k < 0.75:
+            # arm the timer a few ticks out; the handler disarms it again
+            u = self.reg(avoid=(t,))
+            self.emit(f"li {u}, {TIMER + 0x4000:#x}")
+            self.emit(f"sw x0, 4({u})")                 # high word first: no early match
+            v = self.reg(avoid=(t, u))
+            self.emit(f"li {v}, {TIMER + 0xBFF8:#x}")
+            self.emit(f"lw {v}, 0({v})")
+            self.emit(f"addi {v}, {v}, {self.r.randint(1, 60)}")
+            self.emit(f"sw {v}, 0({u})")
+        elif k < 0.85:
+            self.emit(f"sw {self.r.choice(['x0', 'x30', self.reg()])}, 0({t})")   # msip = bit 0
+        else:
+            # mtime itself is writable: put it back near zero (mtimecmp is far out or due)
+            self.emit(f"li {t}, {TIMER + 0xBFF8:#x}")
+            # the high word only ever to 0: near 2^64 it would pass the handler's "far future"
+            if self.r.random() < 0.5:
+                self.emit(f"sw x0, 4({t})")
+            else:
+                self.emit(f"sw {self.r.choice(['x0', self.reg(avoid=(t,))])}, 0({t})")
 
     # the RAW cross -------------------------------------------------------------
     def hazard(self, p=None, c=None, d=None):
@@ -587,11 +780,59 @@ class Gen:
             self.emit(f"addi {self.reg()}, {self.src()}, 1")      # skipped
             self.place(tgt)
 
+    def trap_setup(self):
+        start, vec, trap = "Lstart", "Lvec", "Ltrap"
+        self.emit(f"j {start}")
+        vectored = self.r.random() < 0.5
+        if vectored:
+            self.lines.append(".balign 4")
+            self.place(vec)
+            for _ in range(12):
+                self.emit(f"j {trap}")
+        self.place(trap)
+        self.emit("csrw mscratch, x28")
+        self.emit("sw x29, -128(x0)")               # 0xF80 through the RAM alias
+        self.emit("csrr x28, mcause")
+        self.emit("bltz x28, 1f")
+        self.emit("csrr x28, mepc")                 # exception: step over the instruction
+        self.emit("addi x28, x28, 4")
+        self.emit("csrw mepc, x28")
+        self.emit("j 2f")
+        self.lines.append("1:")
+        self.emit("csrr x28, mepc")                 # interrupt: on an mret?
+        self.emit("lw x29, 0(x28)")
+        self.emit("li x28, 0x30200073")
+        self.emit("bne x29, x28, 3f")
+        self.emit("lw x28, -124(x0)")               # yes: go where it was going (0xF84)
+        self.emit("csrw mepc, x28")
+        self.lines.append("3:")
+        self.emit("lui x28, 0x10000")               # ack every source
+        self.emit("sw x0, 60(x28)")                 # the testbench's line (IO reg 15)
+        self.emit(f"li x28, {TIMER:#x}")
+        self.emit("sw x0, 0(x28)")                  # msip
+        self.emit("li x29, -1")
+        self.emit(f"li x28, {TIMER + 0x4000:#x}")
+        self.emit("sw x29, 4(x28)")                 # mtimecmp = far future
+        self.lines.append("2:")
+        self.emit("lw x29, -128(x0)")
+        self.emit("csrr x28, mscratch")
+        self.emit("mret")
+        self.place(start)
+        self.emit(f"la x28, {vec if vectored else trap}")
+        if vectored:
+            self.emit("ori x28, x28, 1")
+        self.emit("csrw mtvec, x28")
+        self.emit(f"li x28, {self.r.choice([0, 0x8, 0x80, 0x800, 0x808, 0x880, 0x888, 0x888]):#x}")
+        self.emit("csrw mie, x28")
+        if self.r.random() < 0.8:
+            self.emit("csrsi mstatus, 8")
+
     # program -------------------------------------------------------------
     def build(self):
         self.lines = [f"# random program, seed {self.seed}", ".option norelax", ".text",
                       ".globl _start", "_start:"]
         self.lits = [f"{DATA_BASE:#x}", f"{self.alias:#x}"]
+        self.trap_setup()
         self.emit(f"li x30, {DATA_BASE:#x}")
         self.emit("li x31, 0x10000000")
         self.emit(f"li x27, {self.alias:#x}")
@@ -604,10 +845,14 @@ class Gen:
                 (self.corner_alu, 8), (self.back_loop, 3), (self.back_jump, 2),
                 (self.jal, 3), (self.jalr, 3), (self.double_redirect, 1), (self.far_jump, 1),
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
-                (self.two_producers, 2), (self.x0_producer, 1)]
+                (self.two_producers, 2), (self.x0_producer, 1),
+                (self.csr, 6), (self.illegal, 1), (self.mret_to, 1), (self.timer, 1),
+                (self.irq_poke, 1)]
         items, weights = zip(*menu)
         while len(self.lines) < self.length:
             self.r.choices(items, weights)[0]()
+        # no handler running when the testbench compares the final registers
+        self.emit("csrci mstatus, 8")
         self.emit("li x28, 1")
         self.emit("li x29, 0xff8")
         self.emit("sw x28, 0(x29)")
@@ -631,7 +876,7 @@ def assemble(src, workdir, name, prefix="riscv64-unknown-elf-"):
     binf = os.path.join(workdir, name + ".bin")
     with open(s, "w") as f:
         f.write(src)
-    p = subprocess.run([prefix + "gcc", "-march=rv32i", "-mabi=ilp32", "-nostdlib",
+    p = subprocess.run([prefix + "gcc", "-march=rv32i_zicsr", "-mabi=ilp32", "-nostdlib",
                         "-nostartfiles", "-Wl,--no-warn-rwx-segments",
                         "-T", os.path.join(here, "rand.ld"), s, "-o", elf],
                        capture_output=True, text=True)

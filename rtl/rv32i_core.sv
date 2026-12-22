@@ -5,8 +5,14 @@
 // set here only, each one reaches both its memory and whatever depends on the read timing
 // DMEM_HEXFILE should normally be the same image as IMEM_HEXFILE, or .rodata/.data start out zero
 // an address is MMIO when (addr & IO_MASK) == IO_BASE. everything else is RAM, aliased into its 4 KiB
+//
+// interrupts (docs/interrupts.md): machine-mode traps and CSRs live in rv32i_csr. With TIMER_EN
+// the core carries its own CLINT-style timer (rv32i_timer) at TIMER_BASE, which raises the timer
+// and software interrupts; irq_ext_i is the machine external interrupt. It has to come straight
+// from a flop in clk's domain, and the device should drop it on the edge that takes the write
+// (or read) that acknowledges it, or an mret right behind that access re-enters the handler
 
-module rv32i_core #(
+module rv32i_core import rv32i_pkg::*; #(
     parameter              IMEM_HEXFILE = "tests/hand_asm/program1.hex",
     parameter              DMEM_HEXFILE = "",
     parameter              IMEM_WORDS   = 1024,
@@ -14,10 +20,15 @@ module rv32i_core #(
     parameter              IMEM_SYNC    = 0,
     parameter              DMEM_SYNC    = 0,
     parameter logic [31:0] IO_BASE      = 32'h1000_0000,
-    parameter logic [31:0] IO_MASK      = 32'hF000_0000
+    parameter logic [31:0] IO_MASK      = 32'hF000_0000,
+    parameter bit          TIMER_EN     = 1'b1,
+    parameter logic [31:0] TIMER_BASE   = 32'h1F00_0000,  // 64 KiB aligned, inside the IO window
+    parameter int          TIMER_DIV    = 1               // mtime counts every TIMER_DIV clocks
 )(
     input  logic        clk,
     input  logic        rst_n,
+
+    input  logic        irq_ext_i,      // machine external interrupt, level, from a flop
 
     // Wishbone B4 pipelined master - slaves must ack the cycle after stb, see rv32i_dbus.sv
     output logic        wb_cyc_o,
@@ -43,6 +54,33 @@ module rv32i_core #(
     logic         ram_re, ram_we;
     logic  [31:0] ram_rdata;
 
+    logic         tmr_sel, irq_timer, irq_soft;
+    logic  [31:0] tmr_rdata;
+    logic  [63:0] mtime;
+
+    generate
+        if (TIMER_EN) begin : g_timer
+            rv32i_timer #(.DIV(TIMER_DIV)) u_timer (
+                .clk       (clk       ),
+                .rst_n     (rst_n     ),
+                .sel       (tmr_sel   ),
+                .we        (dmem_we   ),
+                .addr      (dmem_addr[15:0]),
+                .be        (store_lanes(funct3, dmem_addr[1:0])),
+                .wdata     (store_align(funct3, dmem_addr[1:0], dmem_wdata)),
+                .rdata     (tmr_rdata ),
+                .mtime     (mtime     ),
+                .irq_timer (irq_timer ),
+                .irq_soft  (irq_soft  )
+            );
+        end else begin : g_no_timer
+            assign tmr_rdata = '0;
+            assign mtime     = '0;
+            assign irq_timer = 1'b0;
+            assign irq_soft  = 1'b0;
+        end
+    endgenerate
+
 
     rv32i_data_mem #(.DEPTH(DMEM_WORDS), .SYNCHRONOUS(DMEM_SYNC), .HEXFILE(DMEM_HEXFILE)) dm (
         .clk (clk),
@@ -60,7 +98,8 @@ module rv32i_core #(
         .instr     (imem_rdata)
     );
 
-    rv32i_dbus #(.DMEM_SYNC(DMEM_SYNC), .IO_BASE(IO_BASE), .IO_MASK(IO_MASK)) u_dbus (
+    rv32i_dbus #(.DMEM_SYNC(DMEM_SYNC), .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
+                 .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE)) u_dbus (
         .clk        (clk       ),
         .rst_n      (rst_n     ),
         .addr       (dmem_addr ),
@@ -69,6 +108,8 @@ module rv32i_core #(
         .we         (dmem_we   ),
         .funct3     (funct3    ),
         .rdata      (dmem_rdata),
+        .tmr_sel    (tmr_sel   ),
+        .tmr_rdata  (tmr_rdata ),
         .ram_re     (ram_re    ),
         .ram_we     (ram_we    ),
         .ram_rdata  (ram_rdata ),
@@ -93,7 +134,11 @@ module rv32i_core #(
         .dmem_re    (dmem_re),
         .dmem_we    (dmem_we),
         .dmem_rdata (dmem_rdata),
-        .funct3     (funct3)
+        .funct3     (funct3),
+        .irq_soft   (irq_soft),
+        .irq_timer  (irq_timer),
+        .irq_ext    (irq_ext_i),
+        .mtime      (mtime)
     );
 
 endmodule

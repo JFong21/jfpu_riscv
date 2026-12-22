@@ -12,7 +12,7 @@
 #include "Vrv32i_pipe_id_ex.h"
 #include "pipe_reg_model.hpp"
 
-typedef Payload<193> IdEx;
+typedef Payload<232> IdEx;   // 193 + the trap fields (Csr, Mret, Trap, TrapCause, instr) on top
 
 // bit 0 is the last declared member of id_ex_t, counting up
 static const int kValidLsb    = 0;

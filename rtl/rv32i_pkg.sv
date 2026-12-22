@@ -28,6 +28,58 @@ package rv32i_pkg;
     localparam logic [6:0] OP_FENCE  = 7'b0001111;
     localparam logic [6:0] OP_SYSTEM = 7'b1110011;
 
+    // SYSTEM whole-word encodings, rv32i_control_unit
+    localparam logic [31:0] INSN_ECALL  = 32'h0000_0073;
+    localparam logic [31:0] INSN_EBREAK = 32'h0010_0073;
+    localparam logic [31:0] INSN_MRET   = 32'h3020_0073;
+    localparam logic [31:0] INSN_WFI    = 32'h1050_0073;   // legal, runs as a nop
+
+    // mcause exception codes this core raises (interrupt codes are the mip bit numbers)
+    localparam logic [3:0] EXC_ILLEGAL = 4'd2;
+    localparam logic [3:0] EXC_EBREAK  = 4'd3;
+    localparam logic [3:0] EXC_ECALL   = 4'd11;   // ecall from M-mode
+    localparam logic [3:0] IRQ_MSI     = 4'd3;
+    localparam logic [3:0] IRQ_MTI     = 4'd7;
+    localparam logic [3:0] IRQ_MEI     = 4'd11;
+
+    // the CSRs that exist. rv32i_control_unit flags anything else as an illegal instruction,
+    // rv32i_csr reads them, and the two share this list so they can't disagree
+    localparam logic [11:0] CSR_MSTATUS    = 12'h300;
+    localparam logic [11:0] CSR_MISA       = 12'h301;
+    localparam logic [11:0] CSR_MIE        = 12'h304;
+    localparam logic [11:0] CSR_MTVEC      = 12'h305;
+    localparam logic [11:0] CSR_MSTATUSH   = 12'h310;
+    localparam logic [11:0] CSR_MSCRATCH   = 12'h340;
+    localparam logic [11:0] CSR_MEPC       = 12'h341;
+    localparam logic [11:0] CSR_MCAUSE     = 12'h342;
+    localparam logic [11:0] CSR_MTVAL      = 12'h343;
+    localparam logic [11:0] CSR_MIP        = 12'h344;
+    localparam logic [11:0] CSR_MCYCLE     = 12'hB00;
+    localparam logic [11:0] CSR_MINSTRET   = 12'hB02;
+    localparam logic [11:0] CSR_MCYCLEH    = 12'hB80;
+    localparam logic [11:0] CSR_MINSTRETH  = 12'hB82;
+    localparam logic [11:0] CSR_CYCLE      = 12'hC00;
+    localparam logic [11:0] CSR_TIME       = 12'hC01;
+    localparam logic [11:0] CSR_INSTRET    = 12'hC02;
+    localparam logic [11:0] CSR_CYCLEH     = 12'hC80;
+    localparam logic [11:0] CSR_TIMEH      = 12'hC81;
+    localparam logic [11:0] CSR_INSTRETH   = 12'hC82;
+    localparam logic [11:0] CSR_MVENDORID  = 12'hF11;
+    localparam logic [11:0] CSR_MARCHID    = 12'hF12;
+    localparam logic [11:0] CSR_MIMPID     = 12'hF13;
+    localparam logic [11:0] CSR_MHARTID    = 12'hF14;
+    localparam logic [11:0] CSR_MCONFIGPTR = 12'hF15;
+
+    function automatic logic csr_exists(input logic [11:0] a);
+        case (a)
+            CSR_MSTATUS, CSR_MISA, CSR_MIE, CSR_MTVEC, CSR_MSTATUSH, CSR_MSCRATCH, CSR_MEPC,
+            CSR_MCAUSE, CSR_MTVAL, CSR_MIP, CSR_MCYCLE, CSR_MINSTRET, CSR_MCYCLEH, CSR_MINSTRETH,
+            CSR_CYCLE, CSR_TIME, CSR_INSTRET, CSR_CYCLEH, CSR_TIMEH, CSR_INSTRETH,
+            CSR_MVENDORID, CSR_MARCHID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR: return 1'b1;
+            default: return 1'b0;
+        endcase
+    endfunction
+
     // imm_fmt, rv32i_control_unit to rv32i_imm_gen
     localparam logic [2:0] IMM_I = 3'b000;
     localparam logic [2:0] IMM_S = 3'b001;
@@ -43,6 +95,13 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
+        // traps, up top so the older fields keep their bit positions. a flush doesn't clear
+        // these: everything in EX that reads them is gated by valid, which it does clear
+        logic        Csr;        // csrrw/s/c(i): funct3 is the op, imm[11:0] the address
+        logic        Mret;
+        logic        Trap;       // ecall, ebreak or an illegal instruction, cause in TrapCause
+        logic [3:0]  TrapCause;
+        logic [31:0] instr;      // for mtval on an illegal instruction
         logic [31:0] pc;
         logic [31:0] pc_plus_4;
         logic [31:0] rs1_val;

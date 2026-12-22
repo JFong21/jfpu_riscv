@@ -29,12 +29,16 @@ static vluint64_t sim_time = 0;
 // Wishbone B4 pipelined slave on rv32i_core's port: 16 plain rw registers at MMIO_BASE (test.h),
 // acking every request on the next cycle like rv32i_core requires. offsets past the 16 read 0
 // it also polices the master side, any violation fails the test that caused it
+// register 14/15 double as the external interrupt: a write of bit 0 to 14 raises irq_ext_i and
+// any write to 15 drops it, both on the edge that takes the write, like a device's flop.
+// dv/tb/env.py's WbSlave does the same, so the asm tests run on either
 static const uint32_t kIoBase    = 0x10000000;
 static const uint32_t kIoMask    = 0xF0000000;
 static const uint32_t kSlaveRegs = 16;
 
 struct Slave {
     uint32_t reg[kSlaveRegs];
+    bool irq;
     bool acking;        // a request went in last cycle, so the ack is out now
     int requests;
     int violations;
@@ -43,6 +47,7 @@ struct Slave {
     void reset() {
         for (uint32_t i = 0; i < kSlaveRegs; i++) reg[i] = 0;
         acking = false;
+        irq = false;
         requests = violations = 0;
         first[0] = 0;
     }
@@ -81,7 +86,10 @@ static void tick(Vrv32i_core* dut, VerilatedVcdC* tfp) {
             for (int i = 0; i < 4; i++) if (sel & (1u << i)) mask |= 0xFFu << (8 * i);
             slave.reg[idx] = (slave.reg[idx] & ~mask) | (dat & mask);
         }
+        if (we && idx == 15)                         slave.irq = false;
+        else if (we && idx == 14 && (sel & 1) && (dat & 1)) slave.irq = true;
     }
+    dut->irq_ext_i = slave.irq;
     // registered response, shows up after the edge like any flop output
     slave.acking  = stb;
     dut->wb_ack_i = stb;
@@ -128,11 +136,12 @@ static void run_test(Vrv32i_core* dut, VerilatedVcdC* tfp, const char* path) {
     const char* name = basename_of(path);
 
     dut->rst_n = 0;
-    dut->wb_ack_i = 0; dut->wb_dat_i = 0; dut->wb_stall_i = 0;
+    dut->wb_ack_i = 0; dut->wb_dat_i = 0; dut->wb_stall_i = 0; dut->irq_ext_i = 0;
     tick(dut, tfp);
     uint32_t words = 0;
     if (!load_image(dut, path, &words)) { fail_count++; return; }
     slave.reset();
+    dut->irq_ext_i = 0;
     dut->rst_n = 1;
 
     auto& dmem = dut->rootp->rv32i_core->dm->u_base_mem->mem;
