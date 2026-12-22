@@ -20,7 +20,6 @@ of it is still in WB, so each stream is checked on its own.
 """
 
 import collections
-import os
 import json
 
 import cocotb
@@ -211,8 +210,6 @@ class Scoreboard(uvm_subscriber):
             self.tohost = -1
             return
         self.irqs.append((idx, pc, code, cycle))
-        if os.environ.get("IRQ_DEBUG"):
-            print(f"IRQ cycle {cycle} idx {idx} pc {pc:#x} code {code}")
 
     def _take_irq(self):
         idx, pc, code, cycle = self.irqs.popleft()

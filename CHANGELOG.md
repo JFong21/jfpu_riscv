@@ -5,6 +5,13 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- machine-mode traps and interrupts (docs/interrupts.md): Zicsr, the M-mode CSRs and the
+  Zicntr counters (`rv32i_csr`), illegal-instruction/`ecall`/`ebreak` exceptions, `mret`,
+  software/timer/external interrupts with direct or vectored `mtvec`, and a CLINT-style
+  timer inside the core (`rv32i_timer`, `TIMER_EN`/`TIMER_BASE`/`TIMER_DIV`). **New port
+  `irq_ext_i`** (tie to 0 if unused). An illegal word, all-zero included, now traps instead of
+  running as a nop. Taken in EX, so it costs no stall; the trap request is all flops and stays
+  off the branch-redirect path
 - closes 100 MHz post-route on the Artix-7 100T (see the PR for the per-config numbers).
   The IF/ID and ID/EX flushes only clear the control bits, so `redirect_taken`
   stays off the payload flops. With `DMEM_SYNC=1` a load's data is no longer

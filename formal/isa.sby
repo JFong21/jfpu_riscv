@@ -15,22 +15,22 @@ mem_i0d0 bmc mem i0d0
 mem_i0d1 bmc mem i0d1
 mem_i1d0 bmc mem i1d0
 mem_i1d1 bmc mem i1d1
-reg_i0d0 bmc reg i0d0
-reg_i0d1 bmc reg i0d1
-reg_i1d0 bmc reg i1d0
-reg_i1d1 bmc reg i1d1
+reg_i0d0 bmc reg abc i0d0
+reg_i0d1 bmc reg abc i0d1
+reg_i1d0 bmc reg abc i1d0
+reg_i1d1 bmc reg abc i1d1
 pc_i0d0 bmc pc i0d0
 pc_i0d1 bmc pc i0d1
 pc_i1d0 bmc pc i1d0
 pc_i1d1 bmc pc i1d1
-trap_i0d0 bmc trap i0d0
-trap_i0d1 bmc trap i0d1
-trap_i1d0 bmc trap i1d0
-trap_i1d1 bmc trap i1d1
-regtrap_i0d0 bmc reg regtrap i0d0
-regtrap_i0d1 bmc reg regtrap i0d1
-regtrap_i1d0 bmc reg regtrap i1d0
-regtrap_i1d1 bmc reg regtrap i1d1
+trap_i0d0 bmc trap abc i0d0
+trap_i0d1 bmc trap abc i0d1
+trap_i1d0 bmc trap abc i1d0
+trap_i1d1 bmc trap abc i1d1
+regtrap_i0d0 bmc reg regtrap abc i0d0
+regtrap_i0d1 bmc reg regtrap abc i0d1
+regtrap_i1d0 bmc reg regtrap abc i1d0
+regtrap_i1d1 bmc reg regtrap abc i1d1
 cover cover
 covertrap ctrap
 
@@ -45,7 +45,7 @@ cover: mode cover
 cover: depth 16
 ctrap: mode cover
 ctrap: depth 16
-trap: depth 14
+trap: depth 16
 
 [engines]
 # The register checks are slow word-level problems for an SMT solver (an hour or more at
@@ -53,8 +53,10 @@ trap: depth 14
 # counterexample into a trace with this Yosys build, so a failing reg task ends
 # "engine_0 (abc bmc3) returned FAIL" + DONE (ERROR); for the waveform, change this
 # line to smtbmc yices for that one run (finding a failure is quick, proving is not).
-~reg: smtbmc yices
-reg: abc bmc3
+# The trap tasks (tag abc too) are the same story: yices was past 15 minutes at step 11,
+# ABC proves depth 14 in under a minute.
+~abc: smtbmc yices
+abc: abc bmc3
 
 [script]
 alu_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0

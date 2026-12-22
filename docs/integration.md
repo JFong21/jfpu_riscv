@@ -137,9 +137,13 @@ data memory, **aliased into its depth** — the upper address bits are dropped. 
 `0x1_0000` lands on data memory word 0 with the default 4 KiB. Keep your data inside
 the mapped region, and keep MMIO outside it, which the `IO_BASE` default does.
 
-There are no traps. An unaligned `lw` returns the containing aligned word instead of
-faulting, and an illegal instruction decodes to something inert rather than an
-exception.
+An unaligned `lw` returns the containing aligned word instead of faulting. An illegal
+instruction traps (see [interrupts.md](interrupts.md)), so an all-zero word does too:
+firmware that runs off the end of its code jumps to `mtvec`, which resets to 0.
+
+The core's timer (`TIMER_EN=1`, the default) sits at `TIMER_BASE` = `0x1F00_0000`, inside
+the IO window: those 64 KiB never reach the Wishbone port. Move it with `TIMER_BASE`, or
+turn it off with `TIMER_EN=0` to give the window back to the bus.
 
 ## 5. The bus contract
 
@@ -276,8 +280,9 @@ Things that bite:
   lookup tables and initialized globals read back as zero — and only on hardware,
   since a simulation testbench often loads both itself.
 - **No M extension.** `*` and `/` become libgcc calls. They work, they're just slow.
-- **No CSRs, interrupts or traps.** `ecall`/`ebreak`/`fence` decode to nops, so no
-  timers or interrupt handlers. Poll your peripherals.
+- **`irq_ext_i` must come straight from a flop** and drop on the edge that takes the
+  acknowledging access (see [interrupts.md](interrupts.md)). Tie it to `1'b0` if unused.
+- **Firmware that uses CSRs builds with `-march=rv32i_zicsr`.**
 - Take the delay loops in the examples as they are: a `volatile` counter, so `-Os`
   can't delete them.
 
@@ -301,7 +306,7 @@ Things that bite:
 
 ## 9. What you don't get
 
-No CSRs, interrupts, traps or exceptions. No caches or MMU. No branch prediction
+Only machine mode: no S/U modes, PMP, PLIC or misaligned-access traps. No caches or MMU. No branch prediction
 beyond "not taken" — a taken branch costs two flushed slots. No bus wait states. No
 debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
 

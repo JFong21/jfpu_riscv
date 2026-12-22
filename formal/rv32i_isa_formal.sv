@@ -291,7 +291,7 @@ module rv32i_isa_formal #(
     end
 
     // ---- mem: no store from a bubble or a killed instruction --------------------------------
-    always @(*) if (CHK_PC && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
 
     // ---- reg: operands are what the register file holds, architecturally -------------------
     // One register is watched, chosen by the solver (a free constant: a flop that keeps its
