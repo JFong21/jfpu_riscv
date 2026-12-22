@@ -58,6 +58,7 @@ LIT_BASE, LIT_WORDS = 0xF00, 32
 TEXT_LIMIT = 0xC00
 
 ALU_RR = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
+MDU = ["mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu"]
 ALU_RI = ["addi", "slti", "sltiu", "xori", "ori", "andi"]
 SHIFT_I = ["slli", "srli", "srai"]
 BRANCH = ["beq", "bne", "blt", "bge", "bltu", "bgeu"]
@@ -68,9 +69,14 @@ INTERESTING = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 2, 0x7FF, 0x800, 0x0000
                0xFFFF0000, 0x55555555, 0xAAAAAAAA, 0x80000001, 0xFFFFFFFE, 31, 32, 33]
 CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF]
 
-PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr"]
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu"]
 CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
-             "jalr_base"]
+             "jalr_base", "mdu_rs1", "mdu_rs2"]
+HAZARD_CROSS = [(p, c, d) for p in PRODUCERS for c in CONSUMERS for d in (1, 2, 3)]
+# operands that hit the M extension's corners: zero (divide by zero), +-1, INT_MIN (with -1:
+# the overflow case), INT_MAX, and the 16-bit split points of the multiplier
+MDU_CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0xFFFF, 0x10000, 0xFFFF8000, 0x8000,
+              7, 0xFFFFFFF9]
 
 RESERVED_READ = ["x27", "x28", "x29", "x30", "x31"]
 
@@ -84,10 +90,10 @@ CSR_RO = ["mtvec", "cycle", "cycleh", "instret", "instreth", "time", "timeh", "m
           "marchid", "mimpid", "mhartid", "mconfigptr"]
 CSR_MISSING = [0x302, 0x303, 0x7C0, 0x7B0, 0x320, 0xB03, 0xC03, 0x100, 0xFFF]
 # words the core has to call illegal, one family per illegal_reason() kind
-ILLEGAL_WORDS = [0x00000000, 0xFFFFFFFF, 0x00004501, 0x0000100F, 0x02000033, 0x0200D013,
+ILLEGAL_WORDS = [0x00000000, 0xFFFFFFFF, 0x00004501, 0x0000100F, 0x04000033, 0x0200D013,
                  0x40001013, 0x0000B003, 0x00003023, 0x00002063, 0x00001067, 0x10200073,
                  0x7B200073, 0x00004073, 0x0000000B, 0x0000007F, 0x00200073, 0x40005033,
-                 0x02B50533, 0x00106013]
+                 0x06B50533, 0x00106013]
 
 
 class TextOverflow(Exception):
@@ -112,6 +118,7 @@ class Gen:
             if hi >> 16 != 0x1 and hi:
                 break
         self.alias = (hi << 12) | DATA_BASE
+        self.hz_next = 0
 
     # helpers --------------------------------------------------------------
     def reg(self, avoid=()):
@@ -175,8 +182,10 @@ class Gen:
     def alu(self, rd=None, avoid=()):
         k = self.r.random()
         rd = rd or self.dst(avoid)
-        if k < 0.45:
+        if k < 0.39:
             self.emit(f"{self.r.choice(ALU_RR)} {rd}, {self.src()}, {self.src()}")
+        elif k < 0.45:
+            self.emit(f"{self.r.choice(MDU)} {rd}, {self.src()}, {self.src()}")
         elif k < 0.8:
             self.emit(f"{self.r.choice(ALU_RI)} {rd}, {self.src()}, {self.imm12()}")
         elif k < 0.9:
@@ -195,6 +204,12 @@ class Gen:
 
     def load(self, rd=None):
         op, size = self.r.choice(LOADS)
+        if rd is None and self.r.random() < 0.1:
+            # the base register is also the destination
+            r = self.reg()
+            self.emit(f"addi {r}, x30, {self.r.randrange(0, 0x100, 4)}")
+            self.emit(f"{op} {r}, {self.daddr(size) & 0xFF}({r})")
+            return
         base = "x27" if self.r.random() < 0.2 else "x30"
         self.emit(f"{op} {rd or self.dst()}, {self.daddr(size)}({base})")
 
@@ -278,7 +293,13 @@ class Gen:
         self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r}, {r}")
 
     def x0_producer(self):
-        self.emit(f"{self.r.choice(ALU_RR)} x0, {self.src()}, {self.src()}")
+        k = self.r.random()
+        if k < 0.25:
+            op = self.r.choice(ALU_RI + SHIFT_I)
+            imm = self.r.randint(0, 31) if op in SHIFT_I else self.imm12()
+            self.emit(f"{op} x0, {self.src()}, {imm}")
+        else:
+            self.emit(f"{self.r.choice(ALU_RR + MDU[:1])} x0, {self.src()}, {self.src()}")
         if self.r.random() < 0.5:
             self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, x0, {self.src()}")
         else:
@@ -306,6 +327,44 @@ class Gen:
             rd = rs if rs != "x0" and self.r.random() < 0.3 else self.dst()
             self.emit(f"{op} {rd}, {rs}, {imm}")
 
+    def muldiv(self):
+        """M instructions on corner operands, then what can sit around one in the pipeline:
+        another M instruction that needs its result, a load or MMIO access right ahead (a
+        bus wait while it runs), its result into a branch or a store."""
+        a = self.reg()
+        b = self.reg(avoid=(a,))
+        va = self.r.choice(MDU_CORNER + [self.r.getrandbits(32)])
+        vb = self.r.choice(MDU_CORNER + [va, self.r.getrandbits(32), self.r.getrandbits(8)])
+        self.li(a, va)
+        self.li(b, vb)
+        k = self.r.random()
+        if k < 0.15:                    # an MMIO access right ahead: a bus wait as it starts
+            op, size = self.r.choice(LOADS[:3] + STORES)
+            off = self.io_off(size)
+            if op.startswith("s"):
+                self.emit(f"{op} {self.src()}, {off}(x31)")
+            else:
+                self.emit(f"{op} {self.dst(avoid=(a, b))}, {off}(x31)")
+        elif k < 0.3:                   # a load into an operand right ahead (load-use)
+            op, size = self.r.choice(LOADS)
+            self.emit(f"{op} {b}, {self.daddr(size)}(x30)")
+        rs1, rs2 = (a, b) if self.r.random() < 0.8 else self.r.choice([(a, a), ("x0", b), (a, "x0")])
+        rd = self.r.choice([a, b, "x0"]) if self.r.random() < 0.3 else self.reg()
+        self.emit(f"{self.r.choice(MDU)} {rd}, {rs1}, {rs2}")
+        k = self.r.random()
+        if rd == "x0":
+            return
+        if k < 0.3:                     # back-to-back, needing the result
+            self.emit(f"{self.r.choice(MDU)} {self.dst()}, {rd}, {self.src()}")
+        elif k < 0.45:
+            lbl = self.new_label()
+            self.emit(f"{self.r.choice(BRANCH)} {rd}, {self.src()}, {lbl}")
+            self.alu()
+            self.place(lbl)
+        elif k < 0.55:
+            op, size = self.r.choice(STORES)
+            self.emit(f"{op} {rd}, {self.daddr(size)}(x30)")
+
     def corner_branch(self):
         a, b = self.reg(), None
         b = self.reg(avoid=(a,))
@@ -323,6 +382,10 @@ class Gen:
     def slot(self):
         """One instruction for a redirect's shadow. Returns the rd it writes, if any."""
         k = self.r.random()
+        if k < 0.06:
+            rd = self.reg()
+            self.emit(f"{self.r.choice(MDU)} {rd}, {self.src()}, {self.src()}")
+            return rd
         if k < 0.3:
             rd = self.reg()
             self.alu(rd=rd)
@@ -804,6 +867,13 @@ class Gen:
 
     # the RAW cross -------------------------------------------------------------
     def hazard(self, p=None, c=None, d=None):
+        if p is None and c is None and d is None:
+            # walk the producer x consumer x distance cross in order, from a different place
+            # in each program, so every one of its 210 cells comes up across a regression
+            # rather than by luck
+            k = (self.seed * 37 + self.hz_next) % len(HAZARD_CROSS)
+            self.hz_next += 1
+            p, c, d = HAZARD_CROSS[k]
         p = p or self.r.choice(PRODUCERS)
         c = c or self.r.choice(CONSUMERS)
         d = d or self.r.choice([1, 2, 3])
@@ -817,7 +887,21 @@ class Gen:
         # producer
         ref = None              # label r points at, for auipc/jal/jalr
         data_off = None         # consumer immediate, for data bases
-        if p == "alu":
+        if p == "mdu":
+            # the M result is the address: base * 1, base / 1 or base | (0 * x)
+            if need == "data":
+                base = self.r.choice(["x30", "x27"])
+                self.emit(f"addi {r}, x0, 1")
+                self.emit(f"{self.r.choice(['mul', 'div', 'divu'])} {r}, {base}, {r}")
+                data_off = self.r.randrange(0, DATA_BYTES - 4)
+            elif need == "code":
+                t = self.reg(avoid=(r,))
+                self.emit(f"addi {t}, x0, 1")
+                self.emit(f"la {r}, {tgt}")
+                self.emit(f"{self.r.choice(['mul', 'divu'])} {r}, {r}, {t}")
+            else:
+                self.emit(f"{self.r.choice(MDU)} {r}, {self.src(avoid=(r,))}, {self.src(avoid=(r,))}")
+        elif p == "alu":
             if need == "data":
                 base = self.r.choice(["x30", "x27"])
                 k = self.r.randrange(0, DATA_BYTES - 0x100, 4)
@@ -879,6 +963,10 @@ class Gen:
                 self.emit(f"{self.r.choice(ALU_RI)} {self.dst()}, {r}, {self.imm12()}")
         elif c == "alu_rs2":
             self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {o}, {r}")
+        elif c == "mdu_rs1":
+            self.emit(f"{self.r.choice(MDU)} {self.dst()}, {r}, {o}")
+        elif c == "mdu_rs2":
+            self.emit(f"{self.r.choice(MDU)} {self.dst()}, {o}, {r}")
         elif c in ("br_rs1", "br_rs2"):
             lbl = self.new_label()
             a, b = (r, o) if c == "br_rs1" else (o, r)
@@ -889,13 +977,16 @@ class Gen:
             op, size = self.r.choice(STORES)
             self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
         elif c in ("ld_base", "st_base"):
+            op, size = self.r.choice(LOADS if c == "ld_base" else STORES)
             if isinstance(data_off, int):
                 data_off = min(data_off, 2047)
+                if p in ("alu", "load", "mdu"):
+                    # the base is word aligned here: keep the access aligned too, so the pair
+                    # isn't lost to a misaligned trap (misalign() covers those)
+                    data_off &= ~(size - 1)
             if c == "ld_base":
-                op, _ = self.r.choice(LOADS)
                 self.emit(f"{op} {self.dst()}, {data_off}({r})")
             else:
-                op, _ = self.r.choice(STORES)
                 self.emit(f"{op} {self.src()}, {data_off}({r})")
         elif c == "jalr_base":
             if p in ("auipc", "jal", "jalr"):
@@ -971,12 +1062,12 @@ class Gen:
         menu = [(self.alu, 22), (self.chain, 6), (self.load, 5), (self.store, 5),
                 (self.load_use, 6), (self.load_x0, 1), (self.store_load, 4),
                 (self.neg_off_mem, 2), (self.branch, 9), (self.corner_branch, 4),
-                (self.corner_alu, 8), (self.back_loop, 3), (self.back_jump, 2),
+                (self.corner_alu, 10), (self.back_loop, 3), (self.back_jump, 2),
                 (self.jal, 3), (self.jalr, 3), (self.double_redirect, 1), (self.far_jump, 1),
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
                 (self.two_producers, 2), (self.x0_producer, 1),
                 (self.csr, 6), (self.illegal, 1), (self.mret_to, 1), (self.timer, 1),
-                (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2)]
+                (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2), (self.muldiv, 5)]
         items, weights = zip(*menu)
         while len(self.lines) < self.length:
             self.r.choices(items, weights)[0]()
@@ -1005,7 +1096,7 @@ def assemble(src, workdir, name, prefix="riscv64-unknown-elf-"):
     binf = os.path.join(workdir, name + ".bin")
     with open(s, "w") as f:
         f.write(src)
-    p = subprocess.run([prefix + "gcc", "-march=rv32i_zicsr", "-mabi=ilp32", "-nostdlib",
+    p = subprocess.run([prefix + "gcc", "-march=rv32im_zicsr", "-mabi=ilp32", "-nostdlib",
                         "-nostartfiles", "-Wl,--no-warn-rwx-segments",
                         "-T", os.path.join(here, "rand.ld"), s, "-o", elf],
                        capture_output=True, text=True)

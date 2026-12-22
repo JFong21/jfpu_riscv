@@ -32,7 +32,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
@@ -66,6 +66,8 @@ FW_HEX     := $(patsubst $(FW_DIR)/asm/%.S,$(FW_BUILD)/%.hex,$(FW_ASM_SRC)) \
 
 # TEST=<name> narrows the run to one program; unset means all of them
 FW_RUN     := $(if $(TEST),$(FW_BUILD)/$(TEST).hex,$(FW_HEX))
+# what an M_EXT=0 core can run: everything but the programs that need mul/div
+FW_HEX_NOM := $(filter-out $(FW_BUILD)/muldiv.hex %_m.hex,$(FW_HEX))
 
 MODULE   ?= rv32i_alu
 PARAMS   ?=
@@ -128,7 +130,7 @@ wave:
 
 UNIT_MODULES := rv32i_alu rv32i_regfile rv32i_imm_gen rv32i_control_unit rv32i_base_mem rv32i_instr_mem rv32i_data_mem rv32i_dbus \
                 rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_pipe_if_id rv32i_pipe_id_ex \
-                rv32i_pipe_ex_mem rv32i_pipe_mem_wb
+                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu
 
 # IMEM_SYNC DMEM_SYNC, as two digits
 MEM_CFGS := 00 01 10 11
@@ -156,6 +158,10 @@ test:
 		run firmware firmware_$$cfg fwsim IMEM_SYNC=$$i DMEM_SYNC=$$d; \
 		grep -h '  FAIL' $(SIM_DIR)/firmware_$$cfg.log; \
 	done; \
+	echo; echo "M_EXT=0 (IMEM_SYNC=0 DMEM_SYNC=0)"; \
+	run firmware firmware_nom fwsim PARAMS=-GM_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nom \
+		FW_RUN="$(FW_HEX_NOM)" IMEM_SYNC=0 DMEM_SYNC=0; \
+	grep -h '  FAIL' $(SIM_DIR)/firmware_nom.log; \
 	exit $$rc
 
 # what another project compiles to get the core: rtl only, dependency order, no tb or board
@@ -181,6 +187,10 @@ $(FW_BUILD)/%.elf: $(FW_DIR)/asm/%.S $(FW_DEPS)
 $(FW_BUILD)/%.elf: $(FW_DIR)/c/%.c $(FW_DEPS)
 	@mkdir -p $(FW_BUILD)
 	$(RISCV)gcc $(FW_CFLAGS) $(FW_LDFLAGS) $(FW_ENV)/crt0.S $< -o $@ -lgcc
+
+# a C test named *_m.c is built for rv32im, so gcc emits mul/div instead of libgcc calls.
+# arith_m.c is arith.c again that way: the same checks through the hardware unit
+$(FW_BUILD)/%_m.elf: FW_CFLAGS := $(subst -march=rv32i_zicsr,-march=rv32im_zicsr,$(FW_CFLAGS))
 
 $(FW_BUILD)/%.hex: $(FW_BUILD)/%.elf
 	$(RISCV)objcopy -O binary $< $(FW_BUILD)/$*.bin

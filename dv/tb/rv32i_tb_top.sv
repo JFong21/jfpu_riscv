@@ -173,9 +173,46 @@ module rv32i_tb_top #(
         else if (wb_wait) wait_run <= (wait_run == 2'd3) ? 2'd3 : wait_run + 2'd1;
         else              wait_run <= 2'd0;
 
+    // M extension (rv32i_mdu). ex_mem_m/mem_wb_m: the instruction in EX/MEM, MEM/WB is an M one
+    wire        m_busy   = u_core.dp.mdu_busy;
+    wire        m_start  = u_core.dp.g_mdu.u_mdu.start;
+    wire        m_run    = u_core.dp.g_mdu.u_mdu.run_q;
+    wire        m_done   = u_core.dp.g_mdu.u_mdu.done_q;
+    wire        m_req    = ex_v && u_core.dp.id_ex_q.Mdu;
+    wire        m_ret    = u_core.dp.retire && u_core.dp.id_ex_q.Mdu;
+    logic       ex_mem_m, mem_wb_m, m_left;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            ex_mem_m <= 1'b0; mem_wb_m <= 1'b0; m_left <= 1'b0;
+        end else if (!stall) begin
+            ex_mem_m <= m_ret;
+            mem_wb_m <= ex_mem_m;
+            m_left   <= m_ret;
+        end
+
     wire [51:0] ev_pipe;
     assign cov_ev = {
-        52'd0,
+        33'd0,
+        m_busy && (u_core.dp.retire || exc || irq),                  // mdu:busy_retire (illegal)
+        m_busy && u_core.dp.redirect_any,                            // mdu:busy_redirect (illegal)
+        !stall && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && mem_wb_m, // mdu:result_fwd:wb
+        !stall && (ex_a && fa == 2'b01 || ex_b && fb == 2'b01) && ex_mem_m, // mdu:result_fwd:mem
+        m_ret && u_core.dp.id_ex_q.funct3[2],                        // mdu:div_done
+        m_ret && !u_core.dp.id_ex_q.funct3[2],                       // mdu:mul_done
+        m_busy && lu,                                                // mdu:busy_load_use
+        m_start && m_left,                                           // mdu:back_to_back
+        irq && u_core.dp.id_ex_q.Mdu,                                // mdu:irq_takes
+        m_busy && u_core.dp.irq_pending,                             // mdu:irq_waits
+        m_done && m_req && stall,                                    // mdu:done_held
+        m_run && stall,                                              // mdu:wait_while_running
+        m_req && !m_run && !m_done && stall,                         // mdu:start_held
+        !stall && m_run && w_we && w_rd != 0 &&
+            (w_rd == ex_rs1 || w_rd == ex_rs2),                      // mdu:drains_wb_operand
+        !stall && m_busy && m_v,                                     // mdu:drains_mem
+        m_start && fb == 2'b10,                                      // mdu:start_fwd_b:wb
+        m_start && fb == 2'b01,                                      // mdu:start_fwd_b:mem
+        m_start && fa == 2'b10,                                      // mdu:start_fwd_a:wb
+        m_start && fa == 2'b01,                                      // mdu:start_fwd_a:mem
         // a request while the one before still waits for its ack: must never happen
         wb_stb_o && u_core.u_dbus.io_out && !wb_ack_i,               // wait:stb_while_waiting
         wb_stall_i && !wb_stb_o,                                     // wait:stall_i_idle

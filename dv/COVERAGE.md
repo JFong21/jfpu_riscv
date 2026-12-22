@@ -6,6 +6,35 @@ Verilator 5.020, cocotb 1.9.2. "Before" is the testbench as it was at `ac740f8`:
 its firmware suite plus its 50 random programs per config, measured with the same
 instruments.
 
+## 2026-12-22: the M extension
+
+With `rv32i_mdu` (docs/m_extension.md) the model has **1342 bins** (union of the four configs),
+and `make -C dv cov-regress` closes them all: 1342/1342, and line 136/136, branch 83/83,
+toggle 6748/6748 after 176 waived points (the `rv32i_pkg.sv` and `rv32i_control_unit.sv`
+waivers moved with the new lines; no new waivers). 103 programs a config (29 firmware, 50
+random, 24 reset scenarios), all passing.
+
+- New bins: `op:` and per-op corners for the eight M instructions (rd/rs x0, rs1 = rs2, both
+  operands' value classes), `div`/`divu`/`rem`/`remu:by_zero`, `div`/`rem:overflow`
+  (INT_MIN / -1), the four sign combinations of `mulh`/`mulhsu`/`div`/`rem`, a product wider
+  than 32 bits, a divisor with bit 31 set; the RAW cross gains an `mdu` producer and
+  `mdu_rs1`/`mdu_rs2` consumers (210 cells); `squash:slot*:mdu`; and 19 `pipe:mdu:*` events
+  read off the RTL: operands forwarded from MEM/WB as it starts, MEM draining and WB writing
+  a source register while it runs, a bus wait before / during / after the computation, an
+  interrupt waiting and then taken on it, back-to-back starts, the result forwarded on, ID
+  waiting on a load in MEM meanwhile (d1). Two are illegal: EX committing or anything
+  redirecting while the unit is busy.
+- The ISS computes M from the spec's table (`iss.mdu`); the EX-cycle clock already absorbs the
+  unit's latency, so `mcycle` and timer reads stay exact.
+- `rvgen`: M ops take 6% of ALU slots and some redirect shadows, and `muldiv()` puts corner
+  operands on them with a bus access or a load right ahead and a dependent M op, branch or
+  store behind. `hazard()` now walks the producer x consumer x distance cross in order
+  (from a seed-dependent start) instead of picking cells at random: with 210 cells, chance
+  alone left one or two empty per regression. Its load/store consumers keep an aligned
+  offset so the pair isn't lost to a misaligned trap.
+- Tests that used `mul` as "the" illegal instruction (`trap.S`, rvgen's illegal words) use
+  funct7 0000010 instead.
+
 ## 2026-12-22: misaligned-access traps and bus wait states
 
 With misaligned traps and the MEM-stage stall in the RTL (docs/interrupts.md, "Bus wait

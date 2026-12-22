@@ -22,6 +22,7 @@ access MEM made. Then:
 | mem | `pc_`, `trap_` | only valid instructions drive a store onto the data bus |
 | trap | `trap_` | the trap architecture (docs/interrupts.md) against a shadow of the CSRs kept from the spec: no illegal/ecall/ebreak and no misaligned load, store, jump or taken branch retires, and each traps with the right mcause/mtval (address or target for a misaligned one); traps are precise (the killed instruction is the next on the path, mepc is its pc, the pc goes to mtvec or BASE+4*cause); an interrupt is taken only when enabled and pending and is the highest priority, and no instruction retires while one was due; mret goes to mepc; CSR reads return the shadow's value |
 | reg, with traps | `regtrap_` | the reg check with any instruction word and free interrupt lines: forwarding into and out of CSR instructions, and around traps |
+| M | all of the above | with `RV32I_MDU_ALTOPS` the M unit computes cheap stand-ins (`spec_mdu`: `mul` = a ^ k, `div` = (a - b) ^ 1, ...) and divides in 2 steps, so M instructions are in every task's instruction stream: their results, the operands the unit latched (what the record takes for them), forwarding in and out, flushes, interrupts waiting for them. `mdu_live`: an M instruction waits at most 5 cycles of its own; `mdu_hold`: nothing retires, traps or redirects meanwhile |
 | all, with bus waits | `stall_` | mem, pc, reg and trap again with `STALLS=1`: whenever MEM holds a load or store, the solver may hold the bus (`mem_stall`) for any number of cycles. Nothing may retire, commit, trap or write twice, and forwarding must survive the frozen pipeline. i0d0 and i1d1 only, depth 12 |
 
 Each runs in all four memory configurations, suffix `iXdY` = `IMEM_SYNC=X, DMEM_SYNC=Y`.
@@ -33,7 +34,11 @@ interrupt taken the cycle a wait ends.
 `cover` shows the hazards the checks exist for actually happen: EX/MEM and MEM/WB forwards, a
 load-use stall, a taken branch, a store, a JALR depending on a recent write.
 
-Assumptions: without traps (`alu_` to `pc_`), legal RV32I encodings only, interrupt lines low,
+The arithmetic itself (the real multiplier and divider) is not proved here: a 32-bit multiplier
+is beyond an SMT solver, and the stand-ins are what riscv-formal does too. Simulation covers it
+(`tb/tb_rv32i_mdu.cpp`, `tests/asm/muldiv.S`, the dv ISS).
+
+Assumptions: without traps (`alu_` to `pc_`), legal RV32IM encodings only, interrupt lines low,
 and no misaligned access or jump/branch target (assumed on the spec's values);
 the `trap_`/`regtrap_` tasks take any instruction word and any interrupt lines, so misaligned
 accesses and targets happen there. Bus waits only in the `stall_` tasks and `coverstall`. Loads are checked at the datapath
@@ -46,7 +51,7 @@ pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby t
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
 formal/run_all.sh 4                       # all 39 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 28 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall), check each is caught
+python3 formal/mutate.py 4                # inject 35 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall, 7 M), check each is caught
 ```
 
 Results on the cloud container (4 cores), 2026-12-22: all 39 tasks pass in 24.5 minutes with
@@ -90,10 +95,22 @@ the two extreme memory configurations only.
 | IF/ID keeps moving during a bus wait | stall_pc |
 | EX commits (traps, retires) during a bus wait | stall_trap |
 | MEM/WB keeps moving during a bus wait | stall_reg |
+| M instruction doesn't hold IF/ID/EX | pc |
+| EX/MEM bubbles behind a busy M instruction still write rd | regtrap |
+| M unit takes rs1 unforwarded | reg (`reg_rs1`) |
+| EX commits while the M unit is busy | pc (`mdu_hold`) |
+| multiply result taken a cycle early | alu (`insn_rd_data`) |
+| finished result not cleared when the instruction leaves EX | alu |
+| interrupt taken in the middle of a computation | trap (`mdu_hold`) |
 
 The JALR mutant was first *missed*: the harness assumed the pipeline's own jump target was
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption
 is now stated on the spec's target. Assumptions that talk about the design's outputs instead
 of its inputs are the classic way a formal check goes blind.
+
+One M mutant is left to simulation on purpose: with `IMEM_SYNC=1`, not re-reading the
+instruction memory at `if_id_q.pc` while the M unit is busy. Formal can't see it, because the
+harness takes every fetched word as a free input and never checks which address was asked
+for. `make fwsim IMEM_SYNC=1` catches it at once (`muldiv`, `arith_m`, `muldiv_m` fail).
 
 No bugs were found in the pipeline itself.

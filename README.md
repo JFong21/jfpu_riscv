@@ -1,6 +1,6 @@
 # riscv-core
 
-A 5-stage in-order RV32I core in SystemVerilog, packaged as a block with a Wishbone
+A 5-stage in-order RV32IM core in SystemVerilog, packaged as a block with a Wishbone
 MMIO port so it can drop into other designs. Verified with Verilator, runs assembly
 and C built with `riscv64-unknown-elf-gcc`. Board designs live in their own projects
 that pull this in as a submodule - see `docs/integration.md`.
@@ -25,6 +25,9 @@ In order, no branch prediction.
 - machine-mode traps and interrupts, taken in EX: Zicsr, the M-mode CSRs and counters,
   illegal-instruction/`ecall`/`ebreak` and misaligned load/store/jump exceptions, `mret`,
   software/timer/external interrupts, and a CLINT-style timer. See `docs/interrupts.md`
+- the M extension in EX (`rv32i_mdu`): multiply in 4 extra cycles on four DSP-sized partial
+  products, divide/remainder in 35 (restoring, one bit a cycle). IF/ID/EX wait for it while
+  MEM and WB drain. `M_EXT=0` leaves it out. See `docs/m_extension.md`
 
 ## Using it
 
@@ -197,6 +200,7 @@ to catch.
   missed 100 MHz by 0.195 ns before the branch comparator went in
 - `riscv-tests` compliance binaries
 - a PLIC, debug mode, a Wishbone timeout/err
+- Vivado timing and utilization with the M extension (`rv32i_mdu`) and the bus-wait stall
 
 ## References
 

@@ -15,4 +15,5 @@ rv32i_wb_mux.sv
 rv32i_branch_unit.sv
 rv32i_forwarding_unit.sv
 rv32i_hazard_unit.sv
+rv32i_mdu.sv
 rv32i_datapath.sv

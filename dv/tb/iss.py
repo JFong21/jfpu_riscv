@@ -17,6 +17,9 @@ whether the pipeline was frozen by a bus wait then. With them those reads are ex
 counts cycles from reset and from the last write, mtime and mip come from the timer model, a
 timer load reads it in MEM (the first cycle after EX that isn't frozen).
 
+The M extension (rv32i_mdu) is in: mdu() below. An M instruction takes several cycles in EX,
+which the clock above already accounts for, since it is the RTL's own EX cycles.
+
 Machine-mode traps (docs/interrupts.md): ecall, ebreak, illegal instructions, misaligned
 loads and stores, and jumps or taken branches to a target with bit 1 set trap to mtvec, mret returns, and the CSRs behave as rv32i_csr does. Interrupts are
 asynchronous, so the ISS can't know when one arrives: the scoreboard tells it with
@@ -87,7 +90,7 @@ def illegal_reason(ins):
             return "funct7"
         return None
     if op == 0x33:
-        if f7 == 0 or (f7 == 0x20 and f3 in (0, 5)):
+        if f7 in (0, 1) or (f7 == 0x20 and f3 in (0, 5)):      # f7 = 1: the M extension
             return None
         return "funct7"
     if op == 0x0F:
@@ -105,6 +108,32 @@ def illegal_reason(ins):
             return "csr_ro_write"
         return None
     return "opcode"
+
+
+def mdu(f3, a, b):
+    """mul/mulh/mulhsu/mulhu/div/divu/rem/remu (funct3 0..7), straight from the spec's table:
+    no trap on divide by zero (quotient all ones, remainder the dividend) or on overflow
+    (INT_MIN / -1 = INT_MIN, remainder 0). Python's // floors, so the signed ones go through
+    magnitudes and truncate toward zero."""
+    sa, sb = sext(a, 32), sext(b, 32)
+    if f3 == 0:
+        return (a * b) & MASK32
+    if f3 == 1:
+        return ((sa * sb) >> 32) & MASK32
+    if f3 == 2:
+        return ((sa * b) >> 32) & MASK32
+    if f3 == 3:
+        return (a * b) >> 32
+    if f3 in (5, 7):
+        if b == 0:
+            return MASK32 if f3 == 5 else a
+        return a // b if f3 == 5 else a % b
+    if b == 0:
+        return MASK32 if f3 == 4 else a
+    q = abs(sa) // abs(sb)
+    if (sa < 0) != (sb < 0):
+        q = -q
+    return (q if f3 == 4 else sa - q * sb) & MASK32      # INT_MIN / -1 wraps to INT_MIN
 
 
 class RV32I:
@@ -212,7 +241,7 @@ class RV32I:
         n = CSR_NAMES[addr]
         return {
             "mstatus": (3 << 11) | (self.mpie << 7) | (self.mie_bit << 3),
-            "misa": 0x40000100, "mie": self.mie, "mtvec": self.mtvec,
+            "misa": 0x40001100, "mie": self.mie, "mtvec": self.mtvec,
             "mscratch": self.mscratch, "mepc": self.mepc, "mcause": self.mcause,
             "mtval": self.mtval, "minstret": self.minstret & MASK32,
             "minstreth": self.minstret >> 32, "instret": self.minstret & MASK32,
@@ -441,6 +470,8 @@ class RV32I:
             addr = (a + imm_s) & MASK32
             self.store(addr, b, f3)
             events.append(("st", addr, b, f3))
+        elif op == 0x33 and f7 == 1:                    # M extension
+            wr = mdu(f3, a, b)
         elif op in (0x13, 0x33):                        # alu
             rr = op == 0x33
             y = b if rr else imm_i & MASK32

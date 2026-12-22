@@ -28,11 +28,11 @@ TEST_BEGIN
         // illegal: cause 2, mtval = the instruction word, and rd untouched
         li      a0, 77
         li      a1, 3
-1:      .word   0x02b50533              // mul a0, a0, a1: no M extension
+1:      .word   0x04b50533              // R-type with funct7 0000010: no such extension
         CHECK(8, s0, 2)
         la      t0, 1b
         CHECK_REG(9, s1, t0)
-        CHECK(10, s2, 0x02b50533)
+        CHECK(10, s2, 0x04b50533)
         CHECK(11, a0, 77)
 
         // an illegal store stores nothing (sd: funct3 011)

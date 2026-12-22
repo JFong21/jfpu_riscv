@@ -1,11 +1,16 @@
 // main control - opcode/funct3/funct7 in, every rv32i_datapath control signal out
 //
-// also the illegal-instruction check: anything that isn't an rv32i + Zicsr encoding this core
+// M_EXT=1 adds the M extension: R-type with funct7 0000001 is mul/mulh/mulhsu/mulhu/div/divu/
+// rem/remu (funct3), run by rv32i_mdu. With M_EXT=0 those encodings are illegal.
+//
+// also the illegal-instruction check: anything that isn't an rv32i(m) + Zicsr encoding this core
 // runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
 // rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
 
 
-module rv32i_control_unit import rv32i_pkg::*; (
+module rv32i_control_unit import rv32i_pkg::*; #(
+    parameter bit M_EXT = 1'b1
+)(
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
     input  logic [6:0] funct7,
@@ -25,6 +30,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
     // lui/auipc/jal park immediate bits where rs1/rs2 live - these say when the field is really a register
     output logic       uses_rs1,   // so rv32i_hazard_unit doesn't stall on a coincidence
     output logic       uses_rs2,
+    output logic       Mdu,        // an M-extension op, funct3 says which
     output logic       Csr,        // csrrw/csrrs/csrrc and their immediate forms
     output logic       Mret,
     output logic       Ecall,
@@ -55,6 +61,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
         JumpSrc  = 1'b0;
         uses_rs1 = 1'b0;
         uses_rs2 = 1'b0;
+        Mdu      = 1'b0;
         Csr      = 1'b0;
         Mret     = 1'b0;
         Ecall    = 1'b0;
@@ -63,7 +70,8 @@ module rv32i_control_unit import rv32i_pkg::*; (
 
         case (opcode)
             OP_RTYPE: begin
-                legal    = (funct7 == 7'b0000000) ||
+                Mdu      = M_EXT && funct7 == 7'b0000001;
+                legal    = (funct7 == 7'b0000000) || Mdu ||
                            (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101));
                 RegWrite = 1'b1;
                 uses_rs1 = 1'b1;
@@ -200,6 +208,7 @@ module rv32i_control_unit import rv32i_pkg::*; (
             WBSel    = 2'b00;
             uses_rs1 = 1'b0;
             uses_rs2 = 1'b0;
+            Mdu      = 1'b0;
             Csr      = 1'b0;
         end
     end

@@ -45,10 +45,12 @@ R_NAMES = list(R_OPS.values())
 I_NAMES = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
 SHIFTS_R = ["sll", "srl", "sra"]
 SHIFTS_I = ["slli", "srli", "srai"]
+MDU_OPS = {0: "mul", 1: "mulh", 2: "mulhsu", 3: "mulhu", 4: "div", 5: "divu", 6: "rem", 7: "remu"}
+MDU_NAMES = list(MDU_OPS.values())
 CSR_OPS = {1: "csrrw", 2: "csrrs", 3: "csrrc", 5: "csrrwi", 6: "csrrsi", 7: "csrrci"}
 ALL_OPS = (R_NAMES + I_NAMES + list(LD_OPS.values()) + list(ST_OPS.values())
            + list(BR_OPS.values()) + ["lui", "auipc", "jal", "jalr", "fence", "ecall", "ebreak",
-                                      "mret", "wfi"] + list(CSR_OPS.values()))
+                                      "mret", "wfi"] + list(CSR_OPS.values()) + MDU_NAMES)
 
 # rv32i_pkg's CSR list. writes to the read-only ones (address bits 11:10 = 11) are illegal
 CSR_NAMES = {
@@ -78,7 +80,9 @@ class Insn:
         self.rs1, self.rs2, self.f7 = (w >> 15) & 31, (w >> 20) & 31, w >> 25
         self.imm = 0
         n, cls = None, None
-        if op == 0x33:
+        if op == 0x33 and self.f7 == 1:
+            n, cls = MDU_OPS[self.f3], "mdu"
+        elif op == 0x33:
             n, cls = R_OPS.get((self.f3, self.f7)), "alu_rr"
         elif op == 0x13:
             if self.f3 == 5:
@@ -120,9 +124,10 @@ class Insn:
             self.imm = w >> 20                     # the CSR address
         self.name, self.cls = n, cls
         csr_reg = cls == "csr" and not self.f3 & 4
-        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr") or csr_reg
-        self.uses2 = cls in ("alu_rr", "store", "branch")
-        self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr", "csr")
+        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr", "mdu") or csr_reg
+        self.uses2 = cls in ("alu_rr", "store", "branch", "mdu")
+        self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr", "csr",
+                              "mdu")
 
 
 # ---------------------------------------------------------------- value classes
@@ -160,9 +165,9 @@ def shamt_class(v, reg=False):
 
 
 # ---------------------------------------------------------------- the RAW cross
-PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr"]
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu"]
 CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
-             "jalr_base"]
+             "jalr_base", "mdu_rs1", "mdu_rs2"]
 DISTANCES = [1, 2, 3]
 
 
@@ -224,18 +229,37 @@ PIPE_EVENTS = [
     "wait:stb_on_ack",                      # the next request goes out in the ack cycle
     "wait:stall_i_idle",                    # stall_i high with no request: ignored
     "wait:stb_while_waiting",               # never: a second request before the ack
+    # M extension (rv32i_mdu): an M instruction waits in EX for its result
+    "mdu:start_fwd_a:mem", "mdu:start_fwd_a:wb",    # an operand forwarded as it starts
+    "mdu:start_fwd_b:mem", "mdu:start_fwd_b:wb",
+    "mdu:drains_mem",                       # an older instruction leaves MEM while it runs
+    "mdu:drains_wb_operand",                # WB writes one of its source registers meanwhile
+    "mdu:start_held",                       # a bus wait delays the start
+    "mdu:wait_while_running",               # a bus wait while it computes
+    "mdu:done_held",                        # result ready, a bus wait keeps it in EX
+    "mdu:irq_waits",                        # an interrupt comes due while it runs
+    "mdu:irq_takes",                        # ... and is taken on it once the result is in
+    "mdu:back_to_back",                     # the next M instruction starts right away
+    "mdu:busy_load_use",                    # ID waits on a load in MEM meanwhile (LATE_LOAD)
+    "mdu:mul_done", "mdu:div_done",         # each kind finished
+    "mdu:result_fwd:mem", "mdu:result_fwd:wb",  # its result forwarded on from EX/MEM, MEM/WB
+    "mdu:busy_redirect",                    # never: a redirect while it waits
+    "mdu:busy_retire",                      # never: EX retires or traps while it waits
 ]
 
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
 CFG_ONLY = {
     "stall:mem:rs1": "d1", "stall:mem:rs2": "d1", "stall:two_cycles": "d1",
     "stall:with_redirect": "d1", "fwd_wb:load": "d0",
+    "mdu:busy_load_use": "d1",
 }
 # a hit on one of these is a bug
 ILLEGAL = {
     "stall:ld_x0": "load to x0 must never stall its consumer",
     "wait:both": "MEM must not issue a request while WB still waits for an ack",
     "wait:stb_while_waiting": "a second Wishbone request went out before the first was acked",
+    "mdu:busy_redirect": "nothing may redirect while an M instruction waits in EX",
+    "mdu:busy_retire": "EX must not commit or trap while its M instruction has no result",
 }
 ILLEGAL_CFG = {
     "d1": {"fwd_wb:load": "with DMEM_SYNC=1 WB must never forward a load (the timing fix)"},
@@ -288,6 +312,16 @@ class Coverage:
             b += [f"{n}:rd_x0", f"{n}:rs1_x0", f"{n}:rd_eq_rs1"]
             b += [f"{n}:a:{c}" for c in VAL_CLASSES]
             b += [f"{n}:imm:{c}" for c in (SHAMT_CLASSES if n in SHIFTS_I else IMM_CLASSES)]
+        # M extension: operands like R-type, and the spec's special cases
+        for n in MDU_NAMES:
+            b += [f"{n}:rd_x0", f"{n}:rs1_x0", f"{n}:rs2_x0", f"{n}:rd_eq_rs1", f"{n}:rs1_eq_rs2"]
+            b += [f"{n}:a:{c}" for c in VAL_CLASSES] + [f"{n}:b:{c}" for c in VAL_CLASSES]
+        b += [f"{n}:by_zero" for n in ("div", "divu", "rem", "remu")]
+        b += ["div:overflow", "rem:overflow"]                     # INT_MIN / -1
+        b += [f"{n}:signs:{s}" for n in ("mulh", "mulhsu", "div", "rem")
+              for s in ("pp", "pn", "np", "nn")]
+        b += ["mul:wide", "mulhu:hi_nonzero", "divu:big_divisor", "remu:big_divisor",
+              "div:exact", "rem:nonzero"]
         # result corners
         b += ["add:ovf", "add:carry", "add:res_zero", "addi:ovf", "addi:carry", "addi:res_zero",
               "sub:ovf", "sub:borrow", "sub:res_zero"]
@@ -338,7 +372,7 @@ class Coverage:
               "raw:io_load:d1", "raw:io_load:d2"]
         # control flow and what a redirect squashes
         b += [f"squash:slot{s}:{c}" for s in (1, 2)
-              for c in ("alu", "load", "store", "branch", "jump", "writer_read")]
+              for c in ("alu", "load", "store", "branch", "jump", "mdu", "writer_read")]
         b += ["ctrl:redirect_after_redirect", "ctrl:pc_high", "ctrl:pc_wrap_down"]
         # pipeline and bus, from the RTL
         b += [f"pipe:{e}" for e in PIPE_EVENTS
@@ -396,6 +430,14 @@ class Coverage:
                 H[f"{n}:rs1_eq_rs2"] += 1
             H[f"{n}:b:{shamt_class(b, True) if n in SHIFTS_R else val_class(b)}"] += 1
             self._alu_result(n, a, b, w)
+        elif i.cls == "mdu":
+            self._alu_common(i, n, a)
+            if i.rs2 == 0:
+                H[f"{n}:rs2_x0"] += 1
+            if i.rs1 == i.rs2:
+                H[f"{n}:rs1_eq_rs2"] += 1
+            H[f"{n}:b:{val_class(b)}"] += 1
+            self._mdu_result(n, a, b)
         elif i.cls == "alu_ri":
             self._alu_common(i, n, a)
             if n in SHIFTS_I:
@@ -519,6 +561,31 @@ class Coverage:
         elif n in ("or", "ori") and (a | b) == MASK32 and a != MASK32 and b != MASK32:
             H[f"{n}:res_neg_one"] += 1
 
+    def _mdu_result(self, n, a, b):
+        H = self.bins
+        sa, sb = s32(a), s32(b)
+        if n in ("div", "divu", "rem", "remu") and b == 0:
+            H[f"{n}:by_zero"] += 1
+            return
+        if n in ("div", "rem") and a == 0x80000000 and b == MASK32:
+            H[f"{n}:overflow"] += 1
+            return
+        if n in ("mulh", "div", "rem"):
+            H[f"{n}:signs:{'n' if sa < 0 else 'p'}{'n' if sb < 0 else 'p'}"] += 1
+        elif n == "mulhsu":
+            # rs2 is unsigned, so its "sign" is its top bit, which mulhsu must not read as one
+            H[f"{n}:signs:{'n' if sa < 0 else 'p'}{'n' if b >> 31 else 'p'}"] += 1
+        if n == "mul" and not -(1 << 31) <= sa * sb < (1 << 31):
+            H["mul:wide"] += 1
+        if n == "mulhu" and (a * b) >> 32:
+            H["mulhu:hi_nonzero"] += 1
+        if n in ("divu", "remu") and b >> 31:
+            H[f"{n}:big_divisor"] += 1
+        if n == "div" and sa % sb == 0 and sa:
+            H["div:exact"] += 1
+        if n == "rem" and abs(sa) % abs(sb):
+            H["rem:nonzero"] += 1
+
     def _mem(self, i, n, a, b, after):
         H = self.bins
         addr = (a + i.imm) & MASK32
@@ -570,10 +637,10 @@ class Coverage:
         ports = []
         if i.uses1:
             c = {"alu_rr": "alu_rs1", "alu_ri": "alu_rs1", "branch": "br_rs1", "load": "ld_base",
-                 "store": "st_base", "jalr": "jalr_base", "csr": "csr_src"}[i.cls]
+                 "store": "st_base", "jalr": "jalr_base", "csr": "csr_src", "mdu": "mdu_rs1"}[i.cls]
             ports.append((i.rs1, c))
         if i.uses2:
-            c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data"}[i.cls]
+            c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data", "mdu": "mdu_rs2"}[i.cls]
             ports.append((i.rs2, c))
         dists = []
         for r, c in ports:
@@ -672,7 +739,8 @@ class Coverage:
         i = Insn(w)
         H = self.bins
         c = {"alu_rr": "alu", "alu_ri": "alu", "lui": "alu", "auipc": "alu", "load": "load",
-             "store": "store", "branch": "branch", "jal": "jump", "jalr": "jump"}.get(i.cls)
+             "store": "store", "branch": "branch", "jal": "jump", "jalr": "jump",
+             "mdu": "mdu"}.get(i.cls)
         if c:
             H[f"squash:slot{slot}:{c}"] += 1
         t = Insn(target_insn)
@@ -713,7 +781,7 @@ class Coverage:
         groups = collections.OrderedDict()
         for x in allb:
             g = x.split(":")[0]
-            if g in R_NAMES + I_NAMES or g in LD_OPS.values() or g in ST_OPS.values() \
+            if g in R_NAMES + I_NAMES + MDU_NAMES or g in LD_OPS.values() or g in ST_OPS.values() \
                     or g in BR_OPS.values() or g in ("lui", "auipc", "jal", "jalr", "br"):
                 g = "insn_corners"
             c = groups.setdefault(g, [0, 0])
