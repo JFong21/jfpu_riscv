@@ -66,6 +66,8 @@ FW_HEX     := $(patsubst $(FW_DIR)/asm/%.S,$(FW_BUILD)/%.hex,$(FW_ASM_SRC)) \
 
 # TEST=<name> narrows the run to one program; unset means all of them
 FW_RUN     := $(if $(TEST),$(FW_BUILD)/$(TEST).hex,$(FW_HEX))
+# what an M_EXT=0 core can run: everything but the programs that need mul/div
+FW_HEX_NOM := $(filter-out $(FW_BUILD)/muldiv.hex %_m.hex,$(FW_HEX))
 
 MODULE   ?= rv32i_alu
 PARAMS   ?=
@@ -156,6 +158,10 @@ test:
 		run firmware firmware_$$cfg fwsim IMEM_SYNC=$$i DMEM_SYNC=$$d; \
 		grep -h '  FAIL' $(SIM_DIR)/firmware_$$cfg.log; \
 	done; \
+	echo; echo "M_EXT=0 (IMEM_SYNC=0 DMEM_SYNC=0)"; \
+	run firmware firmware_nom fwsim PARAMS=-GM_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nom \
+		FW_RUN="$(FW_HEX_NOM)" IMEM_SYNC=0 DMEM_SYNC=0; \
+	grep -h '  FAIL' $(SIM_DIR)/firmware_nom.log; \
 	exit $$rc
 
 # what another project compiles to get the core: rtl only, dependency order, no tb or board

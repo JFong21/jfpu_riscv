@@ -116,6 +116,10 @@ the divider, the operand registers and the control. Also unconfirmed.
   written to x0, MMIO around it, an interrupt while divides run, the cycle counts, and a
   168-entry corner table. `tests/c/arith_m.c` and `tests/c/muldiv_m.c` are C built for
   rv32im.
+- `M_EXT=0`: `tests/asm/mext.S` checks that `misa`'s M bit matches the core (all eight
+  encodings run, or all eight trap as illegal with `mtval` = the word and `rd` untouched).
+  `make test` ends with the firmware suite, minus the programs that need mul/div, on an
+  `M_EXT=0` core.
 - `dv/`: the ISS knows M; random programs use it everywhere an ALU op can go, as a RAW
   producer and consumer, in branch shadows, and around bus waits and interrupts. Coverage
   adds per-op operand and special-case bins and `pipe:mdu:*` events read off the RTL

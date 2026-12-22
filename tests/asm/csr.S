@@ -3,9 +3,12 @@
 #include "test.h"
 
 TEST_BEGIN
-        // identity: RV32I, everything else zero
-        csrr    t0, misa
-        CHECK(1, t0, 0x40001100)
+        // identity: RV32I, everything else zero. The M bit (12) depends on M_EXT: mext.S
+        // checks it agrees with what the M encodings do
+        li      t4, ~0x1000
+        csrr    t5, misa                // kept for 21
+        and     t0, t5, t4
+        CHECK(1, t0, 0x40000100)
         csrr    t0, mhartid
         CHECK(2, t0, 0)
         csrr    t0, mvendorid
@@ -71,7 +74,7 @@ TEST_BEGIN
         CHECK(20, t0, 0)
         csrw    misa, x0
         csrr    t0, misa
-        CHECK(21, t0, 0x40001100)
+        CHECK_REG(21, t0, t5)           // unchanged
         csrw    mtval, t1
         csrr    t0, mtval
         CHECK(22, t0, 0xffffffff)

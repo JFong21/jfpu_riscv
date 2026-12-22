@@ -72,7 +72,9 @@ coverage in itself. A C test whose name ends in `_m.c` is compiled
 `-march=rv32im_zicsr` instead, so gcc emits the M extension's instructions
 (`arith_m.c` reruns `arith.c` that way, `muldiv_m.c` checks them against
 shift-and-add references). `asm/muldiv.S` covers the M instructions and the
-pipeline around rv32i_mdu directly. Wrap operands in `opaque()` where the point is to make
+pipeline around rv32i_mdu directly. `asm/mext.S` checks that misa's M bit
+agrees with what the eight M encodings do, and `make test` runs it (with
+everything else that doesn't need mul/div) on an `M_EXT=0` core too. Wrap operands in `opaque()` where the point is to make
 the *core* do the work - otherwise gcc folds the whole test to a constant
 and it proves nothing.
 
