@@ -626,6 +626,7 @@ class Gen:
                 self.emit(f"sw x0, 4({u})")
                 self.emit(f"sw x0, 0({u})")                  # mtimecmp = 0: due now
             self.alu(avoid=(t, u))
+            self.emit(f"csrr {self.reg(avoid=(t, u))}, mip")   # all of them show, none taken
             self.emit("csrsi mstatus, 8")
         else:
             # pending while disabled, then mret turns MIE back on: taken on the first
