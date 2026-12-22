@@ -977,13 +977,16 @@ class Gen:
             op, size = self.r.choice(STORES)
             self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
         elif c in ("ld_base", "st_base"):
+            op, size = self.r.choice(LOADS if c == "ld_base" else STORES)
             if isinstance(data_off, int):
                 data_off = min(data_off, 2047)
+                if p in ("alu", "load", "mdu"):
+                    # the base is word aligned here: keep the access aligned too, so the pair
+                    # isn't lost to a misaligned trap (misalign() covers those)
+                    data_off &= ~(size - 1)
             if c == "ld_base":
-                op, _ = self.r.choice(LOADS)
                 self.emit(f"{op} {self.dst()}, {data_off}({r})")
             else:
-                op, _ = self.r.choice(STORES)
                 self.emit(f"{op} {self.src()}, {data_off}({r})")
         elif c == "jalr_base":
             if p in ("auipc", "jal", "jalr"):
@@ -1059,7 +1062,7 @@ class Gen:
         menu = [(self.alu, 22), (self.chain, 6), (self.load, 5), (self.store, 5),
                 (self.load_use, 6), (self.load_x0, 1), (self.store_load, 4),
                 (self.neg_off_mem, 2), (self.branch, 9), (self.corner_branch, 4),
-                (self.corner_alu, 8), (self.back_loop, 3), (self.back_jump, 2),
+                (self.corner_alu, 10), (self.back_loop, 3), (self.back_jump, 2),
                 (self.jal, 3), (self.jalr, 3), (self.double_redirect, 1), (self.far_jump, 1),
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
                 (self.two_producers, 2), (self.x0_producer, 1),

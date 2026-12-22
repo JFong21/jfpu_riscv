@@ -404,8 +404,10 @@ module rv32i_isa_formal #(
     always @(posedge clk) mbusy <= (!rst_n || !dut.mdu_busy) ? 4'd0 : stall ? mbusy :
                                    (mbusy == 4'hf ? mbusy : mbusy + 4'd1);
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
-        mdu_live:   assert(mbusy < 4'd5);
-        if (dut.mdu_busy) mdu_hold: assert(!dut.retire && !dut.trap && !dut.redirect_any);
+        if (dut.mdu_busy) begin
+            mdu_live: assert(mbusy < 4'd5);     // mbusy = busy cycles before this one
+            mdu_hold: assert(!dut.retire && !dut.trap && !dut.redirect_any);
+        end
     end
 
     // ---- trap: the trap architecture, against a shadow of the CSRs ---------------------------
