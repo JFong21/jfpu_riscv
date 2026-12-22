@@ -6,6 +6,29 @@ Verilator 5.020, cocotb 1.9.2. "Before" is the testbench as it was at `ac740f8`:
 its firmware suite plus its 50 random programs per config, measured with the same
 instruments.
 
+## 2026-12-22: traps, CSRs, interrupts, timer
+
+With the trap architecture in the RTL (docs/interrupts.md) the model grew to **1040 bins**
+(union of the four configs), and `make -C dv cov-regress` closes them all: 1040/1040, and
+line 119/119, branch 68/68, toggle 5702/5702 after 182 waived points.
+
+- New bin groups: `csr:*` and the six CSR ops' corners, `illegal:*` (every kind of illegal
+  word), `trap:*` (each exception and interrupt, direct and vectored), `mret:*`, `timer:*`,
+  and 18 `pipe:trap:*` events read off the RTL (an interrupt during a stall, on a redirect,
+  killing a load/store/CSR/mret, priority between two pending sources, forwarding into a
+  CSR's rs1, ...).
+- The ISS has a clock: a cycle-accurate timer model and the EX cycle of every instruction,
+  so `mcycle`, `time`, `mip` and timer loads are exact, every interrupt must be the
+  highest-priority one due, and none may be missed. Five injected bugs (mip bits swapped,
+  wrong priority, dropped `mcycle` write, `time` off by a constant, `>` for `>=` in the timer)
+  all fail; before the clock, four of them passed.
+- New waivers: pc-derived bits [1:0] of `mepc`, `mtvec` and the trap target; `TrapCause[2]`
+  (the codes raised are 2, 3 and 11); the constant bits of `mie`, `mip` and `mstatus`;
+  `csr_exists`'s case lines (same Verilator counter bug as below). `csr.S` writes all ones
+  into the 64-bit counters and `mtime` so their top bits toggle.
+
+The tables below are from the first closure (920 bins, 2026-11-04).
+
 ## Functional coverage
 
 The old model had 57 bins and reported 100%. Scored against the new model, the
@@ -99,12 +122,9 @@ These need RTL features before there is anything to cover:
   slave must ack on the next cycle; `wb_stall_i` is ignored and a late ack reads
   back as 0. Once the stall exists, the slave can insert random wait states and
   stall cycles, and bins for them go into `fcov.py`.
-- **Exceptions and traps:** illegal instructions, misaligned fetches, misaligned
-  loads/stores, ecall/ebreak. The core has none. Misaligned data accesses are
-  generated today and checked against the core's defined behaviour (low address
-  bits dropped); reserved encodings are not generated, since the ISS can't say
-  what the core should do with them.
-- **Interrupts and CSRs.** Not in the core.
+- **Misaligned traps.** Misaligned fetches and loads/stores don't trap (a non-goal,
+  docs/interrupts.md). Misaligned data accesses are generated and checked against the
+  core's defined behaviour (low address bits dropped).
 - **Toggle coverage inside the memories and the register file.** Verilator 5.020
   doesn't instrument unpacked arrays. The `rd:`/`rs1:`/`rs2:` bins cover each
   register being written and read.

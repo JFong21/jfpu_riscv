@@ -106,9 +106,11 @@ module rv32i_tb_top #(
     wire        ex_jal  = ex_v && u_core.dp.id_ex_q.Jump && !u_core.dp.id_ex_q.JumpSrc;
     wire        ex_st   = ex_v && u_core.dp.id_ex_q.MemWrite;
     wire        ex_ld   = ex_v && u_core.dp.id_ex_q.MemRead;
-    // R/I-type ALU ops: write back the ALU, with rs1 (not pc) on port A
+    // R/I-type ALU ops: write back the ALU, with rs1 (not pc) on port A. Not CSR ops, which
+    // share that write-back path: their rs1 has its own events (trap:csr_src_fwd_*), and the
+    // immediate forms don't read rs1 at all, though the forwarding mux still follows the field
     wire        ex_alu  = ex_v && u_core.dp.id_ex_q.RegWrite && u_core.dp.id_ex_q.WBSel == 2'b00 &&
-                          !u_core.dp.id_ex_q.ALUSrcA;
+                          !u_core.dp.id_ex_q.ALUSrcA && !u_core.dp.id_ex_q.Csr;
     wire        ex_rr   = ex_alu && !u_core.dp.id_ex_q.ALUSrcB;
     wire [1:0]  fa      = u_core.dp.fwd_a;
     wire [1:0]  fb      = u_core.dp.fwd_b;

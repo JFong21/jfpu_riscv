@@ -650,7 +650,7 @@ class Gen:
         t = self.reg()
         self.emit(f"li {t}, {TIMER:#x}")
         if k < 0.3:
-            off = self.r.choice([0xBFF8, 0xBFFC, 0x4000, 0x4004, 0])
+            off = self.r.choice([0xBFF8, 0xBFFC, 0x4000, 0x4004, 0, 0x8])   # 0x8: reads 0
             self.emit(f"li {t}, {TIMER + off:#x}")
             self.emit(f"lw {self.dst()}, 0({t})")
         elif k < 0.75:
@@ -666,8 +666,17 @@ class Gen:
             self.emit(f"addi {v}, {v}, {self.r.randint(1, 60)}")
             self.emit(f"sw {v}, 0({u})")
             self.emit(f"sw x0, 4({u})")
-        elif k < 0.85:
+        elif k < 0.8:
             self.emit(f"sw {self.r.choice(['x0', 'x30', self.reg()])}, 0({t})")   # msip = bit 0
+        elif k < 0.85:
+            # a byte or half of ones into mtimecmp's high word: only ever further out
+            u = self.reg(avoid=(t,))
+            self.emit(f"li {t}, {TIMER + 0x4000:#x}")
+            self.emit(f"li {u}, -1")
+            if self.r.random() < 0.5:
+                self.emit(f"sb {u}, {4 + self.r.randrange(4)}({t})")
+            else:
+                self.emit(f"sh {u}, {4 + 2 * self.r.randrange(2)}({t})")
         else:
             # mtime itself is writable: put it back near zero (mtimecmp is far out or due)
             self.emit(f"li {t}, {TIMER + 0xBFF8:#x}")

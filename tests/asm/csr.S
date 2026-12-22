@@ -142,4 +142,22 @@ TEST_BEGIN
         lw      t1, 4(t2)
         CHECK_REG(35, t0, t1)
 
+        // every bit of the 64-bit counters both ways: all ones, then the wrap to zero
+        li      t1, -1
+        li      t2, MTIME
+        csrw    mcycleh, t1
+        csrw    mcycle, t1              // all ones; the next clock wraps it
+        csrw    minstreth, t1
+        csrw    minstret, t1            // all ones; the next instruction wraps it
+        sw      t1, 4(t2)
+        sw      t1, 0(t2)               // mtime all ones (MTIE is off), then it wraps
+        nop
+        nop
+        csrr    t0, mcycleh
+        CHECK(36, t0, 0)
+        csrr    t0, minstreth
+        CHECK(37, t0, 0)
+        csrr    t0, timeh
+        CHECK(38, t0, 0)
+
         TEST_END
