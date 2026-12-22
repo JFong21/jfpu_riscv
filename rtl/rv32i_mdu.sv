@@ -31,7 +31,9 @@
 //
 // RV32I_MDU_ALTOPS (formal only) swaps the arithmetic for cheap stand-ins the property checker
 // computes the same way, so formal checks the pipeline around the unit and leaves the math to
-// simulation, as riscv-formal's ALTOPS does. Latencies don't change.
+// simulation, as riscv-formal's ALTOPS does. The multiply keeps its latency; the divide runs
+// 2 steps instead of 32 (5 cycles in all), so it fits in the solver's depth. The control
+// around the steps is the same.
 
 module rv32i_mdu (
     input  logic        clk,
@@ -48,7 +50,11 @@ module rv32i_mdu (
     output logic [31:0] result      // valid once busy has dropped, until advance
 );
 
+`ifdef RV32I_MDU_ALTOPS
+    localparam int DIV_STEPS = 2;
+`else
     localparam int DIV_STEPS = 32;
+`endif
 
     logic        run_q, done_q;
     logic [2:0]  op_q;
@@ -68,7 +74,8 @@ module rv32i_mdu (
     logic signed [32:0] a33, b33;
     logic [15:0]        a_lo, b_lo;
     logic signed [16:0] a_hi, b_hi;
-    logic signed [33:0] pp_ll, pp_lh, pp_hl, pp_hh;   // ll is really 32 bits, unsigned
+    logic [31:0]        pp_ll;          // 16x16 unsigned
+    logic signed [33:0] pp_lh, pp_hl, pp_hh;
     logic signed [34:0] mid;
     logic [31:0]        ll_2, hh_2;     // only the low 32 bits of each reach the low 64
     logic [63:0]        prod;
@@ -85,18 +92,18 @@ module rv32i_mdu (
 
     always_ff @(posedge clk) begin
 `ifdef RV32I_MDU_ALTOPS
-        pp_ll <= {2'b0, a_q ^ 32'h5a5a_0f0f};
+        pp_ll <= a_q ^ 32'h5a5a_0f0f;
         pp_lh <= {2'b0, b_q};
         pp_hl <= '0;
         pp_hh <= {32'b0, op_q[1:0]};
 `else
-        pp_ll <= $signed({2'b0, 32'(a_lo) * 32'(b_lo)});      // 16x16 unsigned
+        pp_ll <= 32'(a_lo) * 32'(b_lo);
         pp_lh <= $signed({1'b0, a_lo}) * b_hi;                 // 17x17 signed
         pp_hl <= a_hi * $signed({1'b0, b_lo});
         pp_hh <= a_hi * b_hi;
 `endif
         mid  <= pp_lh + pp_hl;
-        ll_2 <= pp_ll[31:0];
+        ll_2 <= pp_ll;
         hh_2 <= pp_hh[31:0];
     end
 

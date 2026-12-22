@@ -5,6 +5,12 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- the M extension (docs/m_extension.md): `rv32i_mdu` in EX, `mul`/`mulh`/`mulhsu`/`mulhu` in
+  4 extra cycles, `div`/`divu`/`rem`/`remu` in 35, divide by zero and overflow as the spec
+  says (no trap). **New parameter `M_EXT`** (default 1); `misa` reads `0x4000_1100`. An M
+  instruction waits in EX with IF/ID held while MEM and WB drain; an interrupt waits for it
+  to finish and is then taken on it. Firmware builds with `-march=rv32im_zicsr`. 100 MHz
+  timing not checked in Vivado yet
 - misaligned exceptions (docs/interrupts.md): `lh`/`lhu`/`sh` at an odd address and `lw`/`sw`
   at one that isn't a multiple of 4 trap (mcause 4/6, mtval = the address) instead of dropping
   the low address bits; `jal`, `jalr` and taken branches to a target with bit 1 set trap

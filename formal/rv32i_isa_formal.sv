@@ -48,6 +48,14 @@
 // Loads are checked at the datapath boundary (rd gets dmem_rdata); the byte-lane
 // extraction lives in rv32i_dbus, which this harness does not include.
 //
+// M extension (rv32i_mdu): built with RV32I_MDU_ALTOPS, which swaps the multiply and divide
+// arithmetic for cheap stand-ins (spec_mdu below computes the same ones) and shortens the
+// divide to 2 steps. So the insn and reg checks cover the pipeline around the unit: the stall
+// while it runs, its operands (the ones it latched as it started, which is what the record
+// takes for an M instruction), forwarding its result, killing it, and an interrupt while it
+// runs. The arithmetic itself is checked in simulation (tb_rv32i_mdu, dv). live does not count
+// the cycles an M instruction waits in EX; mdu_live bounds those on their own.
+//
 // The harness watches the datapath's own pipeline registers through hierarchical
 // references (dut.id_ex_q, dut.op_a, ...), so the core needs no RVFI port.
 module rv32i_isa_formal #(
@@ -111,7 +119,8 @@ module rv32i_isa_formal #(
             7'b0100011: return f3 == 3'b000 || f3 == 3'b001 || f3 == 3'b010;  // stores
             7'b0010011: return (f3 == 3'b001) ? f7 == 7'b0000000 :           // SLLI
                                (f3 == 3'b101) ? (f7 == 7'b0000000 || f7 == 7'b0100000) : 1'b1;
-            7'b0110011: return f7 == 7'b0000000 || (f7 == 7'b0100000 && (f3 == 3'b000 || f3 == 3'b101));
+            7'b0110011: return f7 == 7'b0000000 || f7 == 7'b0000001 ||          // OP, M
+                               (f7 == 7'b0100000 && (f3 == 3'b000 || f3 == 3'b101));
             7'b0001111: return f3 == 3'b000;                                  // FENCE
             default:    return 1'b0;
         endcase
@@ -175,6 +184,20 @@ module rv32i_isa_formal #(
         endcase
     endfunction
 
+    // M, the RV32I_MDU_ALTOPS stand-ins (rv32i_mdu): mul a ^ k, mulh/mulhsu/mulhu b + funct3,
+    // div (a - b) ^ 1, divu a - b, rem (a ^ b) + 1, remu a ^ b. Each op gives its own answer,
+    // so an M instruction that ran as the wrong op, or on the wrong operands, shows up
+    function automatic logic [31:0] spec_mdu(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
+        case (f3)
+            3'b000:  return a ^ 32'h5a5a_0f0f;
+            3'b001, 3'b010, 3'b011: return b + {30'd0, f3[1:0]};
+            3'b100:  return (a - b) ^ 32'd1;
+            3'b101:  return a - b;
+            3'b110:  return (a ^ b) + 32'd1;
+            default: return a ^ b;
+        endcase
+    endfunction
+
     // the value rd must get, given the operands (loads: whatever memory returned)
     function automatic logic [31:0] spec_rd(input logic [31:0] x, input logic [31:0] pc,
                                             input logic [31:0] a, input logic [31:0] b,
@@ -185,7 +208,8 @@ module rv32i_isa_formal #(
             7'b1101111, 7'b1100111: return pc + 32'd4;
             7'b0000011: return ld;
             7'b0010011: return alu(x[14:12], x[14:12] == 3'b101 && x[30], a, imm_i(x));
-            default:    return alu(x[14:12], x[30], a, b);       // OP
+            default:    return x[25] ? spec_mdu(x[14:12], a, b)  // M (funct7 0000001)
+                                     : alu(x[14:12], x[30], a, b);       // OP
         endcase
     endfunction
     function automatic logic [31:0] spec_next(input logic [31:0] x, input logic [31:0] pc,
@@ -229,7 +253,9 @@ module rv32i_isa_formal #(
     logic [31:0] ex_insn;
     always @(posedge clk) if (dut.id_ex_en) ex_insn <= dut.id_instr;
 
-    // EX -> MEM: operands as used (after forwarding), and the next pc as EX decided it
+    // EX -> MEM: operands as used (after forwarding), and the next pc as EX decided it.
+    // An M instruction used the operands rv32i_mdu latched when it started: by the time it
+    // leaves EX the forwarding mux may have moved on (its producers have drained)
     // a trap leaves a bubble behind it: the record carries it on, marked, with where the
     // trap sent the pc, so the pc check sees the trap at the point it took effect
     logic [31:0] mem_insn, mem_pc, mem_rs1, mem_rs2, mem_next;
@@ -239,8 +265,8 @@ module rv32i_isa_formal #(
     always @(posedge clk) if (!stall) begin
         mem_insn  <= ex_insn;
         mem_pc    <= dut.id_ex_q.pc;
-        mem_rs1   <= dut.op_a;
-        mem_rs2   <= dut.op_b;
+        mem_rs1   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.a_q : dut.op_a;
+        mem_rs2   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.b_q : dut.op_b;
         mem_next  <= dut.redirect_any ? dut.redirect_any_target : dut.id_ex_q.pc + 32'd4;
         mem_trap  <= rst_n && dut.trap;
         mem_irq   <= dut.irq_take;
@@ -367,11 +393,20 @@ module rv32i_isa_formal #(
     always @(*) if ((CHK_PC || CHK_TRAP) && (rvfi_valid || wb_trap_v)) pc_cont: assert(wb_pc == expect_pc);
 
     // ---- live: something retires at least every LIVE cycles the bus lets it -----------------
-    logic [3:0] idle;
-    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : stall ? idle :
+    // the cycles an M instruction waits in EX don't count here (mdu_live bounds those)
+    logic [3:0] idle, mbusy;
+    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : (stall || dut.mdu_busy) ? idle :
                                   (idle == 4'hf ? idle : idle + 4'd1);
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
+    // an M instruction waits at most 5 cycles of its own (ALTOPS: 4 for a multiply, 5 for the
+    // 2-step divide), bus waits not counted, and nothing commits in EX meanwhile
+    always @(posedge clk) mbusy <= (!rst_n || !dut.mdu_busy) ? 4'd0 : stall ? mbusy :
+                                   (mbusy == 4'hf ? mbusy : mbusy + 4'd1);
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
+        mdu_live:   assert(mbusy < 4'd5);
+        if (dut.mdu_busy) mdu_hold: assert(!dut.retire && !dut.trap && !dut.redirect_any);
+    end
 
     // ---- trap: the trap architecture, against a shadow of the CSRs ---------------------------
     logic        sh_mie_bit, sh_mpie;
@@ -477,6 +512,11 @@ module rv32i_isa_formal #(
         c_taken:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100011 && wb_next != wb_pc + 4);
         c_store:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b0100011);
         c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);
+        // M: a divide whose operand was forwarded from MEM as it started, and one whose result
+        // goes straight on to the next instruction
+        c_mdu_fwd:  cover(rst_n && dut.g_mdu.u_mdu.start && dut.id_ex_q.funct3[2] && dut.fwd_a == 2'b01);
+        c_mdu_res:  cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_b == 2'b01
+                          && mem_insn[6:0] == 7'b0110011 && mem_insn[25]);
         if (TRAPS) begin
             c_irq:        cover(wb_trap && wb_irq);
             c_irq_vec:    cover(wb_trap && wb_irq && sh_mtvec[0]);
@@ -485,6 +525,7 @@ module rv32i_isa_formal #(
             c_mret:       cover(rvfi_valid && wb_mret && sh_mpie);
             c_csr_fwd:    cover(rst_n && dut.id_ex_q.valid && dut.id_ex_q.Csr && dut.fwd_a == 2'b01);
             c_irq_branch: cover(rst_n && dut.irq_take && dut.redirect_taken);
+            c_irq_mdu:    cover(rst_n && dut.irq_take && dut.id_ex_q.Mdu);
             c_mis_load:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd4);
             c_mis_store:  cover(wb_trap_v && !wb_irq && wb_cause == 4'd6);
             c_mis_jalr:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd0 && wb_insn[6:0] == 7'b1100111);

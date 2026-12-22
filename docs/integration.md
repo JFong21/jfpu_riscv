@@ -102,6 +102,7 @@ rv32i_core #(
 | `IMEM_WORDS` / `DMEM_WORDS` | 1024 | depth in 32-bit words. 1024 = 4 KiB |
 | `IMEM_SYNC` / `DMEM_SYNC` | 0 | 0 = LUTRAM (combinational read), 1 = block RAM (registered read) |
 | `IO_BASE` / `IO_MASK` | `0x1000_0000` / `0xF000_0000` | an address is MMIO when `(addr & IO_MASK) == IO_BASE` |
+| `M_EXT` | 1 | the M extension (`rv32i_mdu`, [m_extension.md](m_extension.md)). 0 leaves it out: M encodings trap as illegal, and 4 DSPs and a few hundred LUTs come back |
 
 `IMEM_SYNC`/`DMEM_SYNC` do not change behaviour or cycle counts — only what the
 memories synthesize into. Block RAM is the right default on an FPGA; LUTRAM burns
@@ -252,7 +253,7 @@ Build against `sw/` in the core, which has no test-harness hooks:
 
 ```make
 CORE   := ip/riscv-core
-CFLAGS := -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles \
+CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -Os -ffreestanding -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra
 LDFLAGS := -T $(CORE)/sw/link.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments
 
@@ -286,10 +287,12 @@ Things that bite:
 - **Pass the same hex to both memories.** `DMEM_HEXFILE` empty means string literals,
   lookup tables and initialized globals read back as zero — and only on hardware,
   since a simulation testbench often loads both itself.
-- **No M extension.** `*` and `/` become libgcc calls. They work, they're just slow.
+- **Build for `rv32im`** to use the M extension: `*` is a 5-cycle `mul`, `/` and `%` a
+  36-cycle `div`/`rem`. A core built with `M_EXT=0` needs `-march=rv32i_zicsr`, and then
+  they are libgcc calls (they work, just slowly).
 - **`irq_ext_i` must come straight from a flop** and drop on the edge that takes the
   acknowledging access (see [interrupts.md](interrupts.md)). Tie it to `1'b0` if unused.
-- **Firmware that uses CSRs builds with `-march=rv32i_zicsr`.**
+- **Firmware that uses CSRs needs `_zicsr` in its `-march`.**
 - Take the delay loops in the examples as they are: a `volatile` counter, so `-Os`
   can't delete them.
 
