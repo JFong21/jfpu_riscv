@@ -51,7 +51,7 @@ pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby t
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
 formal/run_all.sh 4                       # all 39 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 36 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall, 8 M), check each is caught
+python3 formal/mutate.py 4                # inject 35 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall, 7 M), check each is caught
 ```
 
 Results on the cloud container (4 cores), 2026-12-22: all 39 tasks pass in 24.5 minutes with
@@ -98,7 +98,6 @@ the two extreme memory configurations only.
 | M instruction doesn't hold IF/ID/EX | pc |
 | EX/MEM bubbles behind a busy M instruction still write rd | regtrap |
 | M unit takes rs1 unforwarded | reg (`reg_rs1`) |
-| `IMEM_SYNC`: instruction memory not re-read while the M unit is busy | pc (i1d0) |
 | EX commits while the M unit is busy | pc (`mdu_hold`) |
 | multiply result taken a cycle early | alu (`insn_rd_data`) |
 | finished result not cleared when the instruction leaves EX | alu |
@@ -108,5 +107,10 @@ The JALR mutant was first *missed*: the harness assumed the pipeline's own jump 
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption
 is now stated on the spec's target. Assumptions that talk about the design's outputs instead
 of its inputs are the classic way a formal check goes blind.
+
+One M mutant is left to simulation on purpose: with `IMEM_SYNC=1`, not re-reading the
+instruction memory at `if_id_q.pc` while the M unit is busy. Formal can't see it, because the
+harness takes every fetched word as a free input and never checks which address was asked
+for. `make fwsim IMEM_SYNC=1` catches it at once (`muldiv`, `arith_m`, `muldiv_m` fail).
 
 No bugs were found in the pipeline itself.
