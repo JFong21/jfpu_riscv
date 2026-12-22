@@ -50,9 +50,9 @@ When the result is in, `busy` drops, `ex_result` takes the unit's result registe
 instruction leaves EX like any ALU op. The next M instruction can start the cycle after.
 
 A bus wait (`mem_stall`) still freezes everything, the unit included: it doesn't start
-during one, and keeps its finished result through one. A bus wait from an older load or
-store in MEM can land in the middle of a computation; the counters inside just keep going,
-because nothing they read moves.
+during one, and keeps its finished result through one. A bus wait can't land in the middle
+of a computation: an older load or store in MEM waits before the unit starts, and once it
+has started EX/MEM only carries bubbles.
 
 ## Interrupts
 
