@@ -4,7 +4,12 @@
 //
 // traps and interrupts are taken in EX, see rv32i_csr for why that is the commit point. A trap
 // kills the instruction in EX (nothing it does reaches EX/MEM) and everything younger, and
-// redirects fetch the same way a taken branch does
+// redirects fetch the same way a taken branch does. Misaligned loads, stores and jump/branch
+// targets are exceptions too, found in EX from the address and target it computes
+//
+// mem_stall (rv32i_dbus) freezes the whole pipeline for a cycle: every pipeline register
+// holds, EX commits nothing (no trap, CSR write, mret or retire), and WB doesn't write the
+// register file. Only the bus access that caused it moves on. See docs/interrupts.md
 
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
@@ -24,6 +29,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     output logic         dmem_we,
     input  logic [31:0]  dmem_rdata,        // the WB-stage load's data, not the MEM one's
     output logic [2:0]   funct3,
+    input  logic         mem_stall,         // the bus needs another cycle: hold every stage
 
     // interrupt lines, each straight from a flop in clk's domain - see rv32i_csr
     input  logic         irq_soft,
@@ -37,7 +43,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     ex_mem_t ex_mem_d, ex_mem_q;
     mem_wb_t mem_wb_d, mem_wb_q;
 
-    logic        pc_en, if_id_en, if_id_flush, id_ex_flush, load_use;
+    logic        pc_en, if_id_en, if_id_flush, id_ex_en, id_ex_flush, load_use;
     logic        redirect_taken;            // a branch or jump in EX
     logic [31:0] redirect_target;
     logic        sys_redirect;              // a trap or mret in EX
@@ -75,7 +81,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
             // a stall has to hold it too, so re-read the instruction already sitting in ID
             // steered off load_use, not if_id_en: that one carries redirect_taken, and a
             // redirect flushes whatever comes out anyway
-            assign imem_addr = load_use ? if_id_q.pc : pc;
+            // mem_stall holds IF/ID as well, so it re-reads the same way
+            assign imem_addr = (load_use || mem_stall) ? if_id_q.pc : pc;
 
             // a flushed or reset IF/ID has valid=0, and the BRAM output under it is stale
             assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
@@ -154,7 +161,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     rv32i_regfile  u_regfile (
         .clk    (clk              ),
         .rst_n  (rst_n            ),
-        .we     (mem_wb_q.RegWrite),
+        .we     (mem_wb_q.RegWrite && !mem_stall),   // once, as WB leaves
         .rs1    (id_rs1           ),
         .rs2    (id_rs2           ),
         .rd     (mem_wb_q.rd      ),
@@ -207,9 +214,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .mem_MemRead     (ex_mem_q.MemRead),
         .mem_rd          (ex_mem_q.rd     ),
         .redirect_taken  (redirect_any    ),
+        .mem_stall       (mem_stall       ),
         .pc_en           (pc_en           ),
         .if_id_en        (if_id_en        ),
         .if_id_flush     (if_id_flush     ),
+        .id_ex_en        (id_ex_en        ),
         .id_ex_flush     (id_ex_flush     ),
         .load_use        (load_use        )
     );
@@ -217,7 +226,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     rv32i_pipe_id_ex  u_pipe_id_ex (
         .clk    (clk        ),
         .rst_n  (rst_n      ),
-        .en     (1'b1       ),
+        .en     (id_ex_en   ),
         .flush  (id_ex_flush),
         .d      (id_ex_d    ),
         .q      (id_ex_q    )
@@ -291,34 +300,69 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // ---- traps
     // an interrupt goes on the next valid instruction to reach EX; it beats that instruction's
     // own exception, which comes back after mret re-runs it. irq_pending is all flops, so the
-    // trap decision is early; only redirect_taken is late, and it just gets OR'd in after
-    logic        irq_pending, ex_v, irq_take, exc_take, trap, mret_take, retire;
-    logic [3:0]  irq_code, trap_code;
-    logic [31:0] trap_vector, mepc, trap_tval, csr_rdata;
+    // trap decision is early; only redirect_taken is late, and it just gets OR'd in after.
+    //
+    // Exceptions, at most one per instruction (an illegal one decodes as a bubble, so it
+    // never also loads, stores or jumps):
+    //   - ecall, ebreak, illegal: decided in ID (Trap/TrapCause)
+    //   - load/store misaligned: the low two address bits, op_a[1:0] + imm[1:0], against the
+    //     size. A two-bit add after the forwarding mux, so still well ahead of the branch compare
+    //   - jal/jalr to a target with bit 1 set (the target adder's bit 1, same depth)
+    //   - a branch to a target with bit 1 set, but only if it is taken. That one waits for the
+    //     branch compare, the latest signal in EX. It is kept out of sys_redirect: a taken
+    //     branch already redirects, and br_mis (early) only switches that redirect's target
+    //     to the trap vector. So the redirect itself gets no later; the late part only reaches
+    //     the trap's CSR writes and the EX/MEM valid bit
+    logic        irq_pending, ex_v, ex_go, irq_take, exc_take, trap, mret_take, retire;
+    logic        ls_mis, jmp_mis, br_mis, exc_early, early_take, br_mis_take;
+    logic [1:0]  ea;
+    logic [3:0]  irq_code, exc_code, trap_code;
+    logic [31:0] trap_vector, mepc, trap_tval, exc_tval, csr_rdata;
 
-    assign ex_v      = id_ex_q.valid;
-    assign irq_take  = ex_v && irq_pending;
-    assign exc_take  = ex_v && id_ex_q.Trap && !irq_pending;
-    assign trap      = irq_take || exc_take;
-    assign mret_take = ex_v && id_ex_q.Mret && !irq_pending;
-    assign trap_code = irq_take ? irq_code : id_ex_q.TrapCause;
+    assign ex_v  = id_ex_q.valid;
+    assign ex_go = ex_v && !mem_stall;      // nothing in EX commits while the pipeline is frozen
+
+    assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
+    assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
+                     (id_ex_q.funct3[1:0] == 2'b01 ? ea[0] :        // lh, lhu, sh
+                      id_ex_q.funct3[1:0] == 2'b10 ? |ea   : 1'b0); // lw, sw
+    assign jmp_mis = id_ex_q.Jump   && redirect_target[1];
+    assign br_mis  = id_ex_q.Branch && redirect_target[1];
+    assign exc_early = id_ex_q.Trap || ls_mis || jmp_mis;
+
+    assign irq_take    = ex_go && irq_pending;
+    assign early_take  = ex_go && !irq_pending && exc_early;
+    assign br_mis_take = ex_go && !irq_pending && br_mis && redirect_taken;
+    assign exc_take    = early_take || br_mis_take;
+    assign trap        = irq_take || exc_take;
+    assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending;
+
+    assign exc_code  = id_ex_q.Trap             ? id_ex_q.TrapCause :
+                       (jmp_mis || br_mis)      ? EXC_IMISALIGN     :
+                       id_ex_q.MemWrite         ? EXC_SMISALIGN     : EXC_LMISALIGN;
+    assign trap_code = irq_take ? irq_code : exc_code;
     // mtval: the instruction bits for an illegal one (only the low 16 for a 16-bit-length
-    // encoding, bits 1:0 != 11), the pc for ebreak, 0 otherwise
-    assign trap_tval = irq_take                         ? 32'd0         :
-                       id_ex_q.TrapCause == EXC_ILLEGAL ? (id_ex_q.instr[1:0] == 2'b11 ? id_ex_q.instr
-                                                          : {16'd0, id_ex_q.instr[15:0]}) :
-                       id_ex_q.TrapCause == EXC_EBREAK  ? id_ex_q.pc    : 32'd0;
+    // encoding, bits 1:0 != 11), the pc for ebreak, the target for a misaligned jump or
+    // branch, the address for a misaligned load or store (the ALU adds it), 0 otherwise
+    assign exc_tval  = id_ex_q.Trap ?
+                           (id_ex_q.TrapCause == EXC_ILLEGAL ? (id_ex_q.instr[1:0] == 2'b11 ? id_ex_q.instr
+                                                               : {16'd0, id_ex_q.instr[15:0]}) :
+                            id_ex_q.TrapCause == EXC_EBREAK  ? id_ex_q.pc : 32'd0) :
+                       (jmp_mis || br_mis) ? redirect_target : alu_result;
+    assign trap_tval = irq_take ? 32'd0 : exc_tval;
 
-    assign sys_redirect        = trap || mret_take;
+    // a trap that isn't a misaligned branch, or an mret: known early, and it redirects. A
+    // misaligned branch redirects through redirect_taken, to the trap vector
+    assign sys_redirect        = irq_take || early_take || mret_take;
     assign sys_target          = mret_take ? mepc : trap_vector;
     assign redirect_any        = sys_redirect || redirect_taken;
-    assign redirect_any_target = sys_redirect ? sys_target : redirect_target;
-    assign retire              = ex_v && !trap;
+    assign redirect_any_target = (sys_redirect || br_mis) ? sys_target : redirect_target;
+    assign retire              = ex_go && !trap;
 
     rv32i_csr  u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
-        .csr_en      (ex_v && id_ex_q.Csr && !irq_pending),
+        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending),
         .csr_op      (id_ex_q.funct3            ),
         .csr_addr    (id_ex_q.imm[11:0]         ),
         .csr_zimm    (id_ex_q.rs1               ),
@@ -370,6 +414,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     rv32i_pipe_ex_mem  u_pipe_ex_mem (
         .clk    (clk     ),
         .rst_n  (rst_n   ),
+        .en     (!mem_stall),
         .d      (ex_mem_d),
         .q      (ex_mem_q)
     );
@@ -392,6 +437,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     rv32i_pipe_mem_wb  u_pipe_mem_wb (
         .clk    (clk     ),
         .rst_n  (rst_n   ),
+        .en     (!mem_stall),
         .d      (mem_wb_d),
         .q      (mem_wb_q)
     );

@@ -35,8 +35,11 @@ package rv32i_pkg;
     localparam logic [31:0] INSN_WFI    = 32'h1050_0073;   // legal, runs as a nop
 
     // mcause exception codes this core raises (interrupt codes are the mip bit numbers)
+    localparam logic [3:0] EXC_IMISALIGN = 4'd0;  // jump or taken branch to a target with bit 1 set
     localparam logic [3:0] EXC_ILLEGAL = 4'd2;
     localparam logic [3:0] EXC_EBREAK  = 4'd3;
+    localparam logic [3:0] EXC_LMISALIGN = 4'd4;  // lh/lhu/lw at an address it doesn't divide
+    localparam logic [3:0] EXC_SMISALIGN = 4'd6;  // sh/sw likewise
     localparam logic [3:0] EXC_ECALL   = 4'd11;   // ecall from M-mode
     localparam logic [3:0] IRQ_MSI     = 4'd3;
     localparam logic [3:0] IRQ_MTI     = 4'd7;

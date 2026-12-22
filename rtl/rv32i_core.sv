@@ -31,7 +31,8 @@ module rv32i_core import rv32i_pkg::*; #(
 
     input  logic        irq_ext_i,      // machine external interrupt, level, from a flop
 
-    // Wishbone B4 pipelined master - slaves must ack the cycle after stb, see rv32i_dbus.sv
+    // Wishbone B4 pipelined master, one access at a time - an ack the cycle after stb costs
+    // nothing, a later ack or stall_i holds the pipeline, see rv32i_dbus.sv
     output logic        wb_cyc_o,
     output logic        wb_stb_o,
     output logic        wb_we_o,
@@ -51,6 +52,7 @@ module rv32i_core import rv32i_pkg::*; #(
     logic  dmem_we;
     logic  [31:0]   dmem_rdata;
     logic  [2:0]    funct3;
+    logic           mem_stall;
 
     logic         ram_re, ram_we;
     logic  [31:0] ram_rdata;
@@ -109,6 +111,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .we         (dmem_we   ),
         .funct3     (funct3    ),
         .rdata      (dmem_rdata),
+        .stall      (mem_stall ),
         .tmr_sel    (tmr_sel   ),
         .tmr_rdata  (tmr_rdata ),
         .ram_re     (ram_re    ),
@@ -136,6 +139,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .dmem_we    (dmem_we),
         .dmem_rdata (dmem_rdata),
         .funct3     (funct3),
+        .mem_stall  (mem_stall),
         .irq_soft   (irq_soft),
         .irq_timer  (irq_timer),
         .irq_ext    (irq_ext_i),

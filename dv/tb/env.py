@@ -1,8 +1,9 @@
 """pyuvm environment for rv32i_core.
 
     RV32IEnv
-      WbSlave        reactive Wishbone B4 slave: 16 rw registers, next-cycle ack, protocol checks.
-                     Also the external interrupt source: irq_ext_i rises at random (irq_rate a
+      WbSlave        reactive Wishbone B4 slave: 16 rw registers, protocol checks, and wait
+                     states: per program a profile (waits()) says how often it raises stall_i
+                     on a request and how late it acks. Also the external interrupt source: irq_ext_i rises at random (irq_rate a
                      cycle) or on a write of bit 0 to register 14, and falls on the edge that
                      takes a write to register 15, the way a device's flop would
       RetireMonitor  publishes register writes and stores as they leave the pipeline
@@ -12,6 +13,10 @@
 
 Interrupts: the monitor reports each one the core takes, with the number of instructions
 that retire ahead of it, and the scoreboard has the ISS take it at that same point.
+
+Bus waits freeze the whole pipeline (rv32i_dbus stall). The trace in rv32i_tb_top only counts
+what moves, and the monitor records which cycles were frozen, so the ISS knows when a timer
+load really left MEM.
 
 Time: the monitor also runs TimerModel, a cycle-accurate model of the core's CLINT fed by the
 stores the core makes, and records the cycle each instruction was in EX. That clock lets the
@@ -58,8 +63,28 @@ class Event:
 
 
 # ---------------------------------------------------------------- Wishbone slave
+# wait-state profiles: (chance stall_i is high in a cycle, chance an ack is late,
+#                       latest ack in cycles after the request is taken)
+WAIT_PROFILES = {
+    "none":  (0.0, 0.0, 1),             # ack the next cycle, never stall: the old timing
+    "light": (0.2, 0.3, 3),
+    "heavy": (0.5, 0.7, 8),
+}
+
+
+def waits(seed):
+    """The wait-state profile for one program: a third with none, the rest light or heavy."""
+    return random.Random(seed * 104729 + 7).choice(["none", "none", "light", "heavy", "heavy",
+                                                    "light"])
+
+
 class WbSlave(uvm_component):
-    """Acks every request on the next cycle, which is what rv32i_core needs."""
+    """A Wishbone B4 pipelined slave with random wait states. stall_i is a flop, high or low
+    at random each cycle whether or not there is a request (the core must ignore it when
+    there isn't); a request is taken on the first edge it meets with stall_i low (writes land,
+    the read data is fixed then), and acked 1..N cycles later. Everything this slave drives
+    changes on the rising edge, so the monitor's falling-edge samples never race it. The
+    interrupt line changes on the edge that takes the request."""
 
     def build_phase(self):
         self.dut = ConfigDB().get(self, "", "DUT")
@@ -70,13 +95,15 @@ class WbSlave(uvm_component):
         self.irq_rate = 0.0
         self.irq = 0
         self.rng = random.Random(0)
+        self.profile = WAIT_PROFILES["none"]
 
-    def reset(self, irq_rate=0.0, seed=0):
+    def reset(self, irq_rate=0.0, seed=0, wait="none"):
         self.regs = [0] * IO_REGS
         self.violations = []
         self.requests = 0
         self.irq_rate = irq_rate
         self.rng = random.Random(seed)
+        self.profile = WAIT_PROFILES[wait]
         self.irq = 0
         self.dut.irq_ext_i.value = 0
 
@@ -84,19 +111,24 @@ class WbSlave(uvm_component):
         if len(self.violations) < 10:
             self.violations.append(f"{what} (adr=0x{adr:08x})")
 
+    def _ack_delay(self):
+        _, p_late, n_ack = self.profile
+        return self.rng.randint(2, n_ack) if n_ack > 1 and self.rng.random() < p_late else 1
+
     async def run_phase(self):
         d = self.dut
         d.wb_ack_i.value = 0
         d.wb_dat_i.value = 0
         d.wb_stall_i.value = 0
         d.irq_ext_i.value = 0
-        acking = False
+        out = None          # [cycles until the ack, read data] for the request taken
         while True:
             # what the master presents for the coming edge
             await FallingEdge(d.clk)
             if not int(d.rst_n.value):
                 # reset ends any cycle in flight (B4 3.1.1): no ack after it, no checks
-                acking = False
+                out = None
+                d.wb_stall_i.value = 0
                 await RisingEdge(d.clk)
                 d.wb_ack_i.value = 0
                 self.irq = 0
@@ -105,8 +137,11 @@ class WbSlave(uvm_component):
             stb, cyc = int(d.wb_stb_o.value), int(d.wb_cyc_o.value)
             we, adr = int(d.wb_we_o.value), int(d.wb_adr_o.value)
             sel, dat = int(d.wb_sel_o.value), int(d.wb_dat_o.value)
-            if acking and not cyc:
+            acked_now = int(d.wb_ack_i.value)
+            if out is not None and not cyc:
                 self.violate("cyc dropped before the ack", adr)
+            if stb and out is not None and not acked_now:
+                self.violate("a second request while one waits for its ack", adr)
             if stb:
                 if not cyc:
                     self.violate("stb without cyc", adr)
@@ -116,14 +151,15 @@ class WbSlave(uvm_component):
                     self.violate("request outside IO space", adr)
                 if sel == 0:
                     self.violate("request with sel=0", adr)
+            take = stb and not int(d.wb_stall_i.value)
             idx = ((adr - IO_BASE) & MASK32) >> 2
-            rdata = 0
-            if stb:
+            if take:
                 self.requests += 1
                 if self.cov:
                     self.cov.sample_wb(we, sel)
                 if we and sel not in (1, 2, 4, 8, 3, 12, 15):
                     self.violate(f"write with sel={sel:04b}, not a b/h/w lane set", adr)
+                rdata = 0
                 if we and idx < IO_REGS:
                     v = self.regs[idx]
                     for i in range(4):
@@ -132,17 +168,26 @@ class WbSlave(uvm_component):
                     self.regs[idx] = v & MASK32
                 elif not we and idx < IO_REGS:
                     rdata = self.regs[idx]
-            elif self.cov:
+                # the bus only hears of a request once it is taken; outstanding ones ahead
+                # of it were acked by now (checked above)
+                out = [self._ack_delay(), rdata]
+            elif self.cov and not stb:
                 self.cov.wb_idle()
-            # the request is taken on this edge; ack it for the cycle after
             await RisingEdge(d.clk)
-            d.wb_ack_i.value = 1 if stb else 0
-            d.wb_dat_i.value = rdata
-            acking = bool(stb)
-            # the interrupt line is a flop: it changes on the edge, like the ack
-            if stb and we and idx == 15:
+            # the ack, a flop: high for one cycle, `delay` cycles after the request was taken
+            ack = 0
+            if out is not None:
+                out[0] -= 1
+                if out[0] == 0:
+                    ack = 1
+                    d.wb_dat_i.value = out[1]
+                    out = None
+            d.wb_ack_i.value = ack
+            d.wb_stall_i.value = int(self.profile[0] > 0 and self.rng.random() < self.profile[0])
+            # the interrupt line is a flop: it changes on the edge that takes the request
+            if take and we and idx == 15:
                 self.irq = 0
-            elif stb and we and idx == 14 and (sel & 1) and (dat & 1):
+            elif take and we and idx == 14 and (sel & 1) and (dat & 1):
                 self.irq = 1
             elif not self.irq and self.irq_rate and self.rng.random() < self.irq_rate:
                 self.irq = 1
@@ -253,6 +298,7 @@ class RetireMonitor(uvm_component):
                 self.timer.step(pending)
             pending = None
             self.hist[self.cycle] = self.timer.state(int(d.irq_ext_i.value))
+            self.hist[self.cycle]["stall"] = int(d.tr_stall.value)
             self.hist.pop(self.cycle - 20000, None)
             if int(d.tr_st_we.value) and is_timer(int(d.tr_st_addr.value)):
                 pending = (int(d.tr_st_addr.value), int(d.tr_st_data.value),
@@ -343,9 +389,7 @@ class Scoreboard(uvm_subscriber):
         iss = self.iss
         # an instruction may only run if no interrupt was due in its EX cycle
         if iss.clock is not None and self.tohost != -1:
-            nxt = iss.fetch()
-            exc = illegal_reason(nxt) is not None or nxt in (0x00000073, 0x00100073)
-            c = iss.exc_clock(iss.n_exc) if exc else iss.clock(iss.retired)
+            c = iss.exc_clock(iss.n_exc) if iss.traps_next() else iss.clock(iss.retired)
             if c is not None:
                 due = iss.due_irq(c)
                 if due is not None:
@@ -362,7 +406,7 @@ class Scoreboard(uvm_subscriber):
         if self.cov and self.iss.last_trap:
             kind, code, vec = self.iss.last_trap
             self.cov.sample_trap(kind, code, vec, pc, ins,
-                                 illegal_reason(ins) if code == 2 else None)
+                                 illegal_reason(ins) if code == 2 else None, self.iss.last_mis)
         elif self.cov:
             nxt = self.iss.pc
             self.cov.sample_insn(pc, ins, nxt, regs, self.iss.x)

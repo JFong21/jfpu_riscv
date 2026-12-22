@@ -107,17 +107,9 @@ each of which made both tests fail on the first bad instruction:
 
 ## Not covered yet
 
-- `wb_stall_i`, wait states and late acks. The core has no MEM-stage stall, so it
-  ignores `stall_i` and reads a late ack as 0 (see the top-level README). The slave
-  always acks on the next cycle, and backpressure can't be tested until the core
-  can take it.
-- Interrupts, CSRs, and exceptions on illegal instructions, misaligned fetches or
-  misaligned accesses. They aren't in the core. Misaligned loads and stores *are*
-  generated: the core drops the low address bits, and the ISS does the same.
-  `fence`/`ecall`/`ebreak` run as no-ops on both sides.
-- Reserved encodings (unknown opcodes, branch funct3 010/011, load funct3
-  3/6/7, store funct3 3-7). The ISS refuses them, because what the core should do
-  is a trap that doesn't exist yet.
+- A slave that never acks (the core hangs, by design), and Wishbone `err`, which the core
+  doesn't have. Wait states and `stall_i` are covered: every program runs with its own
+  wait-state profile (env.WAIT_PROFILES), and the `pipe:wait:*` bins say what was frozen.
 - Self-modifying code. The two memories are separate arrays; the generator's data
   islands in the code region are only ever loaded and stored, never executed.
 - Toggle coverage of the memory arrays and the register file's `reg_list`:

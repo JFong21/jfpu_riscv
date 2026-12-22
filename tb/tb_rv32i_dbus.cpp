@@ -1,7 +1,10 @@
 // rv32i_dbus tb. per cycle it drives one MEM-stage request plus whatever the RAM and the Wishbone
-// slave are handing back for the previous one, then checks both halves:
-//   now      - RAM vs MMIO steering, stb/cyc/we/adr/sel/dat
-//   one late - rdata for the request before, from RAM or from the ack
+// slave are handing back, then checks:
+//   now      - RAM vs MMIO steering, stb/cyc/we/adr/sel/dat, and the stall it raises
+//   WB       - rdata for the access in WB, from RAM or from the ack, held for as long as the
+//              pipeline stays frozen
+// the slave here raises stall_i and delays its acks at random, and the request is held while
+// stall is high, the way the datapath holds EX/MEM
 // DMEM_SYNC is baked in at Verilate time, pass the same as argv[2] ("0"/"1")
 // lanes and extends are worked out on a byte array in here, not mirrored from rv32i_pkg
 
@@ -114,16 +117,23 @@ int main(int argc, char** argv) {
     dut->clk = 1; dut->eval(); tfp->dump(sim_time++);
     dut->rst_n = 1;
 
-    Req prev = {0, 0, 0, false, false};
-    uint32_t prev_ram = 0;
-    bool prev_valid = false;
+    // the access in WB: what it was, and once known, the value rdata must give for it
+    Req wb = {0, 0, 0, false, false};
+    bool wb_valid = false, wb_known = false;
+    uint32_t wb_val = 0;
+    uint32_t prev_ram = 0;          // async RAM: what it read in the cycle before
+    bool io_out = false;            // the slave has taken a request it hasn't acked
+    bool stalled = false;           // last cycle froze the pipeline: MEM holds its request
+    Req r = gen(0);
+    int stalls = 0, waits = 0, holds = 0;
 
     for (int c = 0; c < 20000; c++) {
-        Req r = gen(c);
+        if (!stalled) r = gen(c);
         uint32_t ram_now = any(rng);
-        bool prev_io_read = prev_valid && prev.re && is_io(prev.addr);
-        // a slave that forgets to ack now and then, so the "no ack reads 0" path gets hit
-        bool ack = (any(rng) % 16) != 0;
+        // the slave: acks only what it has taken, now or a few cycles later; stall_i at random,
+        // also when there's no request (it must not matter then)
+        bool ack = io_out && (any(rng) % 3 != 0);
+        bool stall_i = (any(rng) % 4) == 0;
         uint32_t slave_word = any(rng);
 
         dut->addr = r.addr; dut->wdata = r.wdata; dut->funct3 = r.funct3;
@@ -131,17 +141,22 @@ int main(int argc, char** argv) {
         dut->ram_rdata = ram_now;
         dut->wb_ack_i = ack;
         dut->wb_dat_i = slave_word;
+        dut->wb_stall_i = stall_i;
         dut->clk = 0; dut->eval(); tfp->dump(sim_time++);
 
         bool io = is_io(r.addr);
         bool req = io && (r.re || r.we);
         uint32_t off = r.addr & 3;
+        bool wb_wait = io_out && !ack;
+        bool stb = req && !wb_wait;
+        bool stall = wb_wait || (stb && stall_i);
 
         check(dut->ram_re, r.re && !io, "ram_re", c);
         check(dut->ram_we, r.we && !io, "ram_we", c);
-        check(dut->wb_stb_o, req, "stb", c);
-        check(dut->wb_cyc_o, req || (prev_valid && is_io(prev.addr) && (prev.re || prev.we)), "cyc", c);
-        if (req) {
+        check(dut->wb_stb_o, stb, "stb", c);
+        check(dut->wb_cyc_o, req || io_out, "cyc", c);
+        check(dut->stall, stall, "stall", c);
+        if (stb) {
             check(dut->wb_we_o, r.we, "we", c);
             check(dut->wb_adr_o, r.addr & ~3u, "adr", c);
             if (r.we) {
@@ -152,30 +167,55 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (prev_valid) {
-            uint32_t expect;
-            if (prev_io_read)
-                expect = ack ? extend_for(prev.funct3, prev.addr & 3, slave_word) : 0;
-            else
-                expect = sync ? ram_now : prev_ram;
-            // only a read has a meaningful rdata, and the rv32i_datapath only looks at it then
-            if (prev.re) check(dut->rdata, expect, prev_io_read ? "rdata (mmio)" : "rdata (ram)", c);
+        // WB: an MMIO read's value comes with its ack, a RAM read's in its first WB cycle;
+        // after that it must not change until WB moves on
+        if (wb_valid && wb.re && !wb_known) {
+            bool wb_io = is_io(wb.addr);
+            if (wb_io && !wb_wait) {
+                wb_val = extend_for(wb.funct3, wb.addr & 3, slave_word);
+                wb_known = true;
+            } else if (!wb_io) {
+                // first WB cycle: the BRAM's output now, or the LUTRAM read registered last cycle
+                wb_val = sync ? ram_now : prev_ram;
+                wb_known = true;
+            }
         }
+        if (wb_valid && wb.re && wb_known) {
+            check(dut->rdata, wb_val, is_io(wb.addr) ? "rdata (mmio)" : "rdata (ram)", c);
+            if (stall && !wb_wait) holds++;
+        }
+        stalls += stall;
+        waits += wb_wait;
 
         dut->clk = 1; dut->eval(); tfp->dump(sim_time++);
 
-        prev = r;
+        if (stb && !stall_i) io_out = true;
+        else if (ack)        io_out = false;
+        if (!stall) {
+            wb = r;
+            wb_valid = true;
+            wb_known = false;
+        }
+        stalled = stall;
         prev_ram = ram_now;
-        prev_valid = true;
+    }
+    if (stalls < 1000 || waits < 500 || holds < 200) {
+        fail_count++;
+        printf("FAIL: too few frozen cycles to mean much (stall %d, ack wait %d, held %d)\n",
+               stalls, waits, holds);
     }
 
-    // reset has to drop cyc even with a request left pending
-    dut->addr = kIoBase; dut->re = 1; dut->we = 0;
+    // a request taken and not acked: reset has to drop cyc
+    dut->addr = kIoBase; dut->re = 1; dut->we = 0; dut->wb_stall_i = 0; dut->wb_ack_i = 0;
     dut->clk = 0; dut->eval();
     dut->clk = 1; dut->eval();
     dut->re = 0;
+    dut->clk = 0; dut->eval();
+    check(dut->wb_cyc_o, 1, "cyc held while the ack is late", -1);
+    check(dut->stall, 1, "a late ack stalls", -1);
     dut->rst_n = 0; dut->eval(); tfp->dump(sim_time++);
     check(dut->wb_cyc_o, 0, "reset clears the pending cyc", -1);
+    check(dut->stall, 0, "reset clears the stall", -1);
 
     tfp->close();
     delete tfp;

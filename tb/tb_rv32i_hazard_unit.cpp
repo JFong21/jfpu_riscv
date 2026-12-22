@@ -1,6 +1,7 @@
 // input space is small enough to go fully exhaustive
 // the one worth staring at is load_use and redirect_taken together - the redirect has to
-// win on pc_en, or the pipe sits on a PC nothing will ever fetch
+// win on pc_en, or the pipe sits on a PC nothing will ever fetch. mem_stall (a bus wait)
+// beats both: nothing moves and nothing is flushed
 //
 // argv[2] says what LATE_LOAD the module was built with ("0"/"1", default "0"). With 1, a
 // load in MEM stalls its consumer in ID too, and the MEM-side inputs get their own sweep.
@@ -21,10 +22,12 @@ struct Inputs {
     bool uses_rs1, uses_rs2, mem_read, redirect;
     uint32_t mem_rd = 0;
     bool mem_mem_read = false;
+    bool mem_stall = false;
 };
 
 struct Outputs {
     bool pc_en, if_id_en, if_id_flush, id_ex_flush, load_use;
+    bool id_ex_en = true;
 };
 
 // load_use comes out raw - the redirect must not mask it, only pc_en/if_id_en get that
@@ -37,7 +40,8 @@ static Outputs model(const Inputs& in) {
     bool mem_hit  = late_load && in.mem_mem_read && in.mem_rd != 0 && (mhit_rs1 || mhit_rs2);
     bool load_use = ex_hit || mem_hit;
     bool hold     = load_use && !in.redirect;
-    return { !hold, !hold, in.redirect, in.redirect || load_use, load_use };
+    if (in.mem_stall) return { false, false, false, false, load_use, false };
+    return { !hold, !hold, in.redirect, in.redirect || load_use, load_use, true };
 }
 
 static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
@@ -50,17 +54,18 @@ static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
     dut->redirect_taken = in.redirect;
     dut->mem_MemRead    = in.mem_mem_read;
     dut->mem_rd         = in.mem_rd;
+    dut->mem_stall      = in.mem_stall;
     dut->eval();
 }
 
 static void check(Vrv32i_hazard_unit* dut, const Outputs& e, const char* name, int* reported) {
     bool ok = dut->pc_en == e.pc_en && dut->if_id_en == e.if_id_en &&
               dut->if_id_flush == e.if_id_flush && dut->id_ex_flush == e.id_ex_flush &&
-              dut->load_use == e.load_use;
+              dut->load_use == e.load_use && dut->id_ex_en == e.id_ex_en;
     if (ok) {
-        pass_count += 5;
+        pass_count += 6;
     } else {
-        fail_count += 5;
+        fail_count += 6;
         if (!reported || (*reported)++ < 10) {
             printf("FAIL [%s]: pc_en=%u if_id_en=%u if_id_flush=%u id_ex_flush=%u load_use=%u "
                    "expected %u/%u/%u/%u/%u\n", name,
@@ -84,6 +89,9 @@ static const Case kCases[] = {
     {"neither source used",     {5, 6, 5,  false,false, true,  false}, {1,1,0,0,0}},
     {"redirect alone",          {5, 6, 9,  true, true,  false, true }, {1,1,1,1,0}},
     {"redirect beats load_use", {5, 6, 5,  true, true,  true,  true }, {1,1,1,1,1}},
+    {"bus wait freezes",        {5, 6, 9,  true, true,  false, false, 0, false, true}, {0,0,0,0,0,false}},
+    {"bus wait beats load_use", {5, 6, 5,  true, true,  true,  false, 0, false, true}, {0,0,0,0,1,false}},
+    {"bus wait beats redirect", {5, 6, 5,  true, true,  true,  true,  0, false, true}, {0,0,0,0,1,false}},
 };
 
 int main(int argc, char** argv) {
@@ -112,8 +120,10 @@ int main(int argc, char** argv) {
     for (int u1 = 0; u1 < 2; u1++)
     for (int u2 = 0; u2 < 2; u2++)
     for (int mr = 0; mr < 2; mr++)
-    for (int rt = 0; rt < 2; rt++) {
+    for (int rt = 0; rt < 2; rt++)
+    for (int st = 0; st < 2; st++) {
         Inputs in = {rs1, rs2, rd, (bool)u1, (bool)u2, (bool)mr, (bool)rt};
+        in.mem_stall = st;
         drive(dut, in);
         check(dut, model(in), "sweep", &reported);
     }
@@ -126,8 +136,10 @@ int main(int argc, char** argv) {
     for (int u2 = 0; u2 < 2; u2++)
     for (int mmr = 0; mmr < 2; mmr++)
     for (int ex = 0; ex < 2; ex++)
-    for (int rt = 0; rt < 2; rt++) {
+    for (int rt = 0; rt < 2; rt++)
+    for (int st = 0; st < 2; st++) {
         Inputs in = {rs1, rs2, ex ? rs1 : 0u, (bool)u1, (bool)u2, (bool)ex, (bool)rt};
+        in.mem_stall = st;
         in.mem_rd = mrd;
         in.mem_mem_read = mmr;
         drive(dut, in);

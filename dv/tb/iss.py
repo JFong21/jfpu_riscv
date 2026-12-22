@@ -12,12 +12,13 @@ causes, in the same form the retire monitor reports them:
 Some reads depend on *when* an instruction runs: mcycle/cycle, time, mip, and loads from
 the core's timer. The testbench gives the ISS a clock: `clock(k)` is the cycle the k-th
 retired instruction was in EX, `exc_clock(n)` the cycle the n-th exception was taken, and
-`hw(c)` what the timer model (env.TimerModel) and the external line held in cycle c. With
-them those reads are exact: mcycle counts cycles from reset and from the last write, mtime
-and mip come from the timer model, a timer load reads it in MEM (one cycle after EX).
+`hw(c)` what the timer model (env.TimerModel) and the external line held in cycle c, and
+whether the pipeline was frozen by a bus wait then. With them those reads are exact: mcycle
+counts cycles from reset and from the last write, mtime and mip come from the timer model, a
+timer load reads it in MEM (the first cycle after EX that isn't frozen).
 
-Machine-mode traps (docs/interrupts.md): ecall, ebreak and illegal instructions trap
-to mtvec, mret returns, and the CSRs behave as rv32i_csr does. Interrupts are
+Machine-mode traps (docs/interrupts.md): ecall, ebreak, illegal instructions, misaligned
+loads and stores, and jumps or taken branches to a target with bit 1 set trap to mtvec, mret returns, and the CSRs behave as rv32i_csr does. Interrupts are
 asynchronous, so the ISS can't know when one arrives: the scoreboard tells it with
 take_interrupt() at the instruction the core took it on. With the clock, the ISS checks
 that it was the highest-priority interrupt due in that cycle (pending in the model, enabled
@@ -32,6 +33,7 @@ TOHOST = 0xFF8
 TIMER_BASE = 0x1F000000         # rv32i_core's default; 64 KiB, never on Wishbone
 
 EXC_ILLEGAL, EXC_EBREAK, EXC_ECALL = 2, 3, 11
+EXC_IMISALIGN, EXC_LMISALIGN, EXC_SMISALIGN = 0, 4, 6
 IRQ_MSI, IRQ_MTI, IRQ_MEI = 3, 7, 11
 
 CSR_NAMES = {
@@ -125,6 +127,7 @@ class RV32I:
         self.n_exc = 0                        # exceptions taken so far
         self.unclocked = 0                    # clocked reads made with no clock (an error)
         self.last_trap = None                 # (kind, code, vectored) of the last trap taken
+        self.last_mis = None                  # (cause, mtval, kind) of the last step, if misaligned
         # the testbench's clock (see the top); None: clocked reads come back volatile
         self.clock = self.exc_clock = self.hw = None
 
@@ -266,9 +269,17 @@ class RV32I:
     def is_io(addr):
         return (addr & IO_MASK) == IO_BASE
 
+    def mem_cycle(self):
+        """The cycle the instruction being stepped finished MEM: the first one after EX in
+        which the pipeline wasn't frozen."""
+        c = self.ex_cycle() + 1
+        while self._hw_at(c).get("stall"):
+            c += 1
+        return c
+
     def _word(self, addr):
         if is_timer(addr):
-            return self.timer_word(addr, self.ex_cycle() + 1)   # read in MEM
+            return self.timer_word(addr, self.mem_cycle())
         if self.is_io(addr):
             idx = ((addr - IO_BASE) & MASK32) >> 2
             return self.io[idx] if idx < IO_REGS else 0
@@ -315,6 +326,51 @@ class RV32I:
         return self.peek(self.pc)
 
     # execute ------------------------------------------------------------
+    def misaligned(self, ins=None):
+        """(cause, mtval, kind) if `ins` (default: the next instruction) takes a misaligned
+        exception with the registers as they are now, else None. kind names it for coverage:
+        the mnemonic, or "<branch>_taken"."""
+        if ins is None:
+            ins = self.fetch()
+        if illegal_reason(ins) is not None:
+            return None
+        op, f3 = ins & 0x7F, (ins >> 12) & 7
+        a, b = self.x[(ins >> 15) & 0x1F], self.x[(ins >> 20) & 0x1F]
+        pc = self.pc
+        if op in (0x03, 0x23):
+            imm = sext(ins >> 20, 12) if op == 0x03 else \
+                sext(((ins >> 25) << 5) | ((ins >> 7) & 0x1F), 12)
+            addr = (a + imm) & MASK32
+            size = {0: 1, 1: 2, 2: 4, 4: 1, 5: 2}[f3]
+            if addr & (size - 1):
+                name = {0x03: {1: "lh", 2: "lw", 5: "lhu"}, 0x23: {1: "sh", 2: "sw"}}[op][f3]
+                return (EXC_LMISALIGN if op == 0x03 else EXC_SMISALIGN, addr, name)
+            return None
+        if op == 0x6F:
+            imm = sext(((ins >> 31) << 20) | (((ins >> 12) & 0xFF) << 12)
+                       | (((ins >> 20) & 1) << 11) | (((ins >> 21) & 0x3FF) << 1), 21)
+            t = (pc + imm) & MASK32
+            return (EXC_IMISALIGN, t, "jal") if t & 2 else None
+        if op == 0x67:
+            t = (a + sext(ins >> 20, 12)) & MASK32 & ~1
+            return (EXC_IMISALIGN, t, "jalr") if t & 2 else None
+        if op == 0x63:
+            imm = sext(((ins >> 31) << 12) | (((ins >> 7) & 1) << 11)
+                       | (((ins >> 25) & 0x3F) << 5) | (((ins >> 8) & 0xF) << 1), 13)
+            t = (pc + imm) & MASK32
+            sa, sb = sext(a, 32), sext(b, 32)
+            taken = {0: a == b, 1: a != b, 4: sa < sb, 5: sa >= sb, 6: a < b, 7: a >= b}[f3]
+            if taken and t & 2:
+                name = {0: "beq", 1: "bne", 4: "blt", 5: "bge", 6: "bltu", 7: "bgeu"}[f3]
+                return (EXC_IMISALIGN, t, name + "_taken")
+        return None
+
+    def traps_next(self):
+        """The next instruction takes an exception (not an interrupt) when it runs."""
+        ins = self.fetch()
+        return (illegal_reason(ins) is not None or ins in (0x00000073, 0x00100073)
+                or self.misaligned(ins) is not None)
+
     def step(self):
         ins = self.fetch()
         op = ins & 0x7F
@@ -340,9 +396,12 @@ class RV32I:
         no_count = False
 
         bad = illegal_reason(ins)
-        if bad is not None or ins in (0x00000073, 0x00100073):
+        self.last_mis = mis = self.misaligned(ins)
+        if bad is not None or ins in (0x00000073, 0x00100073) or mis is not None:
             self.n_exc += 1
-            if bad is not None:
+            if mis is not None:
+                self._trap(0, mis[0], mis[1])
+            elif bad is not None:
                 # mtval: the instruction's own bits, 16 of them for a 16-bit-length encoding
                 self._trap(0, EXC_ILLEGAL, ins if ins & 3 == 3 else ins & 0xFFFF)
             elif ins == 0x00100073:

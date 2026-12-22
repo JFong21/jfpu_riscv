@@ -25,16 +25,21 @@
 // DEPTH cycles, like riscv-formal. Every instruction sequence of that length is covered.
 //
 // What is assumed:
-//   - without TRAPS: only legal RV32I encodings, no SYSTEM, interrupt lines low. The insn
-//     checks are about the base ISA, and the trap tasks below cover the rest
-//   - with TRAPS: any instruction word at all, and the three interrupt lines are free
-//   - jump and branch targets (per the spec) are 4-byte aligned: no misaligned-fetch trap
+//   - without TRAPS: only legal RV32I encodings, no SYSTEM, interrupt lines low, and
+//     nothing misaligned (jump/branch targets 4-byte aligned, loads and stores naturally
+//     aligned, all per the spec's values). The insn checks are about the base ISA, and the
+//     trap tasks below cover the rest
+//   - with TRAPS: any instruction word at all, any operands, the three interrupt lines free
+//   - with STALLS: mem_stall (a bus wait from rv32i_dbus, which this harness leaves out) is
+//     free, except that it is only raised while MEM or WB holds a load or store: whatever the
+//     bus does, the pipeline must retire the same instructions with the same results.
+//     Without it, mem_stall is low
 //
 // trap (TRAPS, CHK_TRAP): the machine-mode trap architecture, against a shadow of the CSRs
 // kept here from the spec (mstatus.MIE/MPIE, mie, mtvec, mepc, mscratch), updated as
 // instructions retire and as traps reach WB:
-//   - no illegal instruction, ecall or ebreak ever retires; each one traps, with the right
-//     mcause and mtval; nothing else takes an exception
+//   - no illegal instruction, ecall, ebreak or misaligned access/jump ever retires; each one
+//     traps, with the right mcause and mtval; nothing else takes an exception
 //   - a trap is precise: the instruction it kills is the next one on the path, mepc is its
 //     pc, and execution continues at mtvec (BASE + 4*cause for a vectored interrupt)
 //   - an interrupt is taken only when MIE and its mie bit are set and its line was high,
@@ -57,12 +62,14 @@ module rv32i_isa_formal #(
     parameter bit CHK_REG       = 1,    // reg
     parameter bit CHK_PC        = 1,    // pc, live, mem
     parameter bit TRAPS         = 0,    // free instruction words and interrupt lines
+    parameter bit STALLS        = 0,    // free bus waits (mem_stall)
     parameter bit CHK_TRAP      = 0     // trap (needs TRAPS)
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
     input logic [31:0] dmem_rdata,
-    input logic [2:0]  irq_in            // {ext, timer, soft}, only used with TRAPS
+    input logic [2:0]  irq_in,           // {ext, timer, soft}, only used with TRAPS
+    input logic        stall_in          // the bus wait, see the header
 );
     // reset for the first two cycles, then never again
     logic [1:0] rcnt = 0;
@@ -75,11 +82,13 @@ module rv32i_isa_formal #(
     logic [2:0]  funct3;
     logic [2:0]  mip;                    // {MEIP, MTIP, MSIP}
     assign mip = TRAPS ? irq_in : 3'b000;
+    logic        stall;
+    assign stall = STALLS && stall_in;
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
-        .dmem_rdata(dmem_rdata), .funct3(funct3),
+        .dmem_rdata(dmem_rdata), .funct3(funct3), .mem_stall(stall),
         .irq_soft(mip[0]), .irq_timer(mip[1]), .irq_ext(mip[2]), .mtime(64'd0)
     );
 
@@ -189,10 +198,36 @@ module rv32i_isa_formal #(
         endcase
     endfunction
 
+    // misaligned per the spec: the cause (0 fetch, 4 load, 6 store) and mtval, given the
+    // operands the instruction used
+    function automatic logic [5:0] spec_mis(input logic [31:0] x, input logic [31:0] pc,
+                                            input logic [31:0] a, input logic [31:0] b);
+        logic [31:0] ad;
+        case (x[6:0])
+            7'b0000011: begin ad = a + imm_i(x);
+                        return (x[13:12] == 2'b01 && ad[0]) || (x[13:12] == 2'b10 && ad[1:0] != 0) ? 6'b1_00100 : 6'd0; end
+            7'b0100011: begin ad = a + imm_s(x);
+                        return (x[13:12] == 2'b01 && ad[0]) || (x[13:12] == 2'b10 && ad[1:0] != 0) ? 6'b1_00110 : 6'd0; end
+            7'b1101111, 7'b1100111: return spec_next(x, pc, a, b) % 4 != 0 ? 6'b1_00000 : 6'd0;
+            7'b1100011: return taken(x[14:12], a, b) && (pc + imm_b(x)) % 4 != 0 ? 6'b1_00000 : 6'd0;
+            default:    return 6'd0;
+        endcase
+    endfunction
+    function automatic logic [31:0] spec_mis_tval(input logic [31:0] x, input logic [31:0] pc,
+                                                  input logic [31:0] a, input logic [31:0] b);
+        case (x[6:0])
+            7'b0000011: return a + imm_i(x);
+            7'b0100011: return a + imm_s(x);
+            default:    return spec_next(x, pc, a, b);
+        endcase
+    endfunction
+
     // ---- the RVFI record, collected stage by stage ----------------------------------------
-    // ID -> EX: ID/EX loads every cycle (en = 1), so this follows it exactly
+    // Every stage holds while stall is high, and so does each step of the record. A record
+    // moves on only when its stage does.
+    // ID -> EX: follows ID/EX's enable (a flush clears valid, which this doesn't need)
     logic [31:0] ex_insn;
-    always @(posedge clk) ex_insn <= dut.id_instr;
+    always @(posedge clk) if (dut.id_ex_en) ex_insn <= dut.id_instr;
 
     // EX -> MEM: operands as used (after forwarding), and the next pc as EX decided it
     // a trap leaves a bubble behind it: the record carries it on, marked, with where the
@@ -201,7 +236,7 @@ module rv32i_isa_formal #(
     logic        mem_trap = 1'b0, mem_irq;
     logic [3:0]  mem_cause;
     logic [2:0]  mem_mip;
-    always @(posedge clk) begin
+    always @(posedge clk) if (!stall) begin
         mem_insn  <= ex_insn;
         mem_pc    <= dut.id_ex_q.pc;
         mem_rs1   <= dut.op_a;
@@ -218,7 +253,7 @@ module rv32i_isa_formal #(
     logic        wb_mwe, wb_mre, wb_trap = 1'b0, wb_irq;
     logic [3:0]  wb_cause;
     logic [2:0]  wb_mf3, wb_mip;
-    always @(posedge clk) begin
+    always @(posedge clk) if (!stall) begin
         wb_trap   <= rst_n && mem_trap;
         wb_irq    <= mem_irq;
         wb_cause  <= mem_cause;
@@ -235,11 +270,12 @@ module rv32i_isa_formal #(
         wb_mf3    <= funct3;
     end
 
-    // retirement: the instruction in WB this cycle
-    logic        rvfi_valid, rd_we;
+    // retirement: the instruction leaving WB this cycle (it waits while stall is high)
+    logic        rvfi_valid, rd_we, wb_trap_v;
     logic [4:0]  rd;
     logic [31:0] rd_wdata;
-    assign rvfi_valid = rst_n && dut.mem_wb_q.valid;
+    assign rvfi_valid = rst_n && dut.mem_wb_q.valid && !stall;
+    assign wb_trap_v  = wb_trap && !stall;
     assign rd_we      = dut.mem_wb_q.RegWrite;
     assign rd         = dut.mem_wb_q.rd;
     assign rd_wdata   = dut.wb_data;
@@ -251,11 +287,17 @@ module rv32i_isa_formal #(
     // ---- assumptions: the instruction stream --------------------------------------------
     always @(*) begin
         if (!TRAPS && rst_n && dut.if_id_q.valid) assume(legal(dut.id_instr));
-        // the instruction in EX goes somewhere 4-byte aligned (no misaligned-fetch trap).
-        // Stated on the *spec's* next pc, not the pipeline's: assuming the pipeline's own
-        // target is aligned would hide a pipeline that computes it wrong (a JALR that forgets
-        // to clear bit 0 was missed exactly that way, see mutate.py)
-        if (rst_n && dut.id_ex_q.valid) assume(spec_next(ex_insn, dut.id_ex_q.pc, dut.op_a, dut.op_b) % 4 == 0);
+        // without TRAPS nothing is misaligned: jumps and branches go somewhere 4-byte aligned,
+        // loads and stores are naturally aligned. Stated on the *spec's* values, not the
+        // pipeline's: assuming the pipeline's own target is aligned would hide a pipeline that
+        // computes it wrong (a JALR that forgets to clear bit 0 was missed exactly that way,
+        // see mutate.py). With TRAPS, anything goes and the trap check takes it
+        if (!TRAPS && rst_n && dut.id_ex_q.valid) begin
+            assume(spec_next(ex_insn, dut.id_ex_q.pc, dut.op_a, dut.op_b) % 4 == 0);
+            assume(spec_mis(ex_insn, dut.id_ex_q.pc, dut.op_a, dut.op_b) == 6'd0);
+        end
+        // the bus can only make the pipeline wait while it is doing something for it
+        if (!(dmem_re || dmem_we || wb_mre || wb_mwe)) assume(!stall_in);
     end
 
     // ---- insn: each retired instruction against the spec -----------------------------------
@@ -317,16 +359,17 @@ module rv32i_isa_formal #(
         if (!rst_n) begin
             seen      <= 1'b0;
             expect_pc <= 32'd0;                      // reset vector
-        end else if (rvfi_valid || wb_trap) begin
+        end else if (rvfi_valid || wb_trap_v) begin
             seen      <= 1'b1;
             expect_pc <= wb_next;
         end
     end
-    always @(*) if ((CHK_PC || CHK_TRAP) && (rvfi_valid || wb_trap)) pc_cont: assert(wb_pc == expect_pc);
+    always @(*) if ((CHK_PC || CHK_TRAP) && (rvfi_valid || wb_trap_v)) pc_cont: assert(wb_pc == expect_pc);
 
-    // ---- live: something retires at least every LIVE cycles ---------------------------------
+    // ---- live: something retires at least every LIVE cycles the bus lets it -----------------
     logic [3:0] idle;
-    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : (idle == 4'hf ? idle : idle + 4'd1);
+    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : stall ? idle :
+                                  (idle == 4'hf ? idle : idle + 4'd1);
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
 
@@ -367,7 +410,7 @@ module rv32i_isa_formal #(
         if (!rst_n) begin
             sh_mie_bit <= 1'b0; sh_mpie <= 1'b0; sh_mie <= 3'd0;
             sh_mtvec <= 32'd0; sh_mepc <= 32'd0; sh_mscratch <= 32'd0;
-        end else if (wb_trap) begin
+        end else if (wb_trap_v) begin
             sh_mepc    <= wb_pc;
             sh_mpie    <= sh_mie_bit;
             sh_mie_bit <= 1'b0;
@@ -395,30 +438,38 @@ module rv32i_isa_formal #(
     logic [31:0] exp_vec;
     assign exp_vec = {sh_mtvec[31:2], 2'b00} + ((wb_irq && sh_mtvec[0]) ? {26'd0, wb_cause, 2'b00} : 32'd0);
 
+    logic [5:0]  wb_mis;
+    logic [31:0] wb_mis_tval;
+    assign wb_mis      = spec_mis(wb_insn, wb_pc, wb_rs1, wb_rs2);
+    assign wb_mis_tval = spec_mis_tval(wb_insn, wb_pc, wb_rs1, wb_rs2);
+
     always @(*) begin
         if (CHK_TRAP && rvfi_valid) begin
             trap_no_illegal: assert(wb_legal && !wb_ecall && !wb_ebreak);
+            no_misaligned:   assert(wb_mis == 6'd0);
             irq_not_missed:  assert(due == 3'd0);
             if (wb_mret) mret_next: assert(wb_next == sh_mepc);
             if (wb_is_csr && shadowed && wb_insn[11:7] != 5'd0) csr_read: assert(rd_we && rd_wdata == csr_old);
         end
-        if (CHK_TRAP && wb_trap) begin
+        if (CHK_TRAP && wb_trap_v) begin
             trap_vector: assert(wb_next == exp_vec);
             trap_mepc:   assert(dut.u_csr.mepc == wb_pc[31:2]);
             trap_cause:  assert(dut.u_csr.mcause_irq == wb_irq && dut.u_csr.mcause_code == wb_cause);
             if (wb_irq) begin
                 irq_enabled: assert(due != 3'd0 && wb_cause == exp_irq);
             end else begin
-                exc_due:     assert(!wb_legal || wb_ecall || wb_ebreak);
-                exc_cause:   assert(wb_cause == (!wb_legal ? 4'd2 : wb_ebreak ? 4'd3 : 4'd11));
+                exc_due:     assert(!wb_legal || wb_ecall || wb_ebreak || wb_mis[5]);
+                exc_cause:   assert(wb_cause == (!wb_legal ? 4'd2 : wb_ebreak ? 4'd3 : wb_ecall ? 4'd11 : wb_mis[3:0]));
                 exc_tval:    assert(dut.u_csr.mtval == (!wb_legal ? (wb_insn[1:0] == 2'b11 ? wb_insn : {16'd0, wb_insn[15:0]})
-                                                  : wb_ebreak ? wb_pc : 32'd0));
+                                                  : wb_ebreak ? wb_pc : wb_ecall ? 32'd0 : wb_mis_tval));
                 exc_no_irq:  assert(due == 3'd0);    // an interrupt due would have won
             end
         end
     end
 
     // ---- cover: the interesting hazards actually happen -------------------------------------
+    logic stall_q = 1'b0, stall_qq = 1'b0;
+    always @(posedge clk) begin stall_q <= stall; stall_qq <= stall_q; end
     always @(*) begin
         c_fwd_mem:  cover(rst_n && dut.id_ex_q.valid && dut.fwd_a == 2'b01);
         c_fwd_wb:   cover(rst_n && dut.id_ex_q.valid && dut.fwd_b == 2'b10);
@@ -434,6 +485,17 @@ module rv32i_isa_formal #(
             c_mret:       cover(rvfi_valid && wb_mret && sh_mpie);
             c_csr_fwd:    cover(rst_n && dut.id_ex_q.valid && dut.id_ex_q.Csr && dut.fwd_a == 2'b01);
             c_irq_branch: cover(rst_n && dut.irq_take && dut.redirect_taken);
+            c_mis_load:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd4);
+            c_mis_store:  cover(wb_trap_v && !wb_irq && wb_cause == 4'd6);
+            c_mis_jalr:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd0 && wb_insn[6:0] == 7'b1100111);
+            c_mis_branch: cover(wb_trap_v && !wb_irq && wb_cause == 4'd0 && wb_insn[6:0] == 7'b1100011);
+            c_mis_br_nt:  cover(rvfi_valid && wb_insn[6:0] == 7'b1100011 && (wb_pc + imm_b(wb_insn)) % 4 != 0);
+        end
+        if (STALLS) begin                    // a bus wait of 2+ cycles, and what it holds
+            c_stall_ld:   cover(rvfi_valid && wb_insn[6:0] == 7'b0000011 && stall_q && stall_qq);
+            c_stall_fwd:  cover(rst_n && !stall && stall_q && dut.id_ex_q.valid && dut.fwd_a == 2'b10);
+            if (TRAPS)
+                c_irq_stall: cover(rst_n && dut.irq_take && stall_q);
         end
     end
 endmodule

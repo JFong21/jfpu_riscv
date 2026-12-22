@@ -2,6 +2,9 @@
 # Tasks are <check>_<config>: check = alu, ctrl, mem, reg, pc (see rv32i_isa_formal.sv);
 # config iXdY = IMEM_SYNC=X, DMEM_SYNC=Y, the four memory configurations.
 #   cover   every kind of hazard the checks are meant to exercise is reachable
+# stall_* tasks (STALLS=1) let the bus hold the pipeline for any number of cycles whenever MEM
+# has a load or store (rv32i_dbus' mem_stall); the same checks must hold. They run the two
+# extreme memory configurations at a lower depth (a wait spends cycles without retiring).
 [tasks]
 alu_i0d0 bmc alu i0d0
 alu_i0d1 bmc alu i0d1
@@ -31,8 +34,17 @@ regtrap_i0d0 bmc reg regtrap abc i0d0
 regtrap_i0d1 bmc reg regtrap abc i0d1
 regtrap_i1d0 bmc reg regtrap abc i1d0
 regtrap_i1d1 bmc reg regtrap abc i1d1
+stall_mem_i0d0 bmc mem stall i0d0
+stall_mem_i1d1 bmc mem stall i1d1
+stall_pc_i0d0 bmc pc stall i0d0
+stall_pc_i1d1 bmc pc stall i1d1
+stall_reg_i0d0 bmc reg abc stall i0d0
+stall_reg_i1d1 bmc reg abc stall i1d1
+stall_trap_i0d0 bmc trap abc stall i0d0
+stall_trap_i1d1 bmc trap abc stall i1d1
 cover cover
 covertrap ctrap
+coverstall ctrap
 
 [options]
 bmc: mode bmc
@@ -46,6 +58,7 @@ cover: depth 16
 ctrap: mode cover
 ctrap: depth 16
 trap: depth 16
+stall: depth 12
 
 [engines]
 # The register checks are slow word-level problems for an SMT solver (an hour or more at
@@ -88,6 +101,15 @@ regtrap_i0d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv3
 regtrap_i1d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
 regtrap_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
 covertrap: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G TRAPS=1
+stall_mem_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=1 -G CHK_REG=0 -G CHK_PC=0 -G STALLS=1
+stall_mem_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=1 -G CHK_REG=0 -G CHK_PC=0 -G STALLS=1
+stall_pc_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G STALLS=1
+stall_pc_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G STALLS=1
+stall_reg_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G STALLS=1
+stall_reg_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G STALLS=1
+stall_trap_i0d0: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1 -G STALLS=1
+stall_trap_i1d1: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1 -G STALLS=1
+coverstall: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G TRAPS=1 -G STALLS=1
 cover: read_slang -j 1 -D FORMAL -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1
 prep -top rv32i_isa_formal
 

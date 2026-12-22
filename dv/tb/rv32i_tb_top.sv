@@ -12,6 +12,8 @@
 //            scoreboard's clock for when each instruction read its CSRs and saw the
 //            interrupt lines
 //   tr_mtip, tr_msip, tr_mtime  the core's timer, checked every cycle against a model
+//   tr_stall  a bus wait froze the pipeline this cycle: nothing above moves, so each of
+//            them is gated by it, and the monitor counts the frozen cycles for the timer reads
 //
 // Memories are loaded through the backdoor: u_core.u_instr_mem.u_base_mem.mem and
 // u_core.dm.u_base_mem.mem are marked verilator public.
@@ -52,9 +54,10 @@ module rv32i_tb_top #(
     output logic        tr_mtip,
     output logic        tr_msip,
     output logic [63:0] tr_mtime,
+    output logic        tr_stall,
 
     // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
-    output logic [63:0] cov_ev
+    output logic [127:0] cov_ev
 );
 
     rv32i_core #(
@@ -77,11 +80,13 @@ module rv32i_tb_top #(
         .irq_ext_i  (irq_ext_i)
     );
 
-    assign tr_ret       = u_core.dp.mem_wb_q.valid;
-    assign tr_rf_we     = u_core.dp.mem_wb_q.RegWrite && (u_core.dp.mem_wb_q.rd != 5'd0);
+    wire   stall        = u_core.mem_stall;
+    assign tr_stall     = stall;
+    assign tr_ret       = u_core.dp.mem_wb_q.valid && !stall;
+    assign tr_rf_we     = u_core.dp.mem_wb_q.RegWrite && (u_core.dp.mem_wb_q.rd != 5'd0) && !stall;
     assign tr_rf_rd     = u_core.dp.mem_wb_q.rd;
     assign tr_rf_data   = u_core.dp.wb_data;
-    assign tr_st_we     = u_core.dp.ex_mem_q.MemWrite;
+    assign tr_st_we     = u_core.dp.ex_mem_q.MemWrite && !stall;
     assign tr_st_addr   = u_core.dp.ex_mem_q.ex_result;
     assign tr_st_data   = u_core.dp.ex_mem_q.store_data;
     assign tr_st_funct3 = u_core.dp.ex_mem_q.funct3;
@@ -133,9 +138,10 @@ module rv32i_tb_top #(
                           u_core.dp.uses_rs1 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs1;
     wire        hz_m2   = DMEM_SYNC && u_core.dp.ex_mem_q.MemRead && u_core.dp.ex_mem_q.rd != 0 &&
                           u_core.dp.uses_rs2 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs2;
+    // a load-use stall that holds for two cycles of its own; a bus freeze doesn't count
     logic       lu_q;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) lu_q <= 1'b0; else lu_q <= lu;
+        if (!rst_n) lu_q <= 1'b0; else if (!stall) lu_q <= lu;
 
     // traps, see fcov.PIPE_EVENTS
     wire        irq     = u_core.dp.irq_take;
@@ -151,8 +157,55 @@ module rv32i_tb_top #(
         else if (u_core.dp.mret_take)   mret_q <= 1'b1;
         else if (ex_v)                  mret_q <= 1'b0;
 
+    // misaligned exceptions and bus waits
+    wire        ls_mis   = ex_v && u_core.dp.ls_mis;
+    wire        mis_any  = ls_mis || (ex_v && u_core.dp.jmp_mis) || (ex_br && u_core.dp.br_mis && redir);
+    wire        wb_wait  = u_core.u_dbus.wb_wait;
+    wire        mem_wait = u_core.u_dbus.mem_wait;
+    wire        w_valid  = u_core.dp.mem_wb_q.valid;
+    wire        w_ld     = w_valid && u_core.dp.mem_wb_q.WBSel == 2'b01;
+    wire        m_v      = u_core.dp.ex_mem_q.valid;
+    wire        m_tmr    = m_v && u_core.u_dbus.is_tmr && (u_core.dp.dmem_re || u_core.dp.dmem_we);
+    wire        m_ram_st = m_v && u_core.ram_we;
+    logic [1:0] wait_run;               // consecutive wb_wait cycles, saturating at 3
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)       wait_run <= 2'd0;
+        else if (wb_wait) wait_run <= (wait_run == 2'd3) ? 2'd3 : wait_run + 2'd1;
+        else              wait_run <= 2'd0;
+
+    wire [51:0] ev_pipe;
     assign cov_ev = {
-        12'd0,
+        52'd0,
+        // a request while the one before still waits for its ack: must never happen
+        wb_stb_o && u_core.u_dbus.io_out && !wb_ack_i,               // wait:stb_while_waiting
+        wb_stall_i && !wb_stb_o,                                     // wait:stall_i_idle
+        wb_stb_o && wb_ack_i,                                        // wait:stb_on_ack
+        wb_wait && wait_run == 2'd3,                                 // wait:ack_long
+        wb_wait && !u_core.u_dbus.io_read,                           // wait:store
+        wb_wait && u_core.u_dbus.io_read,                            // wait:load
+        mem_wait && wb_ack_i && u_core.u_dbus.io_read,               // wait:held_io
+        mem_wait && w_ld && !u_core.u_dbus.io_read && !u_core.u_dbus.tmr_read, // wait:held_ram
+        mem_wait && w_ld && u_core.u_dbus.tmr_read,                  // wait:held_timer
+        wb_wait && m_ram_st,                                         // wait:ram_store_in_mem
+        wb_wait && m_tmr,                                            // wait:timer_in_mem
+        stall && ex_v && u_core.dp.id_ex_q.Csr,                      // wait:csr_in_ex
+        stall && ex_v && (u_core.dp.exc_early || u_core.dp.br_mis && redir), // wait:exc_in_ex
+        stall && ex_v && u_core.dp.irq_pending,                      // wait:irq_due
+        stall && redir,                                              // wait:redirect
+        stall && lu,                                                 // wait:load_use
+        mem_wait && wb_wait,                                         // wait:both (illegal)
+        mem_wait,                                                    // wait:stall_i
+        wb_wait,                                                     // wait:ack
+        !stall && irq && mis_any,                                    // trap:irq_beats_misalign
+        !stall && exc && u_core.dp.br_mis && redir && fa != 2'b00,  // trap:misalign_br_fwd
+        !stall && exc && ls_mis && fa != 2'b00,                      // trap:misalign_base_fwd
+        !stall && exc && ls_mis && u_core.dp.id_ex_q.MemWrite && m_v && u_core.dp.ex_mem_q.MemWrite, // trap:misalign_store_behind_store
+        !stall && ex_br && u_core.dp.br_mis && !redir,               // trap:misalign_br_not_taken
+        ev_pipe
+    };
+
+    // the events from before wait states: what the pipeline did in a cycle it moved
+    assign ev_pipe = stall ? 52'd0 : {
         u_core.dp.id_ex_q.Trap && !ex_v,                             // trap:squashed_exc
         irq && mret_q,                                               // trap:irq_after_mret
         irq && mip3[2] && mie3[2] && (mip3[0] && mie3[0]),           // trap:prio_ext_over_soft

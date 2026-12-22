@@ -1,5 +1,5 @@
-// this boundary never stalls or flushes, so all there is to check is that it
-// advances every edge and clears on reset
+// this boundary never flushes, so all there is to check is that it advances on every edge
+// with en, holds without it (rv32i_dbus freezing the pipeline), and clears on reset
 
 #include <cstdio>
 #include <verilated.h>
@@ -50,12 +50,32 @@ int main(int argc, char** argv) {
     check(q_is_zero(dut), "reset clears the payload");
 
     dut->rst_n = 1;
+    dut->en = 1;
+    Pay last;
     for (int i = 0; i < 16; i++) {
         Pay r;
         r.randomize(rng);
         r.store(dut->d);
         tick(dut, tfp);
         check(r.matches(dut->q), "payload advances one stage per edge");
+        last = r;
+    }
+    // en low: q holds whatever d does, for as long as it lasts
+    dut->en = 0;
+    for (int i = 0; i < 8; i++) {
+        Pay r;
+        r.randomize(rng);
+        r.store(dut->d);
+        tick(dut, tfp);
+        check(last.matches(dut->q), "payload holds while en is low");
+    }
+    dut->en = 1;
+    {
+        Pay r;
+        r.randomize(rng);
+        r.store(dut->d);
+        tick(dut, tfp);
+        check(r.matches(dut->q), "payload advances again once en is back");
     }
 
     dut->rst_n = 0;

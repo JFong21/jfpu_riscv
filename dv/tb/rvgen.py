@@ -31,9 +31,12 @@ The menu leans on targeted items as well as plain random ones:
     illegal()     a word the core must trap on; ecall/ebreak trap too
     mret_to()     mret to a label, with MPIE whatever it is
     timer()       reads mtime, arms mtimecmp a few ticks ahead, or raises msip
+    misalign()    a load/store at an address its size doesn't divide (RAM, IO or the timer),
+                  or a jal/jalr/branch to a target with bit 1 set: each one must trap
 
 Traps: every program starts with a handler (and, for one in two, a vector table with
-mtvec in vectored mode). The handler steps mepc over an exception, or acknowledges every
+mtvec in vectored mode). The handler steps mepc over an exception (a misaligned jump or
+branch included: the code after it runs instead), or acknowledges every
 interrupt source (the testbench's line at IO register 15, msip, and mtimecmp) for an
 interrupt. It saves x28 in mscratch and x29 at 0xF80 and gives both back, so random code
 around it never sees it.
@@ -152,9 +155,8 @@ class Gen:
             i = self.r.randrange(2)          # pool full: fall back to a data pointer
         return LIT_BASE - DATA_BASE + 4 * i
 
-    def daddr(self, size=4, misalign=0.25):
-        """A data-window offset; sometimes not naturally aligned, which the core defines as
-        dropping the low address bits, same as the ISS."""
+    def daddr(self, size=4, misalign=0.06):
+        """A data-window offset; now and then not naturally aligned, which traps."""
         off = self.r.randrange(0, DATA_BYTES - 4, size)
         if size > 1 and self.r.random() < misalign:
             off += self.r.randrange(1, 4)
@@ -423,8 +425,11 @@ class Gen:
         lbl = self.new_label()
         t = self.reg()
         k = self.r.random()
-        if k < 0.25:
+        if k < 0.2:
             self.emit(f"la {t}, {lbl}+1")            # odd target: bit 0 is dropped
+            imm = 0
+        elif k < 0.25:
+            self.emit(f"la {t}, {lbl}+{self.r.choice([2, 3])}")   # bit 1 set: traps
             imm = 0
         elif k < 0.5:
             self.emit(f"la {t}, {lbl}+8")
@@ -470,8 +475,8 @@ class Gen:
 
     def io_off(self, size):
         off = self.r.randrange(0, 64, size)
-        if size > 1 and self.r.random() < 0.5:
-            off = (off & ~3) | self.r.randrange(1, 4)     # not naturally aligned
+        if size > 1 and self.r.random() < 0.12:
+            off = (off & ~3) | self.r.randrange(1, 4)     # not naturally aligned: traps
         return off
 
     def mmio(self):
@@ -513,6 +518,111 @@ class Gen:
                 self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
                 op, size = self.r.choice(STORES)
                 self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
+
+    def bus_mix(self):
+        """A Wishbone access right next to a RAM or timer access, so a bus wait freezes the
+        pipeline with the other one in MEM (a RAM store, a timer read or write) or in WB (a
+        RAM or timer load whose data has to be held). Also a CSR write in EX behind the bus
+        access: mcycle and mtime are the two whose writes aren't idempotent, so a write
+        repeated while frozen would show."""
+        t = self.reg()
+        k = self.r.random()
+        other = self.r.choice(["ram_ld", "ram_st", "tmr_ld", "tmr_st", "mtime", "mcycle"])
+        if other == "mtime":
+            self.emit(f"li {t}, {TIMER + 0xBFF8:#x}")
+            acc = f"sw {self.r.choice(['x0', 'x30'])}, 0({t})"
+        elif other == "mcycle":
+            acc = f"csrw {self.r.choice(['mcycle', 'mcycleh'])}, {self.r.choice(['x0', 'x30', t])}"
+            self.emit(f"li {t}, {self.r.getrandbits(12)}")
+        elif other.startswith("tmr"):
+            off = self.r.choice([0xBFF8, 0xBFFC, 0x4000, 0x4004, 0])
+            self.emit(f"li {t}, {TIMER + off:#x}")
+            if other == "tmr_ld":
+                acc = f"lw {self.dst(avoid=(t,))}, 0({t})"
+            elif off == 0x4004:
+                acc = f"sw x31, 0({t})"                  # mtimecmp high: far out
+            elif off == 0x4000:
+                acc = f"sw x30, 0({t})"                  # low word with the high far out
+            elif off == 0:
+                acc = f"sw x0, 0({t})"                   # msip off
+            else:
+                acc = f"lw {self.dst(avoid=(t,))}, 0({t})"
+        elif other == "ram_ld":
+            op, size = self.r.choice(LOADS)
+            acc = f"{op} {self.dst(avoid=(t,))}, {self.daddr(size, 0)}(x30)"
+        else:
+            op, size = self.r.choice(STORES)
+            acc = f"{op} {self.src()}, {self.daddr(size, 0)}(x30)"
+        if self.r.random() < 0.5:
+            io = f"lw {self.dst(avoid=(t,))}, {self.r.randrange(0, 56, 4)}(x31)"
+        else:
+            io = f"sw {self.src()}, {self.r.randrange(0, 56, 4)}(x31)"
+        if k < 0.5 or other == "mcycle":
+            self.emit(io)
+            if other == "mcycle" and self.r.random() < 0.5:
+                self.alu(avoid=(t,))          # the write two behind: in EX while WB waits
+            self.emit(acc)
+        else:
+            self.emit(acc)
+            self.emit(io)
+        if other in ("mtime", "mcycle"):
+            self.emit(f"csrr {self.dst(avoid=(t,))}, {'time' if other == 'mtime' else 'mcycle'}")
+
+    def misalign(self):
+        """Something that takes a misaligned exception; the handler skips it."""
+        k = self.r.random()
+        if k < 0.45:
+            # a load or store at a bad offset, in RAM (base sometimes produced right before
+            # it, so the faulting address comes through a forward), IO, or the timer
+            op, size = self.r.choice([x for x in LOADS + STORES if x[1] > 1])
+            bad = self.r.choice([1, 3] if size == 2 else [1, 2, 3])
+            where = self.r.random()
+            if where < 0.6:
+                t = self.reg()
+                self.emit(f"addi {t}, x30, {self.r.randrange(0, DATA_BYTES - 8, 4)}")
+                if self.r.random() < 0.4:
+                    self.alu(avoid=(t,))
+                base, off = t, bad
+            elif where < 0.85:
+                base, off = "x31", self.r.randrange(0, 64, 4) + bad
+            else:
+                # a misaligned write to mtimecmp low = 0 would fire the timer at once
+                t = self.reg()
+                self.emit(f"li {t}, {TIMER + self.r.choice([0x4000, 0xBFF8, 0]):#x}")
+                base, off = t, bad
+            if op in ("sh", "sw"):
+                self.emit(f"{op} {self.r.choice(['x0', self.src(avoid=(base,))])}, {off}({base})")
+            else:
+                self.emit(f"{op} {self.dst()}, {off}({base})")
+            return
+        lbl = self.new_label()
+        d = self.r.choice([2, -2, 6])
+        if k < 0.6:
+            self.emit(f"jal {self.r.choice(['x0', 'x1', self.reg()])}, {lbl}{d:+d}")
+        elif k < 0.75:
+            t = self.reg()
+            self.emit(f"la {t}, {lbl}")
+            self.emit(f"jalr {self.r.choice(['x0', self.reg()])}, {self.r.choice([2, 3, -2, 6])}({t})")
+        else:
+            # taken or not, on random or forwarded operands; only a taken one traps
+            op = self.r.choice(BRANCH)
+            if self.r.random() < 0.3:
+                a = self.reg()
+                self.alu(rd=a)
+                self.emit(f"{op} {a}, {self.src()}, {lbl}{d:+d}")
+            elif self.r.random() < 0.5:
+                taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
+                         "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
+                self.emit(f"{op} {taken}, {lbl}{d:+d}")
+            else:
+                self.emit(f"{op} {self.src()}, {self.src()}, {lbl}{d:+d}")
+        # the shadow runs after the trap; the label (and the words around it) never are
+        # reached by the bad jump itself, so they are just more code
+        self.alu()
+        self.alu()
+        self.place(lbl)
+        self.alu()
+        self.alu()
 
     def system(self):
         self.emit(self.r.choice(["fence", "ecall", "ebreak", "fence rw, rw", "wfi"]))
@@ -860,7 +970,7 @@ class Gen:
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
                 (self.two_producers, 2), (self.x0_producer, 1),
                 (self.csr, 6), (self.illegal, 1), (self.mret_to, 1), (self.timer, 1),
-                (self.irq_poke, 1)]
+                (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2)]
         items, weights = zip(*menu)
         while len(self.lines) < self.length:
             self.r.choices(items, weights)[0]()

@@ -114,14 +114,14 @@ LUTs but is handy for comparison. Both are tested in the core's suite.
 | `clk` | in | 1 | single clock, everything is posedge |
 | `rst_n` | in | 1 | **asynchronous** assert, active low. Hold it until your clock is stable |
 | `wb_cyc_o` | out | 1 | high for the whole transfer, including the ack cycle |
-| `wb_stb_o` | out | 1 | one cycle per request |
+| `wb_stb_o` | out | 1 | one cycle per request, held while `wb_stall_i` is high |
 | `wb_we_o` | out | 1 | 1 = write |
 | `wb_adr_o` | out | 32 | byte address, low two bits always 0 |
 | `wb_dat_o` | out | 32 | write data, already shifted onto its lanes |
 | `wb_sel_o` | out | 4 | active byte lanes, for reads as well as writes |
-| `wb_ack_i` | in | 1 | must arrive the cycle after `stb` |
+| `wb_ack_i` | in | 1 | the cycle after the request is taken (free) or later (the core waits) |
 | `wb_dat_i` | in | 32 | read data, in lane position |
-| `wb_stall_i` | in | 1 | **ignored** — tie low |
+| `wb_stall_i` | in | 1 | can't take the request this cycle; tie low if never needed |
 
 ## 4. Memory map
 
@@ -137,7 +137,9 @@ data memory, **aliased into its depth** — the upper address bits are dropped. 
 `0x1_0000` lands on data memory word 0 with the default 4 KiB. Keep your data inside
 the mapped region, and keep MMIO outside it, which the `IO_BASE` default does.
 
-An unaligned `lw` returns the containing aligned word instead of faulting. An illegal
+A misaligned load or store (`lh`/`sh` at an odd address, `lw`/`sw` at one that isn't a
+multiple of 4) traps, and so does a jump or taken branch to a target with bit 1 set (see
+[interrupts.md](interrupts.md)); nothing of it reaches memory or the bus. An illegal
 instruction traps (see [interrupts.md](interrupts.md)), so an all-zero word does too:
 firmware that runs off the end of its code jumps to `mtvec`, which resets to 0.
 
@@ -147,19 +149,23 @@ turn it off with `TIMER_EN=0` to give the window back to the bus.
 
 ## 5. The bus contract
 
-A request is **one cycle of `stb`** with `cyc` high. The core issues it from the MEM
-stage and consumes the read data in WB, one cycle later.
+A request is `stb` with `cyc` high. The core issues it from the MEM stage and consumes
+the read data in WB. One access is in flight at a time.
 
-**Your slave must ack on the very next cycle.** There is no MEM-stage stall in the
-core yet, so:
+**An ack on the very next cycle costs nothing**: the access is in WB by then, and the
+pipeline never notices. That's what registers, GPIO and UART status/data registers do.
+A slower slave has two ways to make the core wait, both Wishbone B4 pipelined:
 
-- `wb_stall_i` is ignored. Tie it low.
-- A read whose ack doesn't arrive on time returns **0**, silently.
-- A write whose ack doesn't arrive is simply lost.
+- **`wb_stall_i`**: high while the slave can't take the request. `stb` (and the address,
+  data, `sel`) stay up until a cycle with `stall_i` low, which is when the request is taken.
+  `stall_i` is ignored while `stb` is low.
+- **A late ack**: ack any number of cycles after the request was taken. `cyc` stays high
+  until then, and no new `stb` goes out.
 
-That's fine for registers, GPIO, timers, and UART status/data registers. It is not
-enough for anything that needs wait states — a bridge to AXI, a slow external device,
-or memory behind the bus. Those need the stall, which isn't built yet.
+While it waits, the whole pipeline is frozen: each wait cycle costs exactly one cycle, and
+nothing else changes (docs/interrupts.md, "Bus wait states"). There is no timeout, so
+**ack every request**: a slave that never acks hangs the core. Drive `ack` and `stall_i`
+from flops if you can: they go straight to the pipeline enables.
 
 Back-to-back requests are normal: the core can issue a request every cycle, so a new
 `stb` often lands in the same cycle as the previous transfer's ack. `cyc` stays high
@@ -230,14 +236,15 @@ endmodule
 Rules worth repeating:
 
 - **Ack every request**, including ones to offsets you don't implement. An
-  unanswered read returns 0 and an unanswered write disappears, which looks like a
-  CPU bug when it isn't.
-- **Register both `ack` and `dat_o`** so they arrive one cycle after the request.
+  unanswered request hangs the core, which looks like a CPU bug when it isn't.
+- **Register both `ack` and `dat_o`** so they arrive together, one cycle after the
+  request at the earliest. A memory with two cycles of read latency just acks a cycle
+  later.
 - **Honour `sel` on writes**, or `sb`/`sh` will clobber the whole register.
 - Decode only as many address bits as you need. With one slave, `adr[7:0]` is plenty.
 
-More than one peripheral means an address decoder that muxes `dat_o`/`ack` back —
-still with the one-cycle rule.
+More than one peripheral means an address decoder that muxes `dat_o`/`ack` back (and ORs
+the `stall` of the selected slave, if any slave uses it).
 
 ## 7. Firmware
 
@@ -306,9 +313,9 @@ Things that bite:
 
 ## 9. What you don't get
 
-Only machine mode: no S/U modes, PMP, PLIC or misaligned-access traps. No caches or MMU. No branch prediction
-beyond "not taken" — a taken branch costs two flushed slots. No bus wait states. No
-debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
+Only machine mode: no S/U modes, PMP or PLIC. No hardware misaligned accesses (they trap).
+No caches or MMU. No branch prediction beyond "not taken" — a taken branch costs two flushed
+slots. One bus access in flight at a time, and no bus timeout or error. No debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
 
 ## 10. Checking your integration
 
@@ -317,7 +324,7 @@ read it back, compare, and drive an LED pattern only if it matched. That covers 
 write path, the read path, the decoder and the ack timing in one go.
 
 If nothing happens at all, in order: the `$readmemh` path, then whether your slave
-acks the cycle after `stb`, then whether reset was released after the clock was
+acks every request, then whether reset was released after the clock was
 stable.
 
 The core's own `make test` covers the pipeline, the memories and the bus master

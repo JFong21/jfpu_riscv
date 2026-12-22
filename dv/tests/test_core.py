@@ -3,8 +3,11 @@
     FirmwareTest  the repo's asm and C suite (tests/build/*.bin), now scoreboarded per instruction
     RandomTest    constrained-random programs from rvgen, RAND_COUNT of them from RAND_SEED
     ResetTest     resets a running program at chosen moments (Wishbone cycle open, stall,
-                  redirect), checks the core goes quiet and comes back clean, then runs a
+                  redirect, bus wait), checks the core goes quiet and comes back clean, then runs a
                   fresh program to completion against the ISS
+
+Every program runs against a Wishbone slave with its own wait-state profile (env.waits):
+a third with none, the rest with stall_i and late acks at random.
 
 Both write functional coverage to dv/build/coverage_<test>_<cfg>.json.
 """
@@ -14,6 +17,7 @@ import json
 import os
 import sys
 import random
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tb"))
@@ -24,7 +28,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, Timer
 from pyuvm import uvm_test, ConfigDB
 
-from env import RV32IEnv, Coverage
+from env import RV32IEnv, Coverage, waits
 from rvgen import build_image
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -78,7 +82,7 @@ class BaseTest(uvm_test):
             why.append(f"pc {int(u.dp.pc.value):#x} during reset")
         return why
 
-    async def reset_core(self, image, phase_ns=0, irq_rate=0.0, seed=0):
+    async def reset_core(self, image, phase_ns=0, irq_rate=0.0, seed=0, wait=None):
         d = cocotb.top
         if phase_ns:
             await Timer(phase_ns, units="ns")    # the reset is asynchronous: land it mid-cycle
@@ -86,7 +90,7 @@ class BaseTest(uvm_test):
         self.env.mon.active = False
         await FallingEdge(d.clk)
         self.load(image)
-        self.env.slave.reset(irq_rate, seed)
+        self.env.slave.reset(irq_rate, seed, wait or waits(seed))
         self.env.mon.restart()
         bad = []
         for _ in range(3):
@@ -180,8 +184,10 @@ class FirmwareTest(BaseTest):
         if only:
             bins = [b for b in bins if os.path.basename(b)[:-4] == only]
         for b in bins:
+            name = os.path.basename(b)[:-4]
             with open(b, "rb") as f:
-                await self.run_program(os.path.basename(b)[:-4], f.read())
+                # each program gets its own (fixed) wait-state profile
+                await self.run_program(name, f.read(), seed=zlib.crc32(name.encode()))
 
 
 @pyuvm.test()
@@ -203,8 +209,10 @@ class RandomTest(BaseTest):
 class ResetTest(BaseTest):
     tag = "reset"
     # during_wb_req: the stb cycle. during_wb_ack: the cycle after it, when cyc is held
-    # only by the dbus's io_pending flop waiting on the ack
-    TARGETS = ["mid_program", "during_wb_req", "during_wb_ack", "during_stall", "during_redirect"]
+    # only by the dbus's io_out flop waiting on the ack
+    # during_bus_wait: the pipeline frozen by a stall_i or a late ack
+    TARGETS = ["mid_program", "during_wb_req", "during_wb_ack", "during_stall", "during_redirect",
+               "during_bus_wait"]
 
     def condition(self, tgt):
         u = cocotb.top.u_core
@@ -216,6 +224,8 @@ class ResetTest(BaseTest):
             return int(u.dp.load_use.value) == 1
         if tgt == "during_redirect":
             return int(u.dp.redirect_taken.value) == 1
+        if tgt == "during_bus_wait":
+            return int(u.mem_stall.value) == 1
         return True
 
     async def run_all(self):
@@ -232,7 +242,7 @@ class ResetTest(BaseTest):
                 # program A runs unchecked until the reset lands in it
                 a = build_image(base + 2 * k, 400, work)
                 self.env.sb.iss = None
-                await self.reset_core(a)
+                await self.reset_core(a, wait="heavy")
                 d.rst_n.value = 1
                 await ClockCycles(d.clk, rng.randint(5, 300))
                 await FallingEdge(d.clk)
