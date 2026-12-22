@@ -6,6 +6,33 @@ Verilator 5.020, cocotb 1.9.2. "Before" is the testbench as it was at `ac740f8`:
 its firmware suite plus its 50 random programs per config, measured with the same
 instruments.
 
+## 2026-12-22: misaligned-access traps and bus wait states
+
+With misaligned traps and the MEM-stage stall in the RTL (docs/interrupts.md, "Bus wait
+states") the model has **1069 bins** (union of the four configs), and `make -C dv cov-regress`
+closes them all: 1069/1069, and line 79/79, branch 126/126, toggle 5824/5824 after 179 waived
+points (the old `rv32i_pkg.sv` waivers moved 3 lines down; no new waivers).
+
+- New bins: `misalign:*` (every load/store width at every bad offset in RAM, IO and the timer,
+  jal, jalr, each branch taken to a bad target), `trap:exc:misalign_*`, `reset:during_bus_wait`,
+  and 24 pipeline events read off the RTL: `pipe:wait:*` (a late ack, `stall_i`, both kinds,
+  long waits, a wait during a load-use stall / redirect / due interrupt / exception / CSR in EX,
+  a timer or RAM access in MEM while waiting, load data held in WB from RAM, IO and the timer,
+  the next request in the ack cycle) and `pipe:trap:misalign_*` (not-taken branch, store behind
+  a store, forwarded base, an interrupt beating a misaligned access).
+- The testbench slave picks a wait profile per seed (none, light, heavy: `stall_i` with
+  probability 0.2 or 0.5 a cycle, acks late with probability 0.3 or 0.7 by up to 3 or 8
+  cycles) and flags a second request while one waits for its ack.
+- Ten injected bugs (no WB hold, timer store or CSR write repeated while frozen, retire or
+  `stb` not gated, a misaligned check removed, not-taken branches trapping, mtval = pc, an
+  interrupt taken during a wait, the register file writing every frozen cycle): all but the
+  last fail. That one is harmless (the same value is rewritten, and nothing reads it before
+  the stall ends). The CSR and timer ones first passed and needed `rvgen.bus_mix()`.
+- Found in the generator, not the RTL: `mmio()` could load into its own base register and
+  then store through it, so 3 of 200 long-run seeds wrote into the code at address 0x34. The
+  core (separate instruction memory) kept going, the ISS (one memory) ran zeros. Fixed; 600
+  more seeds pass.
+
 ## 2026-12-22: traps, CSRs, interrupts, timer
 
 With the trap architecture in the RTL (docs/interrupts.md) the model grew to **1040 bins**

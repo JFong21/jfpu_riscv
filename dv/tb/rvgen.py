@@ -497,21 +497,21 @@ class Gen:
             self.emit(f"{op} {self.src()}, {off}({base})")
             if self.r.random() < 0.5:
                 lop, lsize = self.r.choice(LOADS)
-                self.emit(f"{lop} {self.dst()}, {off & ~3 | self.r.randrange(0, 4, lsize)}({base})")
+                self.emit(f"{lop} {self.dst(avoid=(base,))}, {off & ~3 | self.r.randrange(0, 4, lsize)}({base})")
         else:
             op, size = self.r.choice(LOADS)
-            r = self.reg()
+            r = self.reg(avoid=(base,))    # a load into the base would move the next access
             self.emit(f"{op} {r}, {self.io_off(size)}({base})")
             if self.r.random() < 0.5:
                 if self.r.random() < 0.5:
-                    self.alu(avoid=(r,))
-                self.emit(f"{self.r.choice(ALU_RR)} {self.dst()}, {r}, {self.src()}")
+                    self.alu(avoid=(r, base))
+                self.emit(f"{self.r.choice(ALU_RR)} {self.dst(avoid=(base,))}, {r}, {self.src()}")
             elif self.r.random() < 0.5:
                 op, size = self.r.choice(LOADS + STORES)
                 if (op, size) in STORES:
                     self.emit(f"{op} {self.src()}, {self.io_off(size)}({base})")
                 else:
-                    self.emit(f"{op} {self.dst()}, {self.io_off(size)}({base})")
+                    self.emit(f"{op} {self.dst(avoid=(base,))}, {self.io_off(size)}({base})")
             if self.r.random() < 0.3:
                 # two stores back to back on the bus
                 op, size = self.r.choice(STORES)
@@ -538,7 +538,8 @@ class Gen:
             off = self.r.choice([0xBFF8, 0xBFFC, 0x4000, 0x4004, 0])
             self.emit(f"li {t}, {TIMER + off:#x}")
             if other == "tmr_ld":
-                acc = f"lw {self.dst(avoid=(t,))}, 0({t})"
+                rd = self.reg(avoid=(t,))
+                acc = f"lw {rd}, 0({t})"
             elif off == 0x4004:
                 acc = f"sw x31, 0({t})"                  # mtimecmp high: far out
             elif off == 0x4000:
@@ -555,9 +556,14 @@ class Gen:
             acc = f"{op} {self.src()}, {self.daddr(size, 0)}(x30)"
         if self.r.random() < 0.5:
             io = f"lw {self.dst(avoid=(t,))}, {self.r.randrange(0, 56, 4)}(x31)"
+        elif other == "tmr_ld":
+            io = f"sw {self.src(avoid=(rd,))}, {self.r.randrange(0, 56, 4)}(x31)"   # no load-use bubble
         else:
             io = f"sw {self.src()}, {self.r.randrange(0, 56, 4)}(x31)"
-        if k < 0.5 or other == "mcycle":
+        if other == "tmr_ld" and k < 0.8:
+            self.emit(acc)                    # the timer load in WB while the IO access waits
+            self.emit(io)
+        elif k < 0.5 or other == "mcycle":
             self.emit(io)
             if other == "mcycle" and self.r.random() < 0.5:
                 self.alu(avoid=(t,))          # the write two behind: in EX while WB waits
