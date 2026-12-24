@@ -11,6 +11,8 @@
 #   make -C dv cov-report              just the reports, from what build/ already has
 #   make -C dv dbg-regress             DebugTest (a JTAG debugger halting, stepping and poking
 #                                      random programs) in all four configs, DEBUG=1 builds
+#   make -C dv cache-regress           the instruction and data caches (docs/caches.md): every test
+#                                      in four cache shapes, then DebugTest with caches
 #
 # A failing random seed can be replayed alone with RAND_SEED=<n> RAND_COUNT=1, and
 # the program it ran is in build/rand/rand_<n>.S. WAVES=1 dumps an FST.
@@ -97,6 +99,10 @@ cache-regress: fw
 		$(MAKE) --no-print-directory sim IMEM_SYNC=1 DMEM_SYNC=1 CACHE=1 ICACHE_SETS=$$1 DCACHE_SETS=$$2 DC_WB=$$3 || exit 1; \
 		$(call no_fail,i1d1_c$$1x$$2$${wt}); \
 	done
+	@# and the JTAG debugger (its memory accesses go through the data cache, a resume syncs the caches)
+	@$(MAKE) --no-print-directory sim IMEM_SYNC=1 DMEM_SYNC=1 CACHE=1 ICACHE_SETS=8 DCACHE_SETS=4 DC_WB=1 \
+		DEBUG=1 TESTCASE=DebugTest || exit 1; \
+	$(call no_fail,i1d1_c8x4wb_dbg)
 
 cov-regress: fw
 	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov

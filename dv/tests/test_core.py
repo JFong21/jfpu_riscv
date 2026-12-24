@@ -349,8 +349,11 @@ class DebugTest(BaseTest):
             if rng.random() < 0.3:
                 a = rng.randrange(0, 4096, 4)
                 got = await dbg.mem_read(a)
-                if got != int(dmem[a >> 2].value):
-                    self.dbg_err.append(f"{name}: sb read {a:#x} = {got:#x}, memory has {int(dmem[a >> 2].value):#x}")
+                # with caches the current word may be only in the data cache (write-back), so
+                # the RAM array is stale: compare with the ISS, which is up to the last store
+                want = self.env.sb.iss._word(a) if CACHED else int(dmem[a >> 2].value)
+                if got != want:
+                    self.dbg_err.append(f"{name}: sb read {a:#x} = {got:#x}, memory has {want:#x}")
                 if rng.random() < 0.5:
                     await dbg.mem_write(a, got ^ 0xFFFF, 1)
                     if await dbg.mem_read(a) != got ^ 0xFFFF:
