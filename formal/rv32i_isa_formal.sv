@@ -121,7 +121,7 @@ module rv32i_isa_formal #(
         // time, as often as it likes (the refetched one may miss again). The pipeline must
         // drop it and fetch it again, and retire the same stream. fence.i needs the whole
         // core (rv32i_core's cache sync), so it stays illegal here and dv checks it
-        .if_miss(ICACHE && miss_in), .if_fill_req(), .if_fill_addr(), .fence_mem()
+        .if_miss(ICACHE && miss_in), .if_fill_req(), .if_fill_addr(), .if_issue(), .fence_mem()
     );
 
     // ---- the spec -----------------------------------------------------------------------

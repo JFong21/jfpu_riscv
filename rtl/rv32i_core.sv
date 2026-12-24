@@ -133,7 +133,7 @@ module rv32i_core import rv32i_pkg::*; #(
     logic  [3:0]    imem_wr_be;
 
     // caches
-    logic        if_miss, if_fill_req, fence_mem, fence_wait;
+    logic        if_miss, if_fill_req, if_issue, fence_mem, fence_wait;
     logic [31:0] if_fill_addr;
     logic        dc_sync_req, dc_sync_done, ic_inv_req, ic_inv_done;
     logic        dc_valid, dc_ready, dc_we, dc_rvalid;
@@ -354,6 +354,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .if_miss        (if_miss     ),
         .if_fill_req    (if_fill_req ),
         .if_fill_addr   (if_fill_addr),
+        .if_issue       (if_issue    ),
         .fence_mem      (fence_mem   )
     );
 
@@ -388,7 +389,7 @@ module rv32i_core import rv32i_pkg::*; #(
             assign imem_rdata  = ic_sel_q ? ic_rdata : tcm_rdata;
             assign if_miss     = ic_sel_q && !ic_hit;
             // an instruction from the cached region moving on from ID
-            assign cache_ev[0] = ic_sel_q && dp.if_id_q.valid && !dp.id_kill && dp.id_ex_en;
+            assign cache_ev[0] = ic_sel_q && if_issue;
         end else begin : g_no_icache
             assign imem_rdata  = tcm_rdata;
             assign if_miss     = 1'b0;

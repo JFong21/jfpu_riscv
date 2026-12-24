@@ -77,7 +77,7 @@ TEST_BEGIN
         sw      t0, 0(a7)
         lw      t1, 0(a7)
         CHECK_REG(13, t1, t0)
-        CHECK(14, s3, 0)                // not due yet
+        CYCLE_CHECK(14, s3, 0)                // not due yet
         li      t5, 200
 1:      bnez    s3, 2f
         addi    t5, t5, -1
@@ -97,7 +97,7 @@ TEST_BEGIN
         lw      t1, 0(t2)
         addi    t1, t1, -1000
         sltiu   t1, t1, 4
-        CHECK(18, t1, 1)
+        CYCLE_CHECK(18, t1, 1)
         lw      t1, 4(t2)
         CHECK(19, t1, 0)
 

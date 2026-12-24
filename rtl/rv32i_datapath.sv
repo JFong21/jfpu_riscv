@@ -96,6 +96,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     input  logic         if_miss,
     output logic         if_fill_req,
     output logic [31:0]  if_fill_addr,
+    output logic         if_issue,          // the instruction in ID moves on to EX (not a miss)
     // fence.i (FENCEI): it is in MEM; rv32i_core holds mem_stall until the caches are in step
     output logic         fence_mem
 );
@@ -439,6 +440,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign id_kill      = ICACHE && (id_miss || refetch_q);
     assign if_fill_req  = id_miss && !refetch_q;
     assign if_fill_addr = if_id_q.pc;
+    assign if_issue     = if_id_q.valid && !id_kill && id_ex_en;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)

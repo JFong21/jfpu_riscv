@@ -124,14 +124,14 @@ TEST_BEGIN
         CHECK(30, t2, 1)
         csrw    mcycle, x0
         csrr    t0, mcycle
-        CHECK(31, t0, 0)
+        CYCLE_CHECK(31, t0, 0)
         li      t1, -1
         csrw    mcycle, t1
         csrw    mcycleh, x0             // a write replaces that cycle's count: no wrap yet
         nop                             // ...and this one carries into the high word
         csrr    t0, mcycleh
         csrr    t1, cycleh
-        CHECK(32, t0, 1)
+        CYCLE_CHECK(32, t0, 1)
         CHECK_REG(33, t0, t1)
 
         // time is mtime
@@ -140,7 +140,7 @@ TEST_BEGIN
         lw      t1, 0(t2)
         sub     t1, t1, t0
         sltiu   t1, t1, 8
-        CHECK(34, t1, 1)
+        CYCLE_CHECK(34, t1, 1)
         csrr    t0, timeh
         lw      t1, 4(t2)
         CHECK_REG(35, t0, t1)

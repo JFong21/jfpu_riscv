@@ -100,11 +100,20 @@ The SoC counts them in GPIO (`0x40..0x50`, any write there clears all five).
 - **dv** (`make -C dv cache-regress`): every directed test and 20 random programs per
   configuration, against the ISS, in four cache shapes (8x4 lines write-back, 8x4
   write-through, 64x32 write-back, 4x2 write-through), with a memory model that aliases its
-  1 KB so tiny caches thrash, and three latency profiles (none, light, heavy random
-  `m_ready` delay and read latency). Random programs also write code over themselves,
-  `fence.i`, and run the new code (`rvgen.py smc`). The `csr`, `irq` and `muldiv` programs
-  check exact cycle counts against a no-cache pipeline, so in cached configs only their
-  results against the ISS count.
+  4 KB (1024 words) like the ISS so tiny caches thrash, and three latency profiles (none,
+  light, heavy random `m_ready` delay and read latency). Random programs also write code over
+  themselves, `fence.i`, and run the new code (`rvgen.py smc`). A few checks in the `csr`,
+  `irq` and `muldiv` programs are on exact cycle counts, which a miss between two
+  instructions changes: they are `CYCLE_CHECK`s (tests/env/test.h), which skip themselves when
+  the testbench puts a non-zero word at `SLOW_FLAG` (0xFF4), as it does in cached configs.
+  Every other check in those programs still runs and must pass. The random interrupt rate is
+  a tenth of the uncached one: at ~50 cycles an instruction the handler would otherwise
+  outlast the gap between interrupts and the program would never get past it.
+- **DebugTest with caches**: the debugger's memory accesses go through the data cache, so its
+  system-bus reads are compared with the ISS's memory (the RAM behind a write-back cache is
+  stale). Before its single steps it sometimes rewrites the instruction at dpc (an ALU op
+  becomes `xori rd, rd, 1`, in the ISS's memory too) and puts the old one back after them, so
+  the resume's clean + invalidate is checked: the core must run what the debugger wrote.
 - **formal** (`ic_*` tasks, `ICACHE=1`): the solver decides when the instruction in ID
   missed, as often as it likes; the ALU, control, memory, register, pc, bus-wait and trap
   checks must all still hold. Four refetch mutants (`ic_*` in `formal/mutate.py`) are each
