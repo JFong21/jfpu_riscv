@@ -331,7 +331,9 @@ class DebugTest(BaseTest):
             # is ~800 clocks of JTAG, and the programs run only a few thousand cycles)
             if rng.random() < 0.3:
                 dpc = await dbg.reg_read(DPC)
-                if dpc & 3 or dpc >= 4096:
+                # a word address in the program: its code is below 0xC00 (rvgen), and far_jump
+                # runs some of it at an aliased high pc (the memories alias every 4 KB)
+                if dpc & 3 or (dpc & 0xFFF) >= 0xC00:
                     self.dbg_err.append(f"{name}: dpc {dpc:#x}")
                 await dbg.reg_write(DPC, dpc)
             if rng.random() < 0.4:
