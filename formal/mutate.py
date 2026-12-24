@@ -169,6 +169,20 @@ MUTANTS = {
     "btb_target_unsigned": ("rv32i_btb.sv",
         "assign target = pc + {{11{r_ent.off[18]}}, r_ent.off, 2'b00};",
         "assign target = pc + {11'd0, r_ent.off, 2'b00};", "pc_i0d0"),
+    # a replayed instruction must not act in any other way either. A replayed load reaching the
+    # bus matters on the SoC (an IO read can pop a FIFO): caught by mem_rd_valid
+    "bp_replay_regwrite": ("rv32i_datapath.sv",
+        "RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp,",
+        "RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use,", "regtrap_i0d0"),
+    "bp_replay_loads": ("rv32i_datapath.sv",
+        "MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp,",
+        "MemRead:    id_ex_q.MemRead  && !trap && !load_use,", "trap_i0d0"),
+    "bp_replay_csr": ("rv32i_datapath.sv",
+        ".csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !bp_rp),",
+        ".csr_en      (ex_go && id_ex_q.Csr && !irq_pending),", "trap_i0d0"),
+    "bp_replay_mret": ("rv32i_datapath.sv",
+        "assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !bp_rp;",
+        "assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending;", "trap_i0d0"),
 }
 
 

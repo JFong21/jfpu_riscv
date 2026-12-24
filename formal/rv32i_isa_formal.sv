@@ -16,8 +16,9 @@
 //   pc     each retired instruction's pc is the previous one's next pc: no instruction
 //          was skipped, duplicated or retired from the wrong path after a branch
 //   live   an instruction retires at least every LIVE cycles: no deadlock
-//   mem    only retiring stores write memory: a wrong-path store killed by a branch, or a
-//          bubble, never reaches the data bus
+//   mem    only retiring stores write memory and only retiring loads read it: a wrong-path
+//          store or load killed by a branch, a trap or a replay, or a bubble, never reaches
+//          the data bus
 //
 // The solver feeds any instruction words it likes (every legal RV32I instruction, in any
 // order, with any register numbers) and any load data, so this covers every hazard and
@@ -361,8 +362,11 @@ module rv32i_isa_formal #(
         end
     end
 
-    // ---- mem: no store from a bubble or a killed instruction --------------------------------
+    // ---- mem: no store or load from a bubble or a killed instruction --------------------------------
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && dmem_we) mem_valid: assert(dut.ex_mem_q.valid);
+    // nor a load: a read can have side effects too (an IO register that pops a FIFO on read),
+    // so a killed or replayed load must not reach the bus either
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && dmem_re) mem_rd_valid: assert(dut.ex_mem_q.valid);
 
     // ---- reg: operands are what the register file holds, architecturally -------------------
     // One register is watched, chosen by the solver (a free constant: a flop that keeps its

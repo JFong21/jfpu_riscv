@@ -19,7 +19,7 @@ access MEM made. Then:
 | reg | `reg_` | rs1/rs2 values used equal what the last writer of that register wrote (catches forwarding and hazard bugs) |
 | pc | `pc_` | each retired pc is the previous one's next pc, from the reset vector |
 | live | `pc_` | an instruction retires at least every 7 cycles |
-| mem | `pc_`, `trap_` | only valid instructions drive a store onto the data bus |
+| mem | `pc_`, `trap_` | only valid instructions drive a store or a load onto the data bus (a load can have side effects: an IO register that pops a FIFO) |
 | trap | `trap_` | the trap architecture (docs/interrupts.md) against a shadow of the CSRs kept from the spec: no illegal/ecall/ebreak and no misaligned load, store, jump or taken branch retires, and each traps with the right mcause/mtval (address or target for a misaligned one); traps are precise (the killed instruction is the next on the path, mepc is its pc, the pc goes to mtvec or BASE+4*cause); an interrupt is taken only when enabled and pending and is the highest priority, and no instruction retires while one was due; mret goes to mepc; CSR reads return the shadow's value |
 | reg, with traps | `regtrap_` | the reg check with any instruction word and free interrupt lines: forwarding into and out of CSR instructions, and around traps |
 | M | all of the above | with `RV32I_MDU_ALTOPS` the M unit computes cheap stand-ins (`spec_mdu`: `mul` = a ^ k, `div` = (a - b) ^ 1, ...) and divides in 2 steps, so M instructions are in every task's instruction stream: their results, the operands the unit latched (what the record takes for them), forwarding in and out, flushes, interrupts waiting for them. `mdu_live`: an M instruction waits at most 5 cycles of its own; `mdu_hold`: nothing retires, traps or redirects meanwhile |
@@ -120,6 +120,10 @@ the two extreme memory configurations only.
 | a replayed store reaches memory | trap (`mem_valid`) |
 | a replay refetches the next instruction instead of itself | trap (`pc_cont`) |
 | predicted target adds the offset unsigned | pc (`pc_cont`) |
+| a replayed instruction writes its register | regtrap |
+| a replayed load reaches the bus | trap (`mem_rd_valid`) |
+| a replayed CSR instruction writes the CSR | trap |
+| a replayed `mret` returns | trap |
 
 The JALR mutant was first *missed*: the harness assumed the pipeline's own jump target was
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption

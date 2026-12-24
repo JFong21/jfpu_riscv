@@ -143,6 +143,14 @@ The two kinds of estimate disagree, and neither is Vivado:
   3,765 LUTs, against 3,975 now. So nextpnr's spread between two near-identical netlists is
   about 12% here, bigger than anything the predictor's logic adds. Guide 31 found nextpnr
   30-45% pessimistic and noisy; it is a placement check, not a number to sign off on.
+- The review checked this with 8 seeds each (1-8): main median 70.7 MHz (64.2-76.0), this
+  branch with `BTB_ENTRIES=0` (no table, no prediction flops, 3,714 LUTs) 65.0 MHz
+  (56.7-68.7), and the branch as is 62.7 MHz (57.5-67.3). So most of the drop appears with
+  the predictor compiled out; what the predictor itself adds is ~2 MHz, inside the seed
+  spread. On the nine critical paths looked at (seeds 1-3 of each build), wires are 11-16 ns
+  and logic 1.4-2.3 ns (10 LUT levels on all three builds): nextpnr is scattering a small
+  core over a big chip.
+  That still leaves "no Vivado run" as the open item, not "proven noise".
 
 If Vivado shows that forwarding -> compare -> trap -> CSR path failing at 100 MHz, that path
 was already the core's worst on main; the predictor doesn't lengthen it.
@@ -159,8 +167,13 @@ was already the core's worst on main; the predictor doesn't lengthen it.
   Six of them were first missed: they were on the pc tasks, which follow the pipeline's
   own redirects and stop at depth 12. A wrong redirect target only shows against the spec
   (`insn_next`, ctrl tasks), and a replay's damage only shows ~14 steps in, so those run on
-  the depth-16 trap tasks. A tenth candidate (a flush that keeps `bp_pt`) turned out to
+  the depth-16 trap tasks. Another candidate (a flush that keeps `bp_pt`) turned out to
   change nothing: the flushed slot also loses valid, Branch and Jump.
+  The review added four more: a replayed instruction that writes its register, loads, writes
+  a CSR or returns from `mret`. The load one first passed: the harness only checked that
+  stores come from valid instructions. A read can have a side effect on the SoC (an IO
+  register that pops a FIFO), so `mem_rd_valid` now checks loads the same way. All fourteen
+  are caught.
 - dv (`make -C dv cov-regress`): 18 `pipe:bp:*` bins. `bp:replay` and `bp:stale` are
   illegal there: with a real program they mean the table is broken.
 
