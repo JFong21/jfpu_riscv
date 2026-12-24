@@ -23,12 +23,22 @@
 // mem_stall (rv32i_dbus) freezes the whole pipeline for a cycle: every pipeline register
 // holds, EX commits nothing (no trap, CSR write, mret or retire), and WB doesn't write the
 // register file. Only the bus access that caused it moves on. See docs/interrupts.md
+//
+// debug (DEBUG, docs/debug.md): halting is taken in EX like an interrupt, but it neither traps
+// nor redirects: the instruction in EX is killed, its pc goes to dpc, and from then on EX runs
+// nothing (ex_v is low) while the older instructions in MEM and WB drain; then dbg_halted.
+// Fetch just carries on meanwhile and everything it brings in is dropped in EX. Resuming is a
+// redirect to dpc (trap_vector, while dbg_mode), the same as an mret. So the halt logic only
+// adds early (flop) terms to the commit decisions, and nothing to the redirect select. While
+// halted the debug module reads the register file through the rs2 port, writes it through
+// MEM/WB (which is empty), and reaches the CSRs through rv32i_csr's dbg_csr port
 
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
     parameter DMEM_SYNC = 0,    // only changes the hazard rules, see rv32i_hazard_unit LATE_LOAD
     parameter bit M_EXT = 1'b1,
-    parameter int BTB_ENTRIES = 32  // branch target buffer size; 0 builds no predictor
+    parameter int BTB_ENTRIES = 32, // branch target buffer size; 0 builds no predictor
+    parameter bit DEBUG = 1'b0      // halt/resume/step, register access, triggers (rv32i_dm)
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -50,7 +60,20 @@ module rv32i_datapath import rv32i_pkg::*; #(
     input  logic         irq_soft,
     input  logic         irq_timer,
     input  logic         irq_ext,
-    input  logic [63:0]  mtime
+    input  logic [63:0]  mtime,
+
+    // debug (DEBUG), from rv32i_dm. Everything here comes from its flops
+    input  logic         dbg_halt_req,      // level: halt at the next instruction to reach EX
+    input  logic         dbg_resume_req,    // pulse, while halted: resume at dpc (stepping if dcsr.step)
+    output logic         dbg_halted,        // halted, and everything older has finished
+    output logic         dbg_resume_ack,    // pulse: resumed
+    input  logic         dbg_reg_req,       // abstract register access, while halted; held until ack
+    input  logic         dbg_reg_wr,
+    input  logic [15:0]  dbg_reg_addr,      // regno: 0x0000-0x0fff CSRs, 0x1000-0x101f x0-x31
+    input  logic [31:0]  dbg_reg_wdata,
+    output logic         dbg_reg_ack,       // pulse: done (a write lands in the register file next edge)
+    output logic         dbg_reg_err,       // with ack: no such register, or read-only
+    output logic [31:0]  dbg_reg_rdata      // with ack, for a read
 );
 
     if_id_t  if_id_d,  if_id_q;
@@ -69,6 +92,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic        mdu_busy;                  // the M instruction in EX has no result yet
     logic [31:0] redirect_any_target;
     logic [31:0] wb_data;
+
+    // debug state (see the header and "debug" in EX)
+    logic        dbg_mode_q;                // from the halting instruction until the resume redirect
+    logic        dbg_halted_q;
+    logic        dbg_hold_rs2;              // the register file's rs2 port is the debugger's
+    logic        dcsr_step, dcsr_ebreakm;
+    logic [NTRIG-1:0]       trig_x, trig_st, trig_ld;
+    logic [NTRIG-1:0][31:0] trig_addr;
+    logic        ex_v;                      // EX holds an instruction that may run
+    logic             dbg_early, dbg_dtrig, dbg_take, ebreak_dbg, resume_take;
+    logic             resume_go_q, step_armed_q, step_done_q;
+    logic [NTRIG-1:0] dtrig_hit, dbg_hit;
+    logic [2:0]       dbg_cause;
 
     // IF stage
     logic [31:0] pc, pc_next, pc_plus_4;
@@ -229,7 +265,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .rst_n  (rst_n            ),
         .we     (mem_wb_q.RegWrite && !mem_stall),   // once, as WB leaves
         .rs1    (id_rs1           ),
-        .rs2    (id_rs2           ),
+        .rs2    (dbg_hold_rs2 ? dbg_reg_addr[4:0] : id_rs2),
         .rd     (mem_wb_q.rd      ),
         .wd     (wb_data          ),
         .rd1    (rd1              ),
@@ -259,6 +295,18 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign bp_ok   = (bp_isb && bp_bimm[20:2] == if_id_q.bp_off && !bp_bimm[1]) ||
                      (bp_isj && bp_jimm[20:2] == if_id_q.bp_off && !bp_jimm[1]);
 
+    // debug triggers (DEBUG): an execute trigger fires on its pc, before the instruction runs.
+    // A load/store trigger fires before the access, on its address rs1 + imm: tdata2 - imm is
+    // worked out here, so EX only has to compare it with rs1 (see "debug" in EX)
+    logic [NTRIG-1:0]       id_xhit;
+    logic [NTRIG-1:0][31:0] id_base;
+    always_comb begin
+        for (int i = 0; i < NTRIG; i++) begin
+            id_xhit[i] = DEBUG && trig_x[i] && if_id_q.pc == trig_addr[i];
+            id_base[i] = DEBUG ? trig_addr[i] - imm : 32'd0;
+        end
+    end
+
     assign id_ex_d = '{
         bp_hit:    if_id_q.bp_hit,
         // a flushed IF/ID decodes as a nop: bp_ok low, so at most bp_rp, and that is gated by valid
@@ -266,6 +314,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
         bp_rp:     if_id_q.bp_taken && !bp_ok,
         bp_ok:     bp_ok,
         bp_ctr:    if_id_q.bp_ctr,
+        dbg_xhit:  id_xhit,
+        dbg_base:  id_base,
         uses_rs1:  uses_rs1,
         uses_rs2:  uses_rs2,
         pc:        if_id_q.pc,
@@ -331,10 +381,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // the direct compare, for checking only (nothing reads it, so synthesis drops it). The
     // cocotb testbench (dv/tb/rv32i_tb_top.sv) stops on any cycle it disagrees with load_use,
     // and formal asserts they are equal (rv32i_isa_formal ld_flags)
-    assign load_use_ref = id_ex_q.valid && (ex_reads_mem || (DMEM_SYNC && ex_reads_wb));
+    assign load_use_ref = ex_v && (ex_reads_mem || (DMEM_SYNC && ex_reads_wb));
 
     rv32i_hazard_unit #(.LATE_LOAD(DMEM_SYNC)) u_hazard_unit (
-        .ex_valid        (id_ex_q.valid   ),
+        .ex_valid        (ex_v            ),
         .hit_mem         (hit_mem_q       ),
         .hit_wb          (hit_wb_q        ),
         .redirect_taken  (redirect_any    ),
@@ -359,7 +409,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .clk     (clk        ),
         .rst_n   (rst_n      ),
         .en      (id_ex_en   ),
-        .flush   (id_ex_flush),
+        .flush   (id_ex_flush || dbg_mq),   // while halted: bubbles, so EX stays quiet
         .d       (id_ex_d    ),
         .upd1    (upd1       ),
         .upd2    (upd2       ),
@@ -450,13 +500,16 @@ module rv32i_datapath import rv32i_pkg::*; #(
     //     branch already redirects, and br_mis (early) only switches that redirect's target
     //     to the trap vector. So the redirect itself gets no later; the late part only reaches
     //     the trap's CSR writes and the EX/MEM valid bit
-    logic        irq_pending, ex_v, ex_go, irq_take, exc_take, trap, mret_take, retire;
+    logic        irq_pending, ex_go, irq_take, exc_take, trap, mret_take, retire;
     logic        ls_mis, jmp_mis, br_mis, exc_early, early_take, br_mis_take;
     logic [1:0]  ea;
     logic [3:0]  irq_code, exc_code, trap_code;
     logic [31:0] trap_vector, mepc, trap_tval, exc_tval, csr_rdata;
 
-    assign ex_v  = id_ex_q.valid;
+    // after a halt EX runs nothing until the resume redirect has refilled it
+    logic dbg_mq;
+    assign dbg_mq = DEBUG && dbg_mode_q;
+    assign ex_v   = id_ex_q.valid && !dbg_mq;
     // nothing in EX commits while the pipeline is frozen, while an M instruction waits, or
     // while EX waits on a load (its operands aren't in yet)
     assign ex_go = ex_v && !mem_stall && !mdu_busy && !load_use;
@@ -479,7 +532,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign bp_pt          = id_ex_q.bp_pt;
     assign bp_rp          = id_ex_q.bp_rp;
     assign redirect_taken = bp_pt ? !bp_redirect : bp_redirect;
-    assign replay_take    = ex_go && bp_rp && !irq_pending;
+    assign replay_take    = ex_go && bp_rp && !irq_pending && !dbg_early;
 
     assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
     assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
@@ -489,12 +542,12 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign br_mis  = id_ex_q.Branch && redirect_target[1];
     assign exc_early = id_ex_q.Trap || ls_mis || jmp_mis;
 
-    assign irq_take    = ex_go && irq_pending;
-    assign early_take  = ex_go && !irq_pending && !bp_rp && exc_early;
-    assign br_mis_take = ex_go && !irq_pending && !bp_rp && br_mis && bp_redirect;
+    assign irq_take    = ex_go && irq_pending && !dbg_early;
+    assign early_take  = ex_go && !irq_pending && !dbg_early && !bp_rp && exc_early;
+    assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis && bp_redirect;
     assign exc_take    = early_take || br_mis_take;
     assign trap        = irq_take || exc_take;
-    assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !bp_rp;
+    assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !dbg_early && !bp_rp;
 
     assign exc_code  = id_ex_q.Trap             ? id_ex_q.TrapCause :
                        (jmp_mis || br_mis)      ? EXC_IMISALIGN     :
@@ -513,15 +566,94 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // a trap that isn't a misaligned branch, an mret, or a replay: known early, and it
     // redirects. A misaligned branch redirects through redirect_taken, to the trap vector
     // (never predicted, see bp_ok, so bp_pt is low for one and bp_redirect is redirect_taken)
-    assign sys_redirect        = irq_take || early_take || mret_take || replay_take;
+    // resume_take (debug): back to dpc, which is trap_vector while dbg_mode
+    assign sys_redirect        = irq_take || early_take || mret_take || replay_take || resume_take;
     assign sys_target          = mret_take ? mepc : trap_vector;
     assign redirect_any        = sys_redirect || bp_redirect;
-    assign redirect_any_target = (irq_take || early_take || mret_take) ? sys_target       :
+    assign redirect_any_target = (irq_take || early_take || mret_take || resume_take) ? sys_target :
                                  bp_rp                                 ? id_ex_q.pc       :
                                  br_mis                                ? sys_target       :
                                  bp_pt                                 ? id_ex_q.pc_plus_4 :
                                                                          redirect_target;
-    assign retire              = ex_go && !trap && !replay_take;
+    assign retire              = ex_go && !trap && !replay_take && !dbg_take;
+
+    // ---- debug (DEBUG, docs/debug.md)
+    // Debug entry kills the instruction in EX like a trap, but it neither traps nor redirects:
+    // dpc = its pc, and EX runs nothing more (ex_v) until resume. Priority (dcsr.cause): a
+    // trigger, then ebreak (with dcsr.ebreakm), then haltreq, then the end of a step. It beats
+    // an interrupt and every exception, so dbg_early, like irq_pending, is all flops.
+    //   - haltreq: the debug module's flop, held until the core is halted
+    //   - step: dcsr.step at resume arms it; the first instruction to retire or trap after
+    //     that sets step_done, and the next one to reach EX halts (dpc = where it would go)
+    //   - execute trigger: the pc compare is done in ID (id_xhit)
+    //   - load/store trigger (dtrig): rs1 == tdata2 - imm. The one late term: a 32-bit compare
+    //     right after the forwarding mux, about as deep as the branch compare. It is kept out
+    //     of the redirect (debug entry doesn't redirect) and only reaches what the branch
+    //     compare already reaches: the EX/MEM control bits, retire and the CSR writes. An
+    //     interrupt or a misaligned access wins over it; it fires again when that comes back
+
+    assign ebreak_dbg = id_ex_q.Trap && id_ex_q.TrapCause == EXC_EBREAK && dcsr_ebreakm;
+    assign dbg_early  = DEBUG && (dbg_halt_req || step_done_q || (|id_ex_q.dbg_xhit) || ebreak_dbg);
+    always_comb
+        for (int i = 0; i < NTRIG; i++)
+            dtrig_hit[i] = ((id_ex_q.MemRead && trig_ld[i]) || (id_ex_q.MemWrite && trig_st[i])) &&
+                           op_a == id_ex_q.dbg_base[i];
+    assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !irq_pending && !bp_rp;
+    assign dbg_take   = ex_go && (dbg_early || dbg_dtrig);
+    assign dbg_cause  = (|id_ex_q.dbg_xhit) ? DBG_TRIGGER :
+                        ebreak_dbg          ? DBG_EBREAK  :
+                        dbg_halt_req        ? DBG_HALTREQ :
+                        step_done_q         ? DBG_STEP    : DBG_TRIGGER;
+    assign dbg_hit    = dbg_early ? id_ex_q.dbg_xhit : dtrig_hit;
+
+    // while halted nothing in EX holds (ex_v is low), so only a debug bus access can stall
+    assign resume_take = DEBUG && resume_go_q && !mem_stall;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_mode_q   <= 1'b0;
+            dbg_halted_q <= 1'b0;
+            resume_go_q  <= 1'b0;
+            step_armed_q <= 1'b0;
+            step_done_q  <= 1'b0;
+        end else if (DEBUG) begin
+            if (dbg_take) begin
+                dbg_mode_q   <= 1'b1;
+                step_armed_q <= 1'b0;
+                step_done_q  <= 1'b0;
+            end
+            // halted once the older instructions are out of MEM and WB (a store's bus access
+            // included): from then on the register file and the CSRs are the debugger's
+            if (dbg_mode_q && !resume_go_q && !ex_mem_q.valid && !mem_wb_q.valid && !mem_stall)
+                dbg_halted_q <= 1'b1;
+            if (dbg_resume_req && dbg_halted_q)
+                resume_go_q  <= 1'b1;
+            if (resume_take) begin
+                resume_go_q  <= 1'b0;
+                dbg_mode_q   <= 1'b0;
+                dbg_halted_q <= 1'b0;
+                step_armed_q <= dcsr_step;
+            end
+            if (step_armed_q && (retire || trap)) begin
+                step_armed_q <= 1'b0;
+                step_done_q  <= 1'b1;
+            end
+        end
+    end
+
+    assign dbg_halted     = dbg_halted_q;
+    assign dbg_resume_ack = resume_take;
+    assign dbg_hold_rs2   = DEBUG && dbg_halted_q;
+
+    // abstract register access, only while halted (the debug module checks too)
+    logic dbg_go, dbg_is_gpr, dbg_is_csr, dbg_csr_err;
+    logic [31:0] dbg_csr_rdata;
+    assign dbg_is_gpr    = dbg_reg_addr[15:5] == 11'h080;        // 0x1000-0x101f
+    assign dbg_is_csr    = dbg_reg_addr[15:12] == 4'h0;
+    assign dbg_go        = DEBUG && dbg_reg_req && dbg_halted_q && !mem_stall;
+    assign dbg_reg_ack   = dbg_go;
+    assign dbg_reg_err   = !(dbg_is_gpr || (dbg_is_csr && !dbg_csr_err));
+    assign dbg_reg_rdata = dbg_is_gpr ? rd2 : dbg_csr_rdata;
 
     // the table update (rv32i_btb registers it): at retire, a branch or jal that hit with the
     // offset it was made with moves its counter; any other taken branch or jal is put in,
@@ -536,10 +668,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
                       redirect_taken  ? (id_ex_q.bp_ctr == 2'b11 ? 2'b11 : id_ex_q.bp_ctr + 2'b01) :
                                         (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
-    rv32i_csr #(.M_EXT(M_EXT)) u_csr (
+    rv32i_csr #(.M_EXT(M_EXT), .DEBUG(DEBUG)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
-        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !bp_rp),
+        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp),
         .csr_op      (id_ex_q.funct3            ),
         .csr_addr    (id_ex_q.imm[11:0]         ),
         .csr_zimm    (id_ex_q.rs1               ),
@@ -559,7 +691,23 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .irq_pending (irq_pending               ),
         .irq_code    (irq_code                  ),
         .trap_vector (trap_vector               ),
-        .mepc_o      (mepc                      )
+        .mepc_o      (mepc                      ),
+        .dbg_mode    (dbg_mode_q                ),
+        .dbg_enter   (dbg_take                  ),
+        .dbg_cause   (dbg_cause                 ),
+        .dbg_hit     (dbg_hit                   ),
+        .dbg_csr_go  (dbg_go && dbg_is_csr      ),
+        .dbg_csr_wr  (dbg_reg_wr                ),
+        .dbg_csr_addr(dbg_reg_addr[11:0]        ),
+        .dbg_csr_wdata(dbg_reg_wdata            ),
+        .dbg_csr_rdata(dbg_csr_rdata            ),
+        .dbg_csr_err (dbg_csr_err               ),
+        .dcsr_step   (dcsr_step                 ),
+        .dcsr_ebreakm(dcsr_ebreakm              ),
+        .trig_x      (trig_x                    ),
+        .trig_st     (trig_st                   ),
+        .trig_ld     (trig_ld                   ),
+        .trig_addr   (trig_addr                 )
     );
 
     // ---- M extension
@@ -571,7 +719,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             rv32i_mdu  u_mdu (
                 .clk      (clk                          ),
                 .rst_n    (rst_n                        ),
-                .req      (id_ex_q.valid && id_ex_q.Mdu ),
+                .req      (ex_v && id_ex_q.Mdu          ),
                 .hold     (mem_stall || load_use        ),   // operands not in yet
                 .advance  (id_ex_en || id_ex_flush      ),
                 .op       (id_ex_q.funct3               ),
@@ -601,7 +749,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     // store_data taps op_b, upstream of the ALUSrcB mux
     // a store sets ALUSrcB, so the ALU never sees rs2 at all
-    // a trap kills the instruction here: none of its effects go on to MEM. Neither does an
+    // a trap kills the instruction here: none of its effects go on to MEM. So does debug: the
+    // halting instruction (dbg_take), and while halted (dbg_mq) whatever fetch brought in behind
+    // it, which reaches EX valid but never runs (ex_v). Neither does an
     // M instruction still waiting for its result, or one waiting on a load: EX/MEM gets a
     // bubble each cycle until then
     assign ex_mem_d = '{
@@ -610,9 +760,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
         WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp,
-        MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp,
-        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp,
+        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq,
+        MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
+        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         valid:      retire
     };
 
@@ -631,7 +781,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign dmem_we    = ex_mem_q.MemWrite;
     assign funct3     = ex_mem_q.funct3;   // sizes the access, so it's MEM's funct3 and not IF's
 
-    assign mem_wb_d = '{
+    // a debugger's register write goes in here while halted (MEM is empty then), and WB
+    // writes it like any other result. Off every EX path: MEM/WB's inputs are all flops
+    logic dbg_gpr_w;
+    assign dbg_gpr_w = dbg_go && dbg_is_gpr && dbg_reg_wr;
+    assign mem_wb_d = dbg_gpr_w ? '{
+        ex_result: dbg_reg_wdata,
+        rd:        dbg_reg_addr[4:0],
+        WBSel:     2'b00,
+        RegWrite:  1'b1,
+        valid:     1'b0
+    } : '{
         ex_result: ex_mem_q.ex_result,
         rd:        ex_mem_q.rd,
         WBSel:     ex_mem_q.WBSel,

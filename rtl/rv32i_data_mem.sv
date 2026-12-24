@@ -24,6 +24,7 @@ module rv32i_data_mem import rv32i_pkg::*; #(
     rv32i_base_mem #(.DEPTH(DEPTH), .SYNCHRONOUS(SYNCHRONOUS), .HEXFILE(HEXFILE)) u_base_mem (
         .clk        (clk),
         .word_addr  (word_addr),
+        .wr_word_addr(word_addr),
         .byte_we    (MemWrite ? store_lanes(funct3, byte_offset) : 4'b0000),
         .write_data (store_align(funct3, byte_offset, write_data)),
         .read_data  (current_word)

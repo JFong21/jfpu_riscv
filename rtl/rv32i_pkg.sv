@@ -73,6 +73,22 @@ package rv32i_pkg;
     localparam logic [11:0] CSR_MHARTID    = 12'hF14;
     localparam logic [11:0] CSR_MCONFIGPTR = 12'hF15;
 
+    // ---- debug (docs/debug.md): the CSRs only the debugger reaches, through the debug module's
+    // abstract commands. An instruction that names one is illegal, as the spec says for dcsr
+    // and dpc outside Debug Mode (this core never runs code in Debug Mode)
+    localparam int          NTRIG          = 2;        // mcontrol triggers
+    localparam logic [11:0] CSR_TSELECT    = 12'h7A0;
+    localparam logic [11:0] CSR_TDATA1     = 12'h7A1;
+    localparam logic [11:0] CSR_TDATA2     = 12'h7A2;
+    localparam logic [11:0] CSR_TINFO      = 12'h7A4;
+    localparam logic [11:0] CSR_DCSR       = 12'h7B0;
+    localparam logic [11:0] CSR_DPC        = 12'h7B1;
+    // dcsr.cause
+    localparam logic [2:0]  DBG_EBREAK     = 3'd1;
+    localparam logic [2:0]  DBG_TRIGGER    = 3'd2;
+    localparam logic [2:0]  DBG_HALTREQ    = 3'd3;
+    localparam logic [2:0]  DBG_STEP       = 3'd4;
+
     function automatic logic csr_exists(input logic [11:0] a);
         case (a)
             CSR_MSTATUS, CSR_MISA, CSR_MIE, CSR_MTVEC, CSR_MSTATUSH, CSR_MSCRATCH, CSR_MEPC,
@@ -113,6 +129,11 @@ package rv32i_pkg;
         logic        bp_rp;
         logic        bp_ok;
         logic [1:0]  bp_ctr;
+        // debug triggers (docs/debug.md), worked out in ID. dbg_xhit: the execute triggers
+        // whose address is this pc. dbg_base: each trigger's address minus this instruction's
+        // immediate, so EX finds a load/store match by comparing it with rs1 alone (no adder)
+        logic [NTRIG-1:0]        dbg_xhit;
+        logic [NTRIG-1:0][31:0]  dbg_base;
         // EX-side load-use check (rv32i_hazard_unit): which sources the instruction reads.
         // Up top like the trap fields, and a flush leaves them alone (the check is gated by valid)
         logic        uses_rs1;
