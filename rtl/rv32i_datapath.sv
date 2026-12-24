@@ -59,7 +59,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     mem_wb_t mem_wb_d, mem_wb_q;
 
     logic        pc_en, if_id_en, if_id_flush, id_ex_en, id_ex_flush, load_use;
-    logic        redirect_taken;            // a branch or jump in EX
+    logic        redirect_taken;            // the branch or jump in EX is taken
+    logic        bp_redirect;               // ... and EX has to redirect for it (it wasn't predicted right)
+    logic        bp_pt, bp_rp, replay_take; // see "branch prediction" in EX
     logic [31:0] redirect_target;
     logic        sys_redirect;              // a trap or mret in EX
     logic [31:0] sys_target;
@@ -249,7 +251,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     assign id_ex_d = '{
         bp_hit:    if_id_q.bp_hit,
-        bp_taken:  if_id_q.bp_taken,     // a flushed IF/ID decodes as a nop: bp_ok low, inert
+        // a flushed IF/ID decodes as a nop: bp_ok low, so at most bp_rp, and that is gated by valid
+        bp_pt:     if_id_q.bp_taken &&  bp_ok,
+        bp_rp:     if_id_q.bp_taken && !bp_ok,
         bp_ok:     bp_ok,
         bp_ctr:    if_id_q.bp_ctr,
         uses_rs1:  uses_rs1,
@@ -409,19 +413,21 @@ module rv32i_datapath import rv32i_pkg::*; #(
     );
 
     // op_a/op_b, not alu_op_a/b - branches never take the ALUSrc muxes, so skip their delay
+    // with the prediction folded in (see "branch prediction" below), what comes out is whether
+    // EX has to redirect, and the logic after the compare is the same as without a predictor
     rv32i_branch_unit  u_branch_unit (
-        .a               (op_a          ),
-        .b               (op_b          ),
-        .funct3          (id_ex_q.funct3),
-        .Branch          (id_ex_q.Branch),
-        .Jump            (id_ex_q.Jump  ),
-        .redirect_taken  (redirect_taken)
+        .a               (op_a                                ),
+        .b               (op_b                                ),
+        .funct3          (id_ex_q.funct3 ^ {2'b00, id_ex_q.bp_pt}),
+        .Branch          (id_ex_q.Branch                      ),
+        .Jump            (id_ex_q.Jump && !id_ex_q.bp_pt      ),
+        .redirect_taken  (bp_redirect                         )
     );
 
     // ---- traps
     // an interrupt goes on the next valid instruction to reach EX; it beats that instruction's
     // own exception, which comes back after mret re-runs it. irq_pending is all flops, so the
-    // trap decision is early; only redirect_taken is late, and it just gets OR'd in after.
+    // trap decision is early; only bp_redirect is late, and it just gets OR'd in after.
     //
     // Exceptions, at most one per instruction (an illegal one decodes as a bubble, so it
     // never also loads, stores or jumps):
@@ -453,13 +459,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
     //          a fixed program (see bp_ok); if it does, the instruction is replayed: killed
     //          like a trap but without one, refetched, and its entry dropped
     //   neither: pc + 4, as without a predictor. Redirect if it is taken
-    // bp_pt and bp_rp are flops, so the only late signal is redirect_taken, one LUT from
-    // bp_redirect as before, and every target select is a flop
-    logic bp_pt, bp_rp, bp_redirect, replay_take;
-    assign bp_pt       = id_ex_q.bp_taken &&  id_ex_q.bp_ok;
-    assign bp_rp       = id_ex_q.bp_taken && !id_ex_q.bp_ok;
-    assign bp_redirect = bp_pt ? !redirect_taken : redirect_taken;
-    assign replay_take = ex_go && bp_rp && !irq_pending;
+    // A predicted branch redirects when its condition is false, and the opposite condition is
+    // the same funct3 with bit 0 flipped (beq/bne, blt/bge, bltu/bgeu). So rv32i_branch_unit
+    // gets funct3 ^ bp_pt, and Jump && !bp_pt, and its output is bp_redirect: the prediction
+    // only reaches the compare's select inputs, which are flops, and nothing is added after the
+    // compare (the latest signal in EX). Every redirect target select is a flop too.
+    // redirect_taken (the branch or jump really is taken) is only for the table update and the
+    // misaligned-branch trap, which never meets a prediction (bp_ok needs imm[1] = 0)
+    assign bp_pt          = id_ex_q.bp_pt;
+    assign bp_rp          = id_ex_q.bp_rp;
+    assign redirect_taken = bp_pt ? !bp_redirect : bp_redirect;
+    assign replay_take    = ex_go && bp_rp && !irq_pending;
 
     assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
     assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
@@ -471,7 +481,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     assign irq_take    = ex_go && irq_pending;
     assign early_take  = ex_go && !irq_pending && !bp_rp && exc_early;
-    assign br_mis_take = ex_go && !irq_pending && !bp_rp && br_mis && redirect_taken;
+    assign br_mis_take = ex_go && !irq_pending && !bp_rp && br_mis && bp_redirect;
     assign exc_take    = early_take || br_mis_take;
     assign trap        = irq_take || exc_take;
     assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !bp_rp;

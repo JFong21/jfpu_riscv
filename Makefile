@@ -162,6 +162,10 @@ test:
 	run firmware firmware_nom fwsim PARAMS=-GM_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nom \
 		FW_RUN="$(FW_HEX_NOM)" IMEM_SYNC=0 DMEM_SYNC=0; \
 	grep -h '  FAIL' $(SIM_DIR)/firmware_nom.log; \
+	echo; echo "BTB_ENTRIES=0, no branch predictor (IMEM_SYNC=1 DMEM_SYNC=1)"; \
+	run firmware firmware_nobtb fwsim PARAMS=-GBTB_ENTRIES=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nobtb \
+		IMEM_SYNC=1 DMEM_SYNC=1; \
+	grep -h '  FAIL' $(SIM_DIR)/firmware_nobtb.log; \
 	exit $$rc
 
 # what another project compiles to get the core: rtl only, dependency order, no tb or board

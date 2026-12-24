@@ -14,6 +14,9 @@ rv32i_pipe_if_id.sv:*   v_toggle  ^[dq]\.(pc|pc_plus_4)\[[01]\]$                
 rv32i_pipe_id_ex.sv:*   v_toggle  ^[dq]\.(pc|pc_plus_4)\[[01]\]$                       # PC is word aligned
 rv32i_instr_mem.sv:*    v_toggle  ^addr\[[01]\]$                                       # PC is word aligned
 rv32i_core.sv:*         v_toggle  ^imem_addr\[[01]\]$                                  # PC is word aligned
+rv32i_btb.sv:*          v_toggle  ^(pc|upd_pc|target)\[[01]\]$                         # PC is word aligned (the table's predicted target too)
+rv32i_datapath.sv:*     v_toggle  ^bp_target\[[01]\]$                                  # PC is word aligned
+rv32i_pc_mux.sv:*       v_toggle  ^pred_target\[[01]\]$                                # PC is word aligned
 rv32i_core.sv:*         v_toggle  ^wb_adr_o\[[01]\]$                                   # Wishbone address is a word address, {addr[31:2], 2'b00}
 rv32i_dbus.sv:*         v_toggle  ^wb_adr_o\[[01]\]$                                   # Wishbone address is a word address, {addr[31:2], 2'b00}
 # Traps return to, and vector to, word addresses: mepc, mtvec BASE and every trap pc keep
@@ -31,6 +34,10 @@ rv32i_csr.sv:*          v_toggle  ^mstatus_r\[([0-24-689]|1[0-9]|2[0-9]|3[01])\]
 # --- unsupported input ----------------------------------------------------------------
 rv32i_core.sv:*         v_toggle  ^wb_stall_i$                                         # no MEM-stage stall yet: the core ignores stall_i (README "Not covered yet")
 rv32i_dbus.sv:*         v_toggle  ^wb_stall_i$                                         # no MEM-stage stall yet: the core ignores stall_i
+# A replay needs a table entry that disagrees with the program, and the instruction memory is
+# read only (pipe:bp:replay is an illegal bin). formal/isa.sby reaches it (c_bp_rp): the solver
+# can change what a pc holds between fetches.
+rv32i_datapath.sv:*     v_toggle  ^replay_take$                                        # unreachable with a fixed program; formal covers it
 #
 # --- unreachable code -----------------------------------------------------------------
 rv32i_control_unit.sv:88  v_line  case        # R-type funct3 default: the case already lists all 8 values
@@ -45,19 +52,19 @@ rv32i_base_mem.sv:15      v_branch if         # $readmemh path: this testbench l
 # The functional model covers the same cases directly: <op>:off0..3 and <op>:io_off0..3
 # for every load and store width, the sign/zero-extend value bins, and the 14
 # wb:*_sel_* lane bins.
-rv32i_pkg.sv:158  v_line  case   # store_lanes sb: no counter (sb:off0..3, wb:wr_sel_0001..1000)
-rv32i_pkg.sv:159  v_line  case   # store_lanes sh: no counter (sh:off0..3, wb:wr_sel_0011/1100)
-rv32i_pkg.sv:160  v_line  case   # store_lanes sw: no counter (sw:off0..3, wb:wr_sel_1111)
-rv32i_pkg.sv:161  v_line  case   # store_lanes default: no counter
-rv32i_pkg.sv:181  v_line  case   # load_lanes lb/lbu: no counter (lb/lbu:off0..3, wb:rd_sel_*)
-rv32i_pkg.sv:182  v_line  case   # load_lanes lh/lhu: no counter (lh/lhu:off0..3, wb:rd_sel_*)
-rv32i_pkg.sv:183  v_line  case   # load_lanes lw: no counter (lw:off0..3, wb:rd_sel_1111)
-rv32i_pkg.sv:184  v_line  case   # load_lanes default: no counter
-rv32i_pkg.sv:196  v_line  case   # load_extend lb: no counter (lb:off0..3, lb:val_neg/pos)
-rv32i_pkg.sv:197  v_line  case   # load_extend lh: no counter (lh:off0..3, lh:val_neg/pos)
-rv32i_pkg.sv:198  v_line  case   # load_extend lw: no counter (lw:off0..3)
-rv32i_pkg.sv:199  v_line  case   # load_extend lbu: no counter (lbu:off0..3, lbu:val_msb)
-rv32i_pkg.sv:200  v_line  case   # load_extend lhu: no counter (lhu:off0..3, lhu:val_msb)
-rv32i_pkg.sv:201  v_line  case   # load_extend default: no counter (non-loads in MEM hit it every cycle)
+rv32i_pkg.sv:176  v_line  case   # store_lanes sb: no counter (sb:off0..3, wb:wr_sel_0001..1000)
+rv32i_pkg.sv:177  v_line  case   # store_lanes sh: no counter (sh:off0..3, wb:wr_sel_0011/1100)
+rv32i_pkg.sv:178  v_line  case   # store_lanes sw: no counter (sw:off0..3, wb:wr_sel_1111)
+rv32i_pkg.sv:179  v_line  case   # store_lanes default: no counter
+rv32i_pkg.sv:199  v_line  case   # load_lanes lb/lbu: no counter (lb/lbu:off0..3, wb:rd_sel_*)
+rv32i_pkg.sv:200  v_line  case   # load_lanes lh/lhu: no counter (lh/lhu:off0..3, wb:rd_sel_*)
+rv32i_pkg.sv:201  v_line  case   # load_lanes lw: no counter (lw:off0..3, wb:rd_sel_1111)
+rv32i_pkg.sv:202  v_line  case   # load_lanes default: no counter
+rv32i_pkg.sv:214  v_line  case   # load_extend lb: no counter (lb:off0..3, lb:val_neg/pos)
+rv32i_pkg.sv:215  v_line  case   # load_extend lh: no counter (lh:off0..3, lh:val_neg/pos)
+rv32i_pkg.sv:216  v_line  case   # load_extend lw: no counter (lw:off0..3)
+rv32i_pkg.sv:217  v_line  case   # load_extend lbu: no counter (lbu:off0..3, lbu:val_msb)
+rv32i_pkg.sv:218  v_line  case   # load_extend lhu: no counter (lhu:off0..3, lhu:val_msb)
+rv32i_pkg.sv:219  v_line  case   # load_extend default: no counter (non-loads in MEM hit it every cycle)
 rv32i_pkg.sv:81   v_line  case   # csr_exists, the implemented CSRs: no counter (csr:rd:* for every one)
 rv32i_pkg.sv:82   v_line  case   # csr_exists default: no counter (illegal:csr_addr)

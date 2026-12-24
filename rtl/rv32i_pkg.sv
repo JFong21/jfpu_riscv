@@ -104,12 +104,13 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
-        // branch prediction (rv32i_btb, rv32i_datapath "branch prediction"). bp_taken: fetch
-        // followed this instruction with its predicted target. bp_ok (worked out in ID): it is
-        // a branch or jal whose offset is the one the prediction used, so the predicted target
-        // is its real target. A flush clears bp_taken; the rest is only read with it or at retire
+        // branch prediction (rv32i_btb, rv32i_datapath "branch prediction"), worked out in ID.
+        // bp_ok: a branch or jal whose offset is the one the table holds, so a predicted target
+        // is its real target. bp_pt: predicted taken and bp_ok. bp_rp: predicted taken, not
+        // bp_ok (replay). A flush clears bp_pt and bp_rp; the rest is only read at retire
         logic        bp_hit;
-        logic        bp_taken;
+        logic        bp_pt;
+        logic        bp_rp;
         logic        bp_ok;
         logic [1:0]  bp_ctr;
         // EX-side load-use check (rv32i_hazard_unit): which sources the instruction reads.
