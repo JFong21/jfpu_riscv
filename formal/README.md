@@ -126,7 +126,7 @@ aligned, which threw away exactly the traces where the pipeline got it wrong. Th
 is now stated on the spec's target. Assumptions that talk about the design's outputs instead
 of its inputs are the classic way a formal check goes blind.
 
-Seven of the branch-prediction mutants were first *missed* too, for two reasons worth
+Six of the branch-prediction mutants were first *missed* too, for two reasons worth
 remembering. The pc check follows the pipeline's own redirects (`mem_next` is where the
 pipeline really went), so it can't tell a redirect to the wrong place from a right one; only
 the spec comparison (`insn_next`) can. And a replay needs a stale table entry: a taken branch

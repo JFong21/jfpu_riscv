@@ -156,7 +156,7 @@ was already the core's worst on main; the predictor doesn't lengthen it.
   `c_bp_jal` and `c_bp_rp` show each case is reached (step 8, well inside the depth).
   `formal/mutate.py` has ten predictor mutants (checks removed, wrong fix-up targets,
   a replay that retires, stores or skips the instruction, an unsigned offset), each caught.
-  Seven of them were first missed: they were on the pc tasks, which follow the pipeline's
+  Six of them were first missed: they were on the pc tasks, which follow the pipeline's
   own redirects and stop at depth 12. A wrong redirect target only shows against the spec
   (`insn_next`, ctrl tasks), and a replay's damage only shows ~14 steps in, so those run on
   the depth-16 trap tasks. A tenth candidate (a flush that keeps `bp_pt`) turned out to
