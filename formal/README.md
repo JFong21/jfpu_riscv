@@ -51,7 +51,7 @@ pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby t
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
 formal/run_all.sh 4                       # all 39 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 35 known bugs (6 pipeline, 12 trap, 6 misaligned, 4 stall, 7 M), check each is caught
+python3 formal/mutate.py 4                # inject 44 known bugs (15 pipeline/load-use, 12 trap, 6 misaligned, 4 stall, 7 M), check each is caught
 ```
 
 Results on the cloud container (4 cores), 2026-12-22: all 39 tasks pass in 24.5 minutes with
@@ -76,6 +76,10 @@ the two extreme memory configurations only.
 | EX commits while it waits on a load | pc |
 | a store waiting on a load reaches memory | pc (`mem_valid`) |
 | an M instruction starts before its load-use wait ends | reg |
+| a load waiting on a load still reads the bus (stale address, IO read side effects) | mem (`ld_flags`) |
+| an instruction waiting on a load still writes its register | reg |
+| no operand refresh for rs2 | reg (`reg_*`, i0d1) |
+| load-use flags move while the bus freezes the pipeline | stall_reg (`ld_flags`) |
 | JALR target without bit 0 cleared | ctrl (`insn_next`) |
 | a trapped store still reaches memory | trap (`mem_valid`) |
 | mepc = pc + 4 | trap (`trap_mepc`, `mret_next`) |
