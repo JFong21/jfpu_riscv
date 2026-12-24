@@ -106,7 +106,9 @@ The SoC counts them in GPIO (`0x40..0x50`, any write there clears all five).
   `irq` and `muldiv` programs are on exact cycle counts, which a miss between two
   instructions changes: they are `CYCLE_CHECK`s (tests/env/test.h), which skip themselves when
   the testbench puts a non-zero word at `SLOW_FLAG` (0xFF4), as it does in cached configs.
-  Every other check in those programs still runs and must pass. The random interrupt rate is
+  Every other check in those programs still runs and must pass (irq.S's timer-during-work
+  subtest also re-arms every 500 ticks instead of 20 there, or a trip through its handler
+  would outlast the re-arm and the loop would never move). The random interrupt rate is
   a tenth of the uncached one: at ~50 cycles an instruction the handler would otherwise
   outlast the gap between interrupts and the program would never get past it.
 - **DebugTest with caches**: the debugger's memory accesses go through the data cache, so its
