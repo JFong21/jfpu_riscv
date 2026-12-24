@@ -83,8 +83,14 @@ stack isn't worth its area.
 The longest paths in the core end at the PC and the pipeline enables, and the branch
 compare is the latest signal in EX. The predictor stays off both:
 
-- `bp_redirect = bp_pt ? !redirect_taken : redirect_taken`: one XOR after the compare,
-  where `redirect_taken` itself used to go. `bp_pt` and `bp_rp` are flops.
+- A predicted branch has to redirect when its condition turns out false, and the opposite
+  of every RISC-V branch condition is the same funct3 with bit 0 flipped (beq/bne, blt/bge,
+  bltu/bgeu). So `rv32i_branch_unit` gets `funct3 ^ bp_pt` and `Jump && !bp_pt`, and what
+  comes out is the redirect itself. `bp_pt` is a flop and only reaches the compare's select
+  inputs, so the logic after the compare is exactly what it was without a predictor. (The
+  first version XORed the prediction in after the compare; place and route put
+  compare -> redirect -> flush on the critical path and the core lost ~8% of its median
+  Fmax. Folding it in got that back.)
 - Every select of the redirect target is a flop (`bp_pt`, `bp_rp`, plus the early trap
   signals). The target of a predicted branch that falls through is `pc_plus_4` from ID/EX.
 - The table's write enable is a flop: the update is registered, so the compare doesn't
@@ -107,7 +113,39 @@ SoC cycle counts with the predictor (same console output, same scores, bit for b
 The model's estimates after taking the polls out were 15.5%, 17.7%, 16.3% and 12.3%.
 FreeRTOS gains less than modelled because its run length is partly set by the timer tick.
 
-TIMING_AND_AREA
+### Cost in timing and area
+
+Open-source estimates (JFPU-CNN-SOC `study/timing`, Yosys + nextpnr-xilinx, Artix-7 -1,
+block-RAM memories): **estimates, not Vivado results**.
+
+| | before (main) | with the predictor |
+|---|---|---|
+| core alone: LUTs (logic) | 3,578 | 3,975 (+397, +11%) |
+| core alone: LUTs as RAM (RAM32M) | 0 | 32 (8 RAM32M) |
+| core alone: flip-flops | 2,246 | 2,360 (+114) |
+| core alone: post-synth worst path (raw) | 10.90 ns | 10.31 ns |
+| core alone: nextpnr, median of 6 seeds | 71.4 MHz (66.8-76.0) | 62.4 MHz (57.5-67.3) |
+| detector SoC: CPU's worst path (est) | 9.95 ns | 9.55 ns |
+| detector SoC: LUTs / FFs / RAM32M | 23,870 / 26,884 / 160 | 24,055 / 26,998 / 168 |
+
+The two kinds of estimate disagree, and neither is Vivado:
+
+- The logic-depth estimate (the one calibrated to Vivado, guide 31, within about 4%) gets
+  *shorter*: 10.31 ns raw for the core alone, and 9.55 ns est for the CPU in the detector,
+  where its worst path is the ALU forwarding path into the CSRs. The predictor's own worst
+  path in the detector is 8.68 ns est (the registered table update).
+- nextpnr's median Fmax for the core alone dropped from 71.4 to 62.4 MHz. Every one of its
+  six critical paths is the same kind as on main: a result forwarded from MEM/WB -> the
+  branch or ALU compare -> the trap logic -> a CSR flop. None goes through the table, `bp_ok` or the
+  prediction flops. The swing comes from the netlist: the previous revision of this branch
+  (`76df8fc`, the same predictor with `bp_ok` taken from the decoder instead of the raw
+  instruction bits, a 10-line difference) placed at a median of 70.2 MHz and synthesized to
+  3,765 LUTs, against 3,975 now. So nextpnr's spread between two near-identical netlists is
+  about 12% here, bigger than anything the predictor's logic adds. Guide 31 found nextpnr
+  30-45% pessimistic and noisy; it is a placement check, not a number to sign off on.
+
+If Vivado shows that forwarding -> compare -> trap -> CSR path failing at 100 MHz, that path
+was already the core's worst on main; the predictor doesn't lengthen it.
 
 ## Verification
 
