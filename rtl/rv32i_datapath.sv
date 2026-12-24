@@ -10,6 +10,10 @@
 // M_EXT adds the M extension: rv32i_mdu computes it over several cycles while the M instruction
 // waits in EX. mdu_busy holds IF/ID/EX (MEM and WB drain, EX/MEM gets bubbles), see rv32i_mdu
 //
+// NN_EXT adds Xjfnn, packed int8 multiply-accumulate (rv32i_nnu, docs/nn_extension.md).
+// nn.mac hands its operands to the unit as it retires and never waits; nn.acc and nn.rq read
+// an accumulator, so they wait in EX like an M instruction (ex_busy = mdu_busy | nnu_busy)
+//
 // a load's consumer waits in EX (rv32i_hazard_unit load_use), the same way an M instruction
 // does: IF/ID/EX hold, MEM and WB drain, EX/MEM gets bubbles and EX commits nothing. While it
 // waits, ID/EX takes whatever WB writes to its source registers (operand refresh), since the
@@ -51,6 +55,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
     parameter DMEM_SYNC = 0,    // only changes the hazard rules, see rv32i_hazard_unit LATE_LOAD
     parameter bit M_EXT = 1'b1,
+    parameter bit NN_EXT = 1'b1,    // Xjfnn: nn.mac, nn.acc, nn.rq (rv32i_nnu)
     parameter int BTB_ENTRIES = 32, // branch target buffer size; 0 builds no predictor
     parameter bit DEBUG = 1'b0,     // halt/resume/step, register access, triggers (rv32i_dm)
     parameter bit ICACHE = 1'b0,    // fetch can miss (if_miss): rv32i_icache
@@ -115,6 +120,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] sys_target;
     logic        redirect_any;              // either: what the PC and the flushes act on
     logic        mdu_busy;                  // the M instruction in EX has no result yet
+    logic        nnu_busy;                  // the nn.acc/nn.rq in EX has no result yet
+    logic        ex_busy;                   // either
     logic [31:0] redirect_any_target;
     logic [31:0] wb_data;
 
@@ -203,7 +210,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             // steered off the holds, not if_id_en: that one carries redirect_taken, and a
             // redirect flushes whatever comes out anyway. load_use (EX waits on a load) and
             // mdu_busy are flops a LUT or two deep; mem_stall comes from the bus ack
-            assign imem_addr = (load_use || mem_stall || mdu_busy) ? if_id_q.pc : pc;
+            assign imem_addr = (load_use || mem_stall || ex_busy) ? if_id_q.pc : pc;
 
             // a flushed or reset IF/ID has valid=0, and the BRAM output under it is stale
             assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
@@ -250,7 +257,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic       ALUSrcA, ALUSrcB, RegWrite, MemRead, MemWrite, Branch, Jump, JumpSrc;
     logic [1:0] WBSel;
     logic       uses_rs1, uses_rs2;
-    logic       Mdu, Csr, Mret, Ecall, Ebreak, Illegal;
+    logic       Mdu, Nn, Csr, Mret, Ecall, Ebreak, Illegal;
 
     assign opcode    = id_instr[6:0];
     assign id_funct3 = id_instr[14:12];
@@ -263,7 +270,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign id_rs2    = id_raw[24:20];
     assign id_rd     = id_instr[11:7];
 
-    rv32i_control_unit #(.M_EXT(M_EXT), .FENCEI(FENCEI)) u_control_unit (
+    rv32i_control_unit #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .FENCEI(FENCEI)) u_control_unit (
         .opcode      (opcode   ),
         .funct3      (id_funct3),
         .funct7      (funct7   ),
@@ -283,6 +290,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .uses_rs1    (uses_rs1 ),
         .uses_rs2    (uses_rs2 ),
         .Mdu         (Mdu      ),
+        .Nn          (Nn       ),
         .Csr         (Csr      ),
         .Mret        (Mret     ),
         .Ecall       (Ecall    ),
@@ -368,6 +376,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         JumpSrc:   JumpSrc,
         WBSel:     WBSel,
         Mdu:       Mdu,
+        Nn:        Nn,
         Csr:       Csr,
         Mret:      Mret,
         Trap:      Illegal || Ecall || Ebreak,
@@ -420,7 +429,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .hit_wb          (hit_wb_q        ),
         .redirect_taken  (redirect_any    ),
         .mem_stall       (mem_stall       ),
-        .ex_busy         (mdu_busy        ),
+        .ex_busy         (ex_busy         ),
         .pc_en           (pc_en           ),
         .if_id_en        (if_id_en        ),
         .if_id_flush     (if_id_flush     ),
@@ -567,7 +576,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign ex_v   = id_ex_q.valid && !dbg_mq;
     // nothing in EX commits while the pipeline is frozen, while an M instruction waits, or
     // while EX waits on a load (its operands aren't in yet)
-    assign ex_go = ex_v && !mem_stall && !mdu_busy && !load_use;
+    assign ex_go = ex_v && !mem_stall && !ex_busy && !load_use;
 
     // ---- branch prediction, check (and see the lookup in IF)
     // fetch already went on after this instruction to:
@@ -728,7 +737,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                       redirect_taken  ? (id_ex_q.bp_ctr == 2'b11 ? 2'b11 : id_ex_q.bp_ctr + 2'b01) :
                                         (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
-    rv32i_csr #(.M_EXT(M_EXT), .DEBUG(DEBUG)) u_csr (
+    rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
         .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp),
@@ -794,12 +803,39 @@ module rv32i_datapath import rv32i_pkg::*; #(
         end
     endgenerate
 
+    // ---- Xjfnn (rv32i_nnu). commit: an nn instruction retires (a trap, interrupt, debug halt
+    // or replay in EX leaves the accumulators alone)
+    logic [31:0] nnu_result;
+    generate
+        if (NN_EXT) begin : g_nnu
+            rv32i_nnu  u_nnu (
+                .clk      (clk                          ),
+                .rst_n    (rst_n                        ),
+                .req      (ex_v && id_ex_q.Nn           ),
+                .op       (id_ex_q.funct3               ),
+                .idx      (id_ex_q.instr[26:25]         ),
+                .hold     (mem_stall || load_use        ),
+                .advance  (id_ex_en || id_ex_flush      ),
+                .commit   (retire && id_ex_q.Nn         ),
+                .a        (op_a                         ),
+                .b        (op_b                         ),
+                .busy     (nnu_busy                     ),
+                .result   (nnu_result                   )
+            );
+        end else begin : g_no_nnu
+            assign nnu_busy   = 1'b0;
+            assign nnu_result = '0;
+        end
+    endgenerate
+    assign ex_busy = mdu_busy || nnu_busy;
+
     // lui/jal/jalr writeback values are already known at EX, so fold them in here
     // otherwise forwarding ex_result hands the consumer raw ALU garbage. a CSR read and an
     // M result too
     always_comb begin
         if (id_ex_q.Csr) ex_result = csr_rdata;
         else if (M_EXT && id_ex_q.Mdu) ex_result = mdu_result;
+        else if (NN_EXT && id_ex_q.Nn) ex_result = nnu_result;
         else case (id_ex_q.WBSel)
             2'b10:   ex_result = id_ex_q.pc_plus_4;
             2'b11:   ex_result = id_ex_q.imm;
@@ -820,7 +856,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
         WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq,
+        RegWrite:   id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         Fence:      ex_fencei && retire,

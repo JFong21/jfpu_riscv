@@ -35,7 +35,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_btb rv32i_icache rv32i_dcache
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
@@ -133,7 +133,7 @@ wave:
 
 UNIT_MODULES := rv32i_alu rv32i_regfile rv32i_imm_gen rv32i_control_unit rv32i_base_mem rv32i_instr_mem rv32i_data_mem rv32i_dbus \
                 rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_pipe_if_id rv32i_pipe_id_ex \
-                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu
+                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu rv32i_nnu
 
 # IMEM_SYNC DMEM_SYNC, as two digits
 MEM_CFGS := 00 01 10 11
@@ -165,6 +165,10 @@ test:
 	run firmware firmware_nom fwsim PARAMS=-GM_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nom \
 		FW_RUN="$(FW_HEX_NOM)" IMEM_SYNC=0 DMEM_SYNC=0; \
 	grep -h '  FAIL' $(SIM_DIR)/firmware_nom.log; \
+	echo; echo "NN_EXT=0, no Xjfnn (IMEM_SYNC=1 DMEM_SYNC=1)"; \
+	run firmware firmware_nonn fwsim PARAMS=-GNN_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nonn \
+		FW_RUN="$(FW_BUILD)/nn.hex $(FW_BUILD)/csr.hex" IMEM_SYNC=1 DMEM_SYNC=1; \
+	grep -h '  FAIL' $(SIM_DIR)/firmware_nonn.log; \
 	echo; echo "BTB_ENTRIES=0, no branch predictor (IMEM_SYNC=1 DMEM_SYNC=1)"; \
 	run firmware firmware_nobtb fwsim PARAMS=-GBTB_ENTRIES=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nobtb \
 		IMEM_SYNC=1 DMEM_SYNC=1; \

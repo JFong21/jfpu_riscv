@@ -3,6 +3,10 @@
 // M_EXT=1 adds the M extension: R-type with funct7 0000001 is mul/mulh/mulhsu/mulhu/div/divu/
 // rem/remu (funct3), run by rv32i_mdu. With M_EXT=0 those encodings are illegal.
 //
+// NN_EXT=1 adds Xjfnn (rv32i_nnu, docs/nn_extension.md): custom-0 (0001011), funct7 00000aa,
+// funct3 000 nn.mac (rd must be x0), 001 nn.acc (rs2 must be x0), 010 nn.rq. Anything else
+// in custom-0 stays illegal, and with NN_EXT=0 all of it is.
+//
 // also the illegal-instruction check: anything that isn't an rv32i(m) + Zicsr encoding this core
 // runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
 // rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
@@ -10,6 +14,7 @@
 
 module rv32i_control_unit import rv32i_pkg::*; #(
     parameter bit M_EXT  = 1'b1,
+    parameter bit NN_EXT = 1'b1,
     parameter bit FENCEI = 1'b0    // fence.i is legal (rv32i_core with caches)
 )(
     input  logic [6:0] opcode,
@@ -32,6 +37,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     output logic       uses_rs1,   // so rv32i_hazard_unit doesn't stall on a coincidence
     output logic       uses_rs2,
     output logic       Mdu,        // an M-extension op, funct3 says which
+    output logic       Nn,         // an Xjfnn op (rv32i_nnu), funct3 says which
     output logic       Csr,        // csrrw/csrrs/csrrc and their immediate forms
     output logic       Mret,
     output logic       Ecall,
@@ -63,6 +69,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
         uses_rs1 = 1'b0;
         uses_rs2 = 1'b0;
         Mdu      = 1'b0;
+        Nn       = 1'b0;
         Csr      = 1'b0;
         Mret     = 1'b0;
         Ecall    = 1'b0;
@@ -207,6 +214,18 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 end
             end
 
+            // Xjfnn. nn.mac writes no register; nn.acc reads only rs1
+            OP_CUSTOM0: begin
+                Nn       = NN_EXT && funct7[6:2] == 5'd0 &&
+                           (funct3 == 3'b000 ? instr[11:7] == 5'd0 :
+                            funct3 == 3'b001 ? instr[24:20] == 5'd0 :
+                            funct3 == 3'b010);
+                legal    = Nn;
+                RegWrite = funct3 != 3'b000;
+                uses_rs1 = 1'b1;
+                uses_rs2 = funct3 != 3'b001;
+            end
+
             default: legal = 1'b0;
         endcase
 
@@ -221,6 +240,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
             uses_rs1 = 1'b0;
             uses_rs2 = 1'b0;
             Mdu      = 1'b0;
+            Nn       = 1'b0;
             Csr      = 1'b0;
         end
     end

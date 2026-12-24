@@ -3,9 +3,9 @@
 #include "test.h"
 
 TEST_BEGIN
-        // identity: RV32I, everything else zero. The M bit (12) depends on M_EXT: mext.S
-        // checks it agrees with what the M encodings do
-        li      t4, ~0x1000
+        // identity: RV32I, everything else zero. The M bit (12) depends on M_EXT and the X bit
+        // (23) on NN_EXT: mext.S and nn.S check each agrees with what its encodings do
+        li      t4, ~0x801000
         csrr    t5, misa                // kept for 21
         and     t0, t5, t4
         CHECK(1, t0, 0x40000100)

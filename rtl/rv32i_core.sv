@@ -51,6 +51,7 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter logic [31:0] TIMER_BASE   = 32'h1F00_0000,  // 64 KiB aligned, inside the IO window
     parameter int          TIMER_DIV    = 1,              // mtime counts every TIMER_DIV clocks
     parameter bit          M_EXT        = 1'b1,           // M extension: hardware mul/div
+    parameter bit          NN_EXT       = 1'b1,           // Xjfnn: packed int8 MAC (rv32i_nnu)
     parameter int          BTB_ENTRIES  = 32,             // branch predictor size, 0 = none
     parameter bit          DEBUG        = 1'b0,           // JTAG debug (rv32i_dm, rv32i_dtm)
     parameter logic [31:0] JTAG_IDCODE  = 32'h1DEB_0001,
@@ -322,7 +323,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .dc_ev      (cache_ev[4:2])
     );
 
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT),
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
                      .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
                      .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED)) dp (
         .clk        (clk),
