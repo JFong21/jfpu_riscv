@@ -84,6 +84,7 @@ module rv32i_core import rv32i_pkg::*; #(
     logic  [15:0]   d_reg_addr;
     logic  [31:0]   d_reg_wdata, d_reg_rdata;
     logic           d_mem_req, d_mem_wr, d_mem_ack;
+    logic           dbus_alt;          // the data bus is the debugger's this cycle
     logic  [1:0]    d_mem_size;
     logic  [31:0]   d_mem_addr, d_mem_wdata;
     logic  [31:0]   imem_wr_addr, imem_wr_data;
@@ -180,6 +181,7 @@ module rv32i_core import rv32i_pkg::*; #(
                 else if (!mem_stall)        in_wb <= go;
             end
             assign d_mem_ack  = in_wb && !mem_stall;
+            assign dbus_alt   = go;
 
             assign dmem_addr  = go ? d_mem_addr  : dp_addr;
             assign dmem_wdata = go ? d_mem_wdata : dp_wdata;
@@ -205,6 +207,8 @@ module rv32i_core import rv32i_pkg::*; #(
             assign d_reg_addr   = '0;
             assign d_reg_wdata  = '0;
             assign d_mem_ack    = 1'b0;
+            assign dbus_alt     = 1'b0;
+            assign d_mem_addr   = '0;
             assign dmem_addr    = dp_addr;
             assign dmem_wdata   = dp_wdata;
             assign dmem_re      = dp_re;
@@ -227,6 +231,9 @@ module rv32i_core import rv32i_pkg::*; #(
         .funct3     (funct3    ),
         .rdata      (dmem_rdata),
         .stall      (mem_stall ),
+        .dec_addr   (dp_addr   ),
+        .alt        (dbus_alt  ),
+        .alt_addr   (d_mem_addr),
         .tmr_sel    (tmr_sel   ),
         .tmr_rdata  (tmr_rdata ),
         .ram_re     (ram_re    ),

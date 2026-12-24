@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
 
     dut->clk = 0; dut->rst_n = 0;
     dut->re = 0; dut->we = 0; dut->addr = 0; dut->wdata = 0; dut->funct3 = 0;
+    dut->dec_addr = 0; dut->alt = 0; dut->alt_addr = 0;
     dut->ram_rdata = 0; dut->wb_ack_i = 0; dut->wb_dat_i = 0; dut->wb_stall_i = 0;
     dut->eval(); tfp->dump(sim_time++);
     dut->clk = 1; dut->eval(); tfp->dump(sim_time++);
@@ -127,6 +128,7 @@ int main(int argc, char** argv) {
     Req r = gen(0);
     int stalls = 0, waits = 0, holds = 0;
 
+    bool alt_now = false; uint32_t junk = 0;
     for (int c = 0; c < 20000; c++) {
         if (!stalled) r = gen(c);
         uint32_t ram_now = any(rng);
@@ -137,6 +139,13 @@ int main(int argc, char** argv) {
         uint32_t slave_word = any(rng);
 
         dut->addr = r.addr; dut->wdata = r.wdata; dut->funct3 = r.funct3;
+        // the slave decode comes from dec_addr, or alt_addr with alt (a debugger access, which
+        // rv32i_core also muxes onto addr): half the time present it as the debugger's, with
+        // a stale MEM-stage address on dec_addr that must not matter (held while stalled)
+        if (!stalled) { alt_now = any(rng) & 1; junk = any(rng); }
+        dut->alt = alt_now;
+        dut->dec_addr = alt_now ? junk : r.addr;
+        dut->alt_addr = alt_now ? r.addr : junk;
         dut->re = r.re; dut->we = r.we;
         dut->ram_rdata = ram_now;
         dut->wb_ack_i = ack;
@@ -206,7 +215,7 @@ int main(int argc, char** argv) {
     }
 
     // a request taken and not acked: reset has to drop cyc
-    dut->addr = kIoBase; dut->re = 1; dut->we = 0; dut->wb_stall_i = 0; dut->wb_ack_i = 0;
+    dut->addr = kIoBase; dut->dec_addr = kIoBase; dut->alt = 0; dut->re = 1; dut->we = 0; dut->wb_stall_i = 0; dut->wb_ack_i = 0;
     dut->clk = 0; dut->eval();
     dut->clk = 1; dut->eval();
     dut->re = 0;
