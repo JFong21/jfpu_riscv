@@ -17,7 +17,9 @@ In order, no branch prediction.
   (a slow Wishbone slave can also freeze the whole pipeline, see below).
   With `DMEM_SYNC=1` a load's data is never forwarded out of WB either, so the consumer
   right behind a load waits two cycles and the one two behind waits one. That keeps the
-  block RAM's read off the EX paths, and that path was what stopped 100 MHz
+  block RAM's read off the EX paths, and that path was what stopped 100 MHz.
+  The consumer waits in EX, not ID: the check uses only pipeline flops, so a block-RAM
+  instruction memory's read never reaches the PC enable (same bubbles as checking in ID)
 - branches and jumps resolve in EX with their own comparator, so a taken one costs two flushed slots
 - `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
   forwarding them works like anything else

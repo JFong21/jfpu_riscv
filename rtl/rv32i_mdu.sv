@@ -40,7 +40,7 @@ module rv32i_mdu (
     input  logic        rst_n,
 
     input  logic        req,        // EX holds a valid M instruction
-    input  logic        hold,       // the pipeline is frozen this cycle (mem_stall): don't start
+    input  logic        hold,       // frozen (mem_stall) or operands not in (load_use): don't start
     input  logic        advance,    // ID/EX loads something new this cycle: forget the result
     input  logic [2:0]  op,         // funct3
     input  logic [31:0] a,          // op_a, op_b: rs1 and rs2 after forwarding

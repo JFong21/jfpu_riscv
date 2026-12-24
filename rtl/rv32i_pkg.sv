@@ -98,6 +98,10 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
+        // EX-side load-use check (rv32i_hazard_unit): which sources the instruction reads.
+        // Up top like the trap fields, and a flush leaves them alone (the check is gated by valid)
+        logic        uses_rs1;
+        logic        uses_rs2;
         // traps, up top so the older fields keep their bit positions. a flush doesn't clear
         // these: everything in EX that reads them is gated by valid, which it does clear
         logic        Mdu;        // M extension: funct3 is the op, rv32i_mdu computes it

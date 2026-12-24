@@ -352,6 +352,12 @@ Side benefit: EX/MEM and MEM/WB each carry 64 fewer bits, because
 
 ### 15. `rtl/rv32i_hazard_unit.sv`
 
+> **Current design differs.** This section is the original plan: load-use checked in ID
+> against the load in EX. The core now checks it one stage later, in EX against the load in
+> MEM (or WB with `DMEM_SYNC=1`), from flops only, so the instruction memory's read stays off
+> the PC enable; the consumer waits in EX with the same bubbles. See the header of
+> `rtl/rv32i_hazard_unit.sv` and the operand refresh in `rtl/rv32i_pipe_id_ex.sv`.
+
 **Ports**
 
 | Direction | Signal | Source |
