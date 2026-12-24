@@ -130,14 +130,20 @@ module rv32i_tb_top #(
     wire        id_v    = u_core.dp.if_id_q.valid;
     wire        lu      = u_core.dp.load_use;
     wire        redir   = u_core.dp.redirect_taken;
-    wire        hz_ex1  = u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd != 0 &&
-                          u_core.dp.uses_rs1 && u_core.dp.id_ex_q.rd == u_core.dp.id_rs1;
-    wire        hz_ex2  = u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd != 0 &&
-                          u_core.dp.uses_rs2 && u_core.dp.id_ex_q.rd == u_core.dp.id_rs2;
-    wire        hz_m1   = DMEM_SYNC && u_core.dp.ex_mem_q.MemRead && u_core.dp.ex_mem_q.rd != 0 &&
-                          u_core.dp.uses_rs1 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs1;
-    wire        hz_m2   = DMEM_SYNC && u_core.dp.ex_mem_q.MemRead && u_core.dp.ex_mem_q.rd != 0 &&
-                          u_core.dp.uses_rs2 && u_core.dp.ex_mem_q.rd == u_core.dp.id_rs2;
+    // load-use, as rv32i_hazard_unit sees it from EX: hz_ex* the load one ahead (in MEM),
+    // hz_m* (LATE_LOAD) the load two ahead (in WB). The bin names (stall:ex:*, stall:mem:*)
+    // date from when the consumer waited in ID with the load in EX or MEM
+    wire        ex_u1   = ex_v && u_core.dp.id_ex_q.uses_rs1;
+    wire        ex_u2   = ex_v && u_core.dp.id_ex_q.uses_rs2;
+    wire        w_load  = u_core.dp.mem_wb_q.RegWrite && u_core.dp.mem_wb_q.WBSel == 2'b01;
+    wire        hz_ex1  = u_core.dp.ex_mem_q.MemRead && m_rd != 0 && ex_u1 && m_rd == ex_rs1;
+    wire        hz_ex2  = u_core.dp.ex_mem_q.MemRead && m_rd != 0 && ex_u2 && m_rd == ex_rs2;
+    wire        hz_m1   = DMEM_SYNC && w_load && w_rd != 0 && ex_u1 && w_rd == ex_rs1;
+    wire        hz_m2   = DMEM_SYNC && w_load && w_rd != 0 && ex_u2 && w_rd == ex_rs2;
+    // the load-use flags (computed a cycle ahead in rv32i_datapath) against the direct compare
+    always_ff @(posedge clk)
+        if (rst_n && u_core.dp.load_use != u_core.dp.load_use_ref)
+            $error("load-use flags say %0d, the direct compare %0d", u_core.dp.load_use, u_core.dp.load_use_ref);
     // a load-use stall that holds for two cycles of its own; a bus freeze doesn't count
     logic       lu_q;
     always_ff @(posedge clk or negedge rst_n)
@@ -252,7 +258,7 @@ module rv32i_tb_top #(
         ex_csr && !irq && fa == 2'b10,                               // trap:csr_src_fwd_wb
         ex_csr && !irq && fa == 2'b01,                               // trap:csr_src_fwd_mem
         irq && u_core.dp.ex_mem_q.MemRead,                           // trap:irq_older_load
-        irq && lu,                                                   // trap:irq_during_stall
+        u_core.dp.irq_pending && lu,                                 // trap:irq_during_stall
         irq && u_core.dp.id_ex_q.Trap,                               // trap:irq_beats_exc
         irq && u_core.dp.id_ex_q.Mret,                               // trap:irq_kills_mret
         irq && u_core.dp.id_ex_q.Csr,                                // trap:irq_kills_csr
@@ -261,11 +267,12 @@ module rv32i_tb_top #(
         irq && redir,                                                // trap:irq_beats_redirect
         exc && id_v,                                                 // trap:exc_kills_id
         irq && id_v,                                                 // trap:irq_kills_id
-        // stall:ld_x0 - load to x0 in EX, ID reads x0: must not stall
-        lu && u_core.dp.id_ex_q.MemRead && u_core.dp.id_ex_q.rd == 0 &&
-            ((u_core.dp.uses_rs1 && u_core.dp.id_rs1 == 0) || (u_core.dp.uses_rs2 && u_core.dp.id_rs2 == 0)) &&
+        // stall:ld_x0 - load to x0 in MEM, EX reads x0: must not stall
+        lu && u_core.dp.ex_mem_q.MemRead && m_rd == 0 &&
+            ((ex_u1 && ex_rs1 == 0) || (ex_u2 && ex_rs2 == 0)) &&
             !hz_ex1 && !hz_ex2 && !hz_m1 && !hz_m2,
-        (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && u_core.dp.mem_wb_q.WBSel == 2'b01,  // fwd_wb:load
+        // fwd_wb:load - only when EX uses it: a held instruction's forwarding mux result is dropped
+        !lu && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && u_core.dp.mem_wb_q.WBSel == 2'b01,
         redir && id_v,                                               // redirect:kills_id
         redir && ex_jalr, redir && ex_jal, redir && ex_br,
         lu && redir,                                                 // stall:with_redirect

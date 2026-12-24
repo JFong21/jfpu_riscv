@@ -10,6 +10,11 @@
 // M_EXT adds the M extension: rv32i_mdu computes it over several cycles while the M instruction
 // waits in EX. mdu_busy holds IF/ID/EX (MEM and WB drain, EX/MEM gets bubbles), see rv32i_mdu
 //
+// a load's consumer waits in EX (rv32i_hazard_unit load_use), the same way an M instruction
+// does: IF/ID/EX hold, MEM and WB drain, EX/MEM gets bubbles and EX commits nothing. While it
+// waits, ID/EX takes whatever WB writes to its source registers (operand refresh), since the
+// forwarding paths it was counting on drain away
+//
 // mem_stall (rv32i_dbus) freezes the whole pipeline for a cycle: every pipeline register
 // holds, EX commits nothing (no trap, CSR write, mret or retire), and WB doesn't write the
 // register file. Only the bus access that caused it moves on. See docs/interrupts.md
@@ -78,25 +83,28 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign pc_plus_4 = pc + 32'h4;
 
     logic [31:0] id_instr;
+    logic [31:0] id_raw;        // the same before the valid gate: see the register numbers in ID
 
     generate
         if (IMEM_SYNC) begin : g_imem_sync
             // the BRAM's read register is IF/ID's instruction field - it clocks mem[pc] on the
             // same edge IF/ID takes pc, so the two land together
             // a stall has to hold it too, so re-read the instruction already sitting in ID
-            // steered off load_use, not if_id_en: that one carries redirect_taken, and a
-            // redirect flushes whatever comes out anyway
-            // mem_stall and mdu_busy hold IF/ID as well, so they re-read the same way
+            // steered off the holds, not if_id_en: that one carries redirect_taken, and a
+            // redirect flushes whatever comes out anyway. load_use (EX waits on a load) and
+            // mdu_busy are flops a LUT or two deep; mem_stall comes from the bus ack
             assign imem_addr = (load_use || mem_stall || mdu_busy) ? if_id_q.pc : pc;
 
             // a flushed or reset IF/ID has valid=0, and the BRAM output under it is stale
             assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
+            assign id_raw   = imem_rdata;
         end else begin : g_imem_async
             assign imem_addr = pc;
 
             // same valid gate as the sync side: the flush leaves instr alone, so this
             // is what makes a killed instruction inert here
             assign id_instr  = if_id_q.valid ? if_id_q.instr : 32'h00000013;
+            assign id_raw    = if_id_q.instr;
         end
     endgenerate
 
@@ -133,8 +141,12 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign opcode    = id_instr[6:0];
     assign id_funct3 = id_instr[14:12];
     assign funct7    = id_instr[31:25];
-    assign id_rs1    = id_instr[19:15];
-    assign id_rs2    = id_instr[24:20];
+    // the source register numbers skip the valid gate: they address the register file and
+    // ride to EX for the forwarding and load-use compares, and none of that does anything for a
+    // bubble (no RegWrite, no uses_rs1/2, valid low). With a block-RAM instruction memory this
+    // keeps the gate's LUT and a 130-load net off the path from the BRAM into ID/EX
+    assign id_rs1    = id_raw[19:15];
+    assign id_rs2    = id_raw[24:20];
     assign id_rd     = id_instr[11:7];
 
     rv32i_control_unit #(.M_EXT(M_EXT)) u_control_unit (
@@ -183,6 +195,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     );
 
     assign id_ex_d = '{
+        uses_rs1:  uses_rs1,
+        uses_rs2:  uses_rs2,
         pc:        if_id_q.pc,
         pc_plus_4: if_id_q.pc_plus_4,
         rs1_val:   rd1,
@@ -211,15 +225,47 @@ module rv32i_datapath import rv32i_pkg::*; #(
         valid:     if_id_q.valid
     };
 
+    // ---- load-use flags (rv32i_hazard_unit): does the instruction in EX read the register of
+    // a load in MEM (hit_mem) or in WB (hit_wb)? Kept in flops, computed a cycle ahead from
+    // where the instructions are now:
+    //   - frozen (mem_stall): nothing moves, keep them
+    //   - EX moves on (id_ex_en): next cycle EX holds what is in ID now, MEM what is in EX
+    //     now, WB what is in MEM now. So compare ID against EX and against MEM. A redirect
+    //     flushes ID/EX's valid instead, and load_use is gated by valid
+    //   - EX held (load_use or mdu_busy): EX keeps its instruction, MEM gets a bubble, WB gets
+    //     what is in MEM now. So hit_mem clears and hit_wb is this cycle's MEM compare
+    function automatic logic reads(input logic u1, input logic u2, input logic [4:0] rs1,
+                                   input logic [4:0] rs2, input logic ld, input logic [4:0] rd);
+        return ld && (rd != 5'd0) && ((u1 && rd == rs1) || (u2 && rd == rs2));
+    endfunction
+    logic hit_mem_q, hit_wb_q, ex_reads_mem, ex_reads_wb, load_use_ref;
+    assign ex_reads_mem = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
+                                ex_mem_q.MemRead, ex_mem_q.rd);
+    assign ex_reads_wb  = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
+                                mem_wb_q.RegWrite && mem_wb_q.WBSel == 2'b01, mem_wb_q.rd);
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            hit_mem_q <= 1'b0;
+            hit_wb_q  <= 1'b0;
+        end else if (!mem_stall) begin
+            if (id_ex_en) begin
+                hit_mem_q <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, id_ex_q.MemRead, id_ex_q.rd);
+                hit_wb_q  <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, ex_mem_q.MemRead, ex_mem_q.rd);
+            end else begin
+                hit_mem_q <= 1'b0;
+                hit_wb_q  <= ex_reads_mem;
+            end
+        end
+    end
+    // the direct compare, for checking only (nothing reads it, so synthesis drops it). The
+    // cocotb testbench (dv/tb/rv32i_tb_top.sv) stops on any cycle it disagrees with load_use,
+    // and formal asserts they are equal (rv32i_isa_formal ld_flags)
+    assign load_use_ref = id_ex_q.valid && (ex_reads_mem || (DMEM_SYNC && ex_reads_wb));
+
     rv32i_hazard_unit #(.LATE_LOAD(DMEM_SYNC)) u_hazard_unit (
-        .id_rs1          (id_rs1          ),
-        .id_rs2          (id_rs2          ),
-        .id_uses_rs1     (uses_rs1        ),
-        .id_uses_rs2     (uses_rs2        ),
-        .ex_MemRead      (id_ex_q.MemRead ),
-        .ex_rd           (id_ex_q.rd      ),
-        .mem_MemRead     (ex_mem_q.MemRead),
-        .mem_rd          (ex_mem_q.rd     ),
+        .ex_valid        (id_ex_q.valid   ),
+        .hit_mem         (hit_mem_q       ),
+        .hit_wb          (hit_wb_q        ),
         .redirect_taken  (redirect_any    ),
         .mem_stall       (mem_stall       ),
         .ex_busy         (mdu_busy        ),
@@ -231,13 +277,23 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .load_use        (load_use        )
     );
 
+    // operand refresh (rv32i_pipe_id_ex): EX held on a load takes what WB writes to its
+    // sources. Gated by !mem_stall, the one edge the register file takes it on too
+    logic wb_wr, upd1, upd2;
+    assign wb_wr = mem_wb_q.RegWrite && !mem_stall && (mem_wb_q.rd != 5'd0);
+    assign upd1  = load_use && wb_wr && (mem_wb_q.rd == id_ex_q.rs1);
+    assign upd2  = load_use && wb_wr && (mem_wb_q.rd == id_ex_q.rs2);
+
     rv32i_pipe_id_ex  u_pipe_id_ex (
-        .clk    (clk        ),
-        .rst_n  (rst_n      ),
-        .en     (id_ex_en   ),
-        .flush  (id_ex_flush),
-        .d      (id_ex_d    ),
-        .q      (id_ex_q    )
+        .clk     (clk        ),
+        .rst_n   (rst_n      ),
+        .en      (id_ex_en   ),
+        .flush   (id_ex_flush),
+        .d       (id_ex_d    ),
+        .upd1    (upd1       ),
+        .upd2    (upd2       ),
+        .upd_val (wb_data    ),
+        .q       (id_ex_q    )
     );
 
 
@@ -328,8 +384,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] trap_vector, mepc, trap_tval, exc_tval, csr_rdata;
 
     assign ex_v  = id_ex_q.valid;
-    // nothing in EX commits while the pipeline is frozen, or while an M instruction waits
-    assign ex_go = ex_v && !mem_stall && !mdu_busy;
+    // nothing in EX commits while the pipeline is frozen, while an M instruction waits, or
+    // while EX waits on a load (its operands aren't in yet)
+    assign ex_go = ex_v && !mem_stall && !mdu_busy && !load_use;
 
     assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
     assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
@@ -404,7 +461,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .clk      (clk                          ),
                 .rst_n    (rst_n                        ),
                 .req      (id_ex_q.valid && id_ex_q.Mdu ),
-                .hold     (mem_stall                    ),
+                .hold     (mem_stall || load_use        ),   // operands not in yet
                 .advance  (id_ex_en || id_ex_flush      ),
                 .op       (id_ex_q.funct3               ),
                 .a        (op_a                         ),
@@ -434,16 +491,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // store_data taps op_b, upstream of the ALUSrcB mux
     // a store sets ALUSrcB, so the ALU never sees rs2 at all
     // a trap kills the instruction here: none of its effects go on to MEM. Neither does an
-    // M instruction still waiting for its result: EX/MEM gets a bubble each cycle until then
+    // M instruction still waiting for its result, or one waiting on a load: EX/MEM gets a
+    // bubble each cycle until then
     assign ex_mem_d = '{
         ex_result:  ex_result,
         store_data: op_b,
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
         WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy,
-        MemRead:    id_ex_q.MemRead  && !trap,
-        MemWrite:   id_ex_q.MemWrite && !trap,
+        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use,
+        MemRead:    id_ex_q.MemRead  && !trap && !load_use,
+        MemWrite:   id_ex_q.MemWrite && !trap && !load_use,
         valid:      retire
     };
 

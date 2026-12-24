@@ -400,9 +400,12 @@ module rv32i_isa_formal #(
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
     // an M instruction waits at most 5 cycles of its own (ALTOPS: 4 for a multiply, 5 for the
-    // 2-step divide), bus waits not counted, and nothing commits in EX meanwhile
-    always @(posedge clk) mbusy <= (!rst_n || !dut.mdu_busy) ? 4'd0 : stall ? mbusy :
+    // 2-step divide), bus waits not counted, nor the cycles it first waits in EX on a load
+    // (load_use: the unit hasn't started), and nothing commits in EX meanwhile
+    always @(posedge clk) mbusy <= (!rst_n || !dut.mdu_busy) ? 4'd0 : (stall || dut.load_use) ? mbusy :
                                    (mbusy == 4'hf ? mbusy : mbusy + 4'd1);
+    // the hazard unit's load-use flags (computed a cycle ahead) agree with the direct compare
+    always @(*) if (rst_n) ld_flags: assert(dut.load_use == dut.load_use_ref);
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
         if (dut.mdu_busy) begin
             mdu_live: assert(mbusy < 4'd5);     // mbusy = busy cycles before this one
@@ -510,7 +513,7 @@ module rv32i_isa_formal #(
     always @(*) begin
         c_fwd_mem:  cover(rst_n && dut.id_ex_q.valid && dut.fwd_a == 2'b01);
         c_fwd_wb:   cover(rst_n && dut.id_ex_q.valid && dut.fwd_b == 2'b10);
-        c_loaduse:  cover(rst_n && dut.load_use && dut.if_id_q.valid);
+        c_loaduse:  cover(rst_n && dut.load_use && dut.id_ex_q.valid);
         c_taken:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100011 && wb_next != wb_pc + 4);
         c_store:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b0100011);
         c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);

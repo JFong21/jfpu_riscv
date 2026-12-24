@@ -72,6 +72,10 @@ the two extreme memory configurations only.
 | DMEM_SYNC: consumer two behind a load not stalled | reg (`reg_rs2`, i0d1) |
 | SRA computed as SRL | alu (`insn_rd_data`) |
 | load-use stall ignores rs2 | reg (`reg_rs2`) |
+| a held consumer doesn't take WB's write of its source (no operand refresh) | reg (`reg_*`, i0d1) |
+| EX commits while it waits on a load | pc |
+| a store waiting on a load reaches memory | pc (`mem_valid`) |
+| an M instruction starts before its load-use wait ends | reg |
 | JALR target without bit 0 cleared | ctrl (`insn_next`) |
 | a trapped store still reaches memory | trap (`mem_valid`) |
 | mepc = pc + 4 | trap (`trap_mepc`, `mret_next`) |

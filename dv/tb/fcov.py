@@ -185,10 +185,10 @@ PIPE_EVENTS = [
     "fwd_prio:a", "fwd_prio:b",             # EX/MEM and MEM/WB both have the reg, MEM wins
     "fwd_x0:mem", "fwd_x0:wb",              # an x0 write sits where a forward would match
     "rf_bypass:rs1", "rf_bypass:rs2",       # register file write-first bypass used in ID
-    "stall:ex:rs1", "stall:ex:rs2",         # load in EX, consumer in ID
-    "stall:mem:rs1", "stall:mem:rs2",       # LATE_LOAD: load in MEM, consumer in ID
+    "stall:ex:rs1", "stall:ex:rs2",         # load in MEM, consumer waits in EX (one behind)
+    "stall:mem:rs1", "stall:mem:rs2",       # LATE_LOAD: load in WB, consumer waits in EX (two behind)
     "stall:two_cycles",                     # stall in back-to-back cycles
-    "stall:with_redirect",                  # stall and redirect in the same cycle
+    "stall:with_redirect",                  # a held branch's (stale) compare says taken: hold wins
     "redirect:branch", "redirect:jal", "redirect:jalr",
     "redirect:kills_id",                    # a valid instruction in ID was flushed
     "fwd_wb:load",                          # WB forwards a load's data into EX
@@ -198,7 +198,7 @@ PIPE_EVENTS = [
     "trap:irq_beats_redirect",              # interrupt on a taken branch/jump: trap wins
     "trap:irq_kills_load", "trap:irq_kills_store", "trap:irq_kills_csr", "trap:irq_kills_mret",
     "trap:irq_beats_exc",                   # interrupt on an ecall/ebreak/illegal
-    "trap:irq_during_stall",                # interrupt while ID waits on a load
+    "trap:irq_during_stall",                # interrupt due while EX waits on a load: it waits too
     "trap:irq_older_load",                  # the load ahead in MEM still completes
     "trap:csr_src_fwd_mem", "trap:csr_src_fwd_wb",  # a CSR write's rs1 forwarded
     "trap:pending_masked_ie",               # a line high but its mie bit clear
@@ -240,7 +240,7 @@ PIPE_EVENTS = [
     "mdu:irq_waits",                        # an interrupt comes due while it runs
     "mdu:irq_takes",                        # ... and is taken on it once the result is in
     "mdu:back_to_back",                     # the next M instruction starts right away
-    "mdu:busy_load_use",                    # ID waits on a load in MEM meanwhile (LATE_LOAD)
+    "mdu:busy_load_use",                    # the M instruction itself waits on a load first
     "mdu:mul_done", "mdu:div_done",         # each kind finished
     "mdu:result_fwd:mem", "mdu:result_fwd:wb",  # its result forwarded on from EX/MEM, MEM/WB
     "mdu:busy_redirect",                    # never: a redirect while it waits
@@ -250,8 +250,7 @@ PIPE_EVENTS = [
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
 CFG_ONLY = {
     "stall:mem:rs1": "d1", "stall:mem:rs2": "d1", "stall:two_cycles": "d1",
-    "stall:with_redirect": "d1", "fwd_wb:load": "d0",
-    "mdu:busy_load_use": "d1",
+    "fwd_wb:load": "d0",
 }
 # a hit on one of these is a bug
 ILLEGAL = {

@@ -5,6 +5,13 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- timing: a load's consumer now waits in EX instead of ID (`rv32i_hazard_unit` checks ID/EX
+  against the load in MEM, or in WB with `DMEM_SYNC=1`, all flops). With `IMEM_SYNC=1` the
+  instruction memory's read no longer reaches the PC and pipeline enables: BRAM -> decode ->
+  register compare -> `pc_en` was the core's longest path. Same bubbles, same cycle count on
+  every firmware test. While it waits, ID/EX takes WB's writes to its source registers
+  (operand refresh). The source register numbers in ID skip the valid gate. No port or
+  parameter changes. Open-source estimate only (JFPU-CNN-SOC study/timing), not Vivado
 - the M extension (docs/m_extension.md): `rv32i_mdu` in EX, `mul`/`mulh`/`mulhsu`/`mulhu` in
   4 extra cycles, `div`/`divu`/`rem`/`remu` in 35, divide by zero and overflow as the spec
   says (no trap). **New parameter `M_EXT`** (default 1); `misa` reads `0x4000_1100`. An M

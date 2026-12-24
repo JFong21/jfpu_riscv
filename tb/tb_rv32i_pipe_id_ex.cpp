@@ -12,7 +12,7 @@
 #include "Vrv32i_pipe_id_ex.h"
 #include "pipe_reg_model.hpp"
 
-typedef Payload<232> IdEx;   // 193 + the trap fields (Csr, Mret, Trap, TrapCause, instr) on top
+typedef Payload<234> IdEx;   // 193 + the trap fields (Csr, Mret, Trap, TrapCause, instr) + uses_rs1/2 on top
 
 // bit 0 is the last declared member of id_ex_t, counting up
 static const int kValidLsb    = 0;
@@ -22,6 +22,8 @@ static const int kBranchLsb   = 5;
 static const int kMemWriteLsb = 6;
 static const int kMemReadLsb  = 7;
 static const int kRegWriteLsb = 8;
+static const int kRs2ValLsb   = 65;  // 32 bits
+static const int kRs1ValLsb   = 97;  // 32 bits
 
 static int pass_count = 0;
 static int fail_count = 0;
@@ -105,6 +107,26 @@ int main(int argc, char** argv) {
     dut->en = 1; dut->flush = 0;
     tick(dut, tfp);
     check(third.matches(dut->q), "normal capture resumes after a bubble");
+
+    // operand refresh: held, upd1/upd2 write upd_val into rs1_val/rs2_val and nothing else
+    IdEx fourth;
+    fourth.randomize(rng);
+    fourth.store(dut->d);
+    dut->en = 0; dut->upd1 = 1; dut->upd_val = 0x1234abcd;
+    tick(dut, tfp);
+    IdEx want = third;
+    want.place(kRs1ValLsb, 32, 0x1234abcd);
+    check(want.matches(dut->q), "held: upd1 refreshes rs1_val only");
+    dut->upd1 = 0; dut->upd2 = 1; dut->upd_val = 0x0badf00d;
+    tick(dut, tfp);
+    want.place(kRs2ValLsb, 32, 0x0badf00d);
+    check(want.matches(dut->q), "held: upd2 refreshes rs2_val only");
+    dut->upd1 = 1; dut->upd2 = 1; dut->upd_val = 0x5a5a5a5a;
+    dut->en = 1;
+    tick(dut, tfp);
+    check(fourth.matches(dut->q), "en=1 takes d, the refresh is ignored");
+    dut->upd1 = 0; dut->upd2 = 0;
+    third = fourth;
 
     // ten random payloads back to back
     for (int i = 0; i < 10; i++) {
