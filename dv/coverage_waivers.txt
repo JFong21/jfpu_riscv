@@ -52,19 +52,19 @@ rv32i_base_mem.sv:15      v_branch if         # $readmemh path: this testbench l
 # The functional model covers the same cases directly: <op>:off0..3 and <op>:io_off0..3
 # for every load and store width, the sign/zero-extend value bins, and the 14
 # wb:*_sel_* lane bins.
-rv32i_pkg.sv:176  v_line  case   # store_lanes sb: no counter (sb:off0..3, wb:wr_sel_0001..1000)
-rv32i_pkg.sv:177  v_line  case   # store_lanes sh: no counter (sh:off0..3, wb:wr_sel_0011/1100)
-rv32i_pkg.sv:178  v_line  case   # store_lanes sw: no counter (sw:off0..3, wb:wr_sel_1111)
-rv32i_pkg.sv:179  v_line  case   # store_lanes default: no counter
-rv32i_pkg.sv:199  v_line  case   # load_lanes lb/lbu: no counter (lb/lbu:off0..3, wb:rd_sel_*)
-rv32i_pkg.sv:200  v_line  case   # load_lanes lh/lhu: no counter (lh/lhu:off0..3, wb:rd_sel_*)
-rv32i_pkg.sv:201  v_line  case   # load_lanes lw: no counter (lw:off0..3, wb:rd_sel_1111)
-rv32i_pkg.sv:202  v_line  case   # load_lanes default: no counter
-rv32i_pkg.sv:214  v_line  case   # load_extend lb: no counter (lb:off0..3, lb:val_neg/pos)
-rv32i_pkg.sv:215  v_line  case   # load_extend lh: no counter (lh:off0..3, lh:val_neg/pos)
-rv32i_pkg.sv:216  v_line  case   # load_extend lw: no counter (lw:off0..3)
-rv32i_pkg.sv:217  v_line  case   # load_extend lbu: no counter (lbu:off0..3, lbu:val_msb)
-rv32i_pkg.sv:218  v_line  case   # load_extend lhu: no counter (lhu:off0..3, lhu:val_msb)
-rv32i_pkg.sv:219  v_line  case   # load_extend default: no counter (non-loads in MEM hit it every cycle)
+rv32i_pkg.sv:177  v_line  case   # store_lanes sb: no counter (sb:off0..3, wb:wr_sel_0001..1000)
+rv32i_pkg.sv:178  v_line  case   # store_lanes sh: no counter (sh:off0..3, wb:wr_sel_0011/1100)
+rv32i_pkg.sv:179  v_line  case   # store_lanes sw: no counter (sw:off0..3, wb:wr_sel_1111)
+rv32i_pkg.sv:180  v_line  case   # store_lanes default: no counter
+rv32i_pkg.sv:200  v_line  case   # load_lanes lb/lbu: no counter (lb/lbu:off0..3, wb:rd_sel_*)
+rv32i_pkg.sv:201  v_line  case   # load_lanes lh/lhu: no counter (lh/lhu:off0..3, wb:rd_sel_*)
+rv32i_pkg.sv:202  v_line  case   # load_lanes lw: no counter (lw:off0..3, wb:rd_sel_1111)
+rv32i_pkg.sv:203  v_line  case   # load_lanes default: no counter
+rv32i_pkg.sv:215  v_line  case   # load_extend lb: no counter (lb:off0..3, lb:val_neg/pos)
+rv32i_pkg.sv:216  v_line  case   # load_extend lh: no counter (lh:off0..3, lh:val_neg/pos)
+rv32i_pkg.sv:217  v_line  case   # load_extend lw: no counter (lw:off0..3)
+rv32i_pkg.sv:218  v_line  case   # load_extend lbu: no counter (lbu:off0..3, lbu:val_msb)
+rv32i_pkg.sv:219  v_line  case   # load_extend lhu: no counter (lhu:off0..3, lhu:val_msb)
+rv32i_pkg.sv:220  v_line  case   # load_extend default: no counter (non-loads in MEM hit it every cycle)
 rv32i_pkg.sv:81   v_line  case   # csr_exists, the implemented CSRs: no counter (csr:rd:* for every one)
 rv32i_pkg.sv:82   v_line  case   # csr_exists default: no counter (illegal:csr_addr)

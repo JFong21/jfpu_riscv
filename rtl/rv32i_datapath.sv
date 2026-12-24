@@ -245,9 +245,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // the prediction is only usable if this is a branch or jal with the offset it was made with
     // (always so for a hit, since the tag is the whole pc and the instruction memory is read
     // only; checked anyway, so a wrong table can only cost cycles). imm[1] set would be a
-    // misaligned target: never predicted, the table never holds one
-    logic bp_ok;
-    assign bp_ok = (Branch || (Jump && !JumpSrc)) && (imm[20:2] == if_id_q.bp_off) && !imm[1];
+    // misaligned target: never predicted, the table never holds one.
+    // Straight off the instruction bits, not the control unit and imm_gen: with a block-RAM
+    // instruction memory those put the check at ~9.7 ns (est) from the BRAM. The opcode and
+    // funct3 tests are the control unit's for a legal branch (OP_BRANCH, funct3 not 01x) and
+    // jal; the offsets are imm_gen's IMM_B and IMM_J bits 20:1
+    logic        bp_ok, bp_isb, bp_isj;
+    logic [20:1] bp_bimm, bp_jimm;
+    assign bp_isb  = id_instr[6:0] == OP_BRANCH && id_instr[14:13] != 2'b01;
+    assign bp_isj  = id_instr[6:0] == OP_JAL;
+    assign bp_bimm = {{9{id_instr[31]}}, id_instr[7], id_instr[30:25], id_instr[11:8]};
+    assign bp_jimm = {id_instr[31], id_instr[19:12], id_instr[20], id_instr[30:21]};
+    assign bp_ok   = (bp_isb && bp_bimm[20:2] == if_id_q.bp_off && !bp_bimm[1]) ||
+                     (bp_isj && bp_jimm[20:2] == if_id_q.bp_off && !bp_jimm[1]);
 
     assign id_ex_d = '{
         bp_hit:    if_id_q.bp_hit,

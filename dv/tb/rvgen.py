@@ -1057,6 +1057,10 @@ class Gen:
         if vectored:
             self.emit("ori x28, x28, 1")
         self.emit("csrw mtvec, x28")
+        # every mscratch bit both ways, whatever values the random code happens to write
+        self.emit("li x28, -1")
+        self.emit("csrw mscratch, x28")
+        self.emit("csrw mscratch, x0")
         self.emit(f"li x28, {self.r.choice([0, 0x8, 0x80, 0x800, 0x808, 0x880, 0x888, 0x888]):#x}")
         self.emit("csrw mie, x28")
         if self.r.random() < 0.8:
