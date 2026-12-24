@@ -110,11 +110,30 @@ the two extreme memory configurations only.
 | multiply result taken a cycle early | alu (`insn_rd_data`) |
 | finished result not cleared when the instruction leaves EX | alu |
 | interrupt taken in the middle of a computation | trap (`mdu_hold`) |
+| branch prediction: the ID check (`bp_ok`) ignored | pc (`pc_cont`) |
+| branch prediction: the offset not compared | pc (`pc_cont`, i1d1) |
+| branch prediction: `jalr` taken for a predictable `jal` | trap (`pc_cont`) |
+| a predicted branch that falls through isn't corrected | ctrl (`insn_next`) |
+| a predicted `jal` redirects again (to pc + 4) | ctrl (`insn_next`, i1d1) |
+| a predicted branch that falls through is sent to its target | ctrl (`insn_next`, i1d0) |
+| a replayed instruction also retires | ctrl (`insn_next`) |
+| a replayed store reaches memory | trap (`mem_valid`) |
+| a replay refetches the next instruction instead of itself | trap (`pc_cont`) |
+| predicted target adds the offset unsigned | pc (`pc_cont`) |
 
 The JALR mutant was first *missed*: the harness assumed the pipeline's own jump target was
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption
 is now stated on the spec's target. Assumptions that talk about the design's outputs instead
 of its inputs are the classic way a formal check goes blind.
+
+Seven of the branch-prediction mutants were first *missed* too, for two reasons worth
+remembering. The pc check follows the pipeline's own redirects (`mem_next` is where the
+pipeline really went), so it can't tell a redirect to the wrong place from a right one; only
+the spec comparison (`insn_next`) can. And a replay needs a stale table entry: a taken branch
+has to retire and then be fetched again as something else, ~9 steps, and what the replay then
+does wrong reaches WB a few steps after that, past depth 12. A mutant that can't be reached
+inside the depth passes for the wrong reason, so check where a mutant's first failure could
+possibly appear before picking its task.
 
 One M mutant is left to simulation on purpose: with `IMEM_SYNC=1`, not re-reading the
 instruction memory at `if_id_q.pc` while the M unit is busy. Formal can't see it, because the

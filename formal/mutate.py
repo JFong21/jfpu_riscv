@@ -133,33 +133,39 @@ MUTANTS = {
         "assign irq_take    = (ex_go || ex_v && mdu_busy) && irq_pending;", "trap_i0d0"),
     # branch prediction (rv32i_btb, docs/branch_prediction.md): each one sends fetch down the
     # wrong path or lets a replayed instruction act. Only correctness: a predictor that guesses
-    # badly but is always checked (no pending-update miss, a wrong counter) is invisible here
+    # badly but is always checked (no pending-update miss, a wrong counter) is invisible here.
+    # A replay needs a stale entry: a taken branch retires, is fetched again as something else,
+    # and that one reaches EX, about 9 steps; seeing what the replay did wrong takes a few more,
+    # past the pc tasks' depth 12, so those mutants run on the trap tasks (depth 16, which check
+    # pc_cont and mem_valid too). A wrong redirect target only shows against the spec
+    # (insn_next, the ctrl tasks): the pc tasks follow the pipeline's own redirects.
+    # Not here: rv32i_pipe_id_ex clearing bp_pt/bp_rp on a flush. A flushed slot also loses
+    # valid, Branch and Jump, so a stale bp_pt/bp_rp there changes nothing; the clears just
+    # keep the bubble tidy in waveforms
     "bp_ok_unchecked": ("rv32i_datapath.sv",
         "assign bp_ok   = (bp_isb", "assign bp_ok   = 1'b1 || (bp_isb", "pc_i0d0"),
     "bp_offset_unchecked": ("rv32i_datapath.sv",
         "bp_bimm[20:2] == if_id_q.bp_off", "1'b1", "pc_i1d1"),
     "bp_jal_is_branch": ("rv32i_datapath.sv",
-        "assign bp_isj  = id_instr[6:0] == OP_JAL;", "assign bp_isj  = id_instr[6:0] == OP_JALR;", "pc_i0d0"),
+        "assign bp_isj  = id_instr[6:0] == OP_JAL;", "assign bp_isj  = id_instr[6:0] == OP_JALR;", "trap_i0d0"),
     "bp_no_fallthrough": ("rv32i_datapath.sv",
         ".funct3          (id_ex_q.funct3 ^ {2'b00, id_ex_q.bp_pt}),",
-        ".funct3          (id_ex_q.funct3                       ),", "pc_i0d0"),
+        ".funct3          (id_ex_q.funct3                       ),", "ctrl_i0d0"),
     "bp_jal_redirects": ("rv32i_datapath.sv",
         ".Jump            (id_ex_q.Jump && !id_ex_q.bp_pt      ),",
-        ".Jump            (id_ex_q.Jump                        ),", "pc_i1d1"),
+        ".Jump            (id_ex_q.Jump                        ),", "ctrl_i1d1"),
     "bp_fix_to_target": ("rv32i_datapath.sv",
         "bp_pt                                 ? id_ex_q.pc_plus_4 :",
         "bp_pt                                 ? redirect_target   :", "ctrl_i1d0"),
-    "bp_flush_keeps": ("rv32i_pipe_id_ex.sv",
-        "q.bp_pt    <= 1'b0;", "q.bp_pt    <= q.bp_pt;", "pc_i0d1"),
     "bp_replay_retires": ("rv32i_datapath.sv",
         "assign retire              = ex_go && !trap && !replay_take;",
-        "assign retire              = ex_go && !trap;", "pc_i0d0"),
+        "assign retire              = ex_go && !trap;", "ctrl_i0d0"),
     "bp_replay_stores": ("rv32i_datapath.sv",
         "MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp,",
-        "MemWrite:   id_ex_q.MemWrite && !trap && !load_use,", "mem_i0d0"),
+        "MemWrite:   id_ex_q.MemWrite && !trap && !load_use,", "trap_i0d0"),
     "bp_replay_to_next": ("rv32i_datapath.sv",
         "bp_rp                                 ? id_ex_q.pc       :",
-        "bp_rp                                 ? id_ex_q.pc_plus_4 :", "pc_i1d0"),
+        "bp_rp                                 ? id_ex_q.pc_plus_4 :", "trap_i0d0"),
     "btb_target_unsigned": ("rv32i_btb.sv",
         "assign target = pc + {{11{r_ent.off[18]}}, r_ent.off, 2'b00};",
         "assign target = pc + {11'd0, r_ent.off, 2'b00};", "pc_i0d0"),

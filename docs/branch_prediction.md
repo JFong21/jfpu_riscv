@@ -89,8 +89,8 @@ compare is the latest signal in EX. The predictor stays off both:
   comes out is the redirect itself. `bp_pt` is a flop and only reaches the compare's select
   inputs, so the logic after the compare is exactly what it was without a predictor. (The
   first version XORed the prediction in after the compare; place and route put
-  compare -> redirect -> flush on the critical path and the core lost ~8% of its median
-  Fmax. Folding it in got that back.)
+  compare -> redirect -> flush on the critical path. Folding it in took that path off
+  nextpnr's critical list for good.)
 - Every select of the redirect target is a flop (`bp_pt`, `bp_rp`, plus the early trap
   signals). The target of a predicted branch that falls through is `pc_plus_4` from ID/EX.
 - The table's write enable is a flop: the update is registered, so the compare doesn't
@@ -154,8 +154,13 @@ was already the core's worst on main; the predictor doesn't lengthen it.
   a pc a different instruction each time it is fetched, so stale entries and replays happen
   in the proof even though they never happen on hardware; `c_bp_hit`, `c_bp_wrong`,
   `c_bp_jal` and `c_bp_rp` show each case is reached (step 8, well inside the depth).
-  `formal/mutate.py` has nine predictor mutants (checks removed, wrong fix-up targets,
-  a replay that retires or stores, an unsigned offset), each caught.
+  `formal/mutate.py` has ten predictor mutants (checks removed, wrong fix-up targets,
+  a replay that retires, stores or skips the instruction, an unsigned offset), each caught.
+  Seven of them were first missed: they were on the pc tasks, which follow the pipeline's
+  own redirects and stop at depth 12. A wrong redirect target only shows against the spec
+  (`insn_next`, ctrl tasks), and a replay's damage only shows ~14 steps in, so those run on
+  the depth-16 trap tasks. A tenth candidate (a flush that keeps `bp_pt`) turned out to
+  change nothing: the flushed slot also loses valid, Branch and Jump.
 - dv (`make -C dv cov-regress`): 18 `pipe:bp:*` bins. `bp:replay` and `bp:stale` are
   illegal there: with a real program they mean the table is broken.
 
