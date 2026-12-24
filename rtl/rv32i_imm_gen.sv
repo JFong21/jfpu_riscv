@@ -11,6 +11,7 @@ module rv32i_imm_gen import rv32i_pkg::*; (
                         imm_format == IMM_B ? {{20{instr[31]}}, instr[7], instr[30:25], instr[11:8], 1'b0} :
                         imm_format == IMM_U ? {instr[31:12], {12{1'b0}}} :
                         imm_format == IMM_J ? {{12{instr[31]}},instr[19:12], instr[20], instr[30:21], 1'b0} :
+                        imm_format == IMM_4 ? 32'd4 :
                         '0;
 
 endmodule

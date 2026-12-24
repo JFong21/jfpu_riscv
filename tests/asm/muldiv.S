@@ -134,13 +134,13 @@ TEST_BEGIN
         csrr    t1, mcycle
         sub     t1, t1, t0
         sub     t1, t1, s4
-        CHECK(22, t1, 4)
+        CYCLE_CHECK(22, t1, 4)
         csrr    t0, mcycle
         div     a2, a0, a0
         csrr    t1, mcycle
         sub     t1, t1, t0
         sub     t1, t1, s4
-        CHECK(23, t1, 35)
+        CYCLE_CHECK(23, t1, 35)
 
         // ---- an interrupt while divides run: taken once, on one of them, and every
         // result still right (the divide it lands on runs again after mret)

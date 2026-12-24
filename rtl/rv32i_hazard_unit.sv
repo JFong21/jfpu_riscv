@@ -35,6 +35,10 @@
 // stage moves, nothing is flushed, and the redirect waits too (EX doesn't commit while
 // frozen, see rv32i_datapath).
 //
+// refetch (rv32i_datapath, instruction cache): fetch goes back for an instruction that missed,
+// so what IF/ID would take is dropped, the same as for a redirect. Only IF/ID: the missed
+// instruction already went into EX as a bubble.
+//
 // A redirect from EX only happens when EX isn't held: a held instruction's branch compare may
 // be looking at a stale operand, and hold outranks redirect_taken below. The instruction that
 // redirects is the one in EX, so nothing younger needs to be kept.
@@ -43,6 +47,7 @@ module rv32i_hazard_unit #(
     parameter LATE_LOAD = 0
 )(
     input  logic       ex_valid,
+    input  logic       refetch,      // the instruction cache fetches a missed pc again (a flop)
     input  logic       hit_mem,      // EX reads the register the load in MEM writes (a flop)
     input  logic       hit_wb,       // EX reads the register the load in WB writes (a flop, LATE_LOAD)
     input  logic       redirect_taken,
@@ -63,7 +68,7 @@ module rv32i_hazard_unit #(
 
     assign pc_en       = !hold;
     assign if_id_en    = !hold;
-    assign if_id_flush = !hold && redirect_taken;
+    assign if_id_flush = !hold && (redirect_taken || refetch);
     assign id_ex_en    = !hold;
     assign id_ex_flush = !hold && redirect_taken;
 

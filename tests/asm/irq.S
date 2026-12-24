@@ -77,7 +77,7 @@ TEST_BEGIN
         sw      t0, 0(a7)
         lw      t1, 0(a7)
         CHECK_REG(13, t1, t0)
-        CHECK(14, s3, 0)                // not due yet
+        CYCLE_CHECK(14, s3, 0)                // not due yet
         li      t5, 200
 1:      bnez    s3, 2f
         addi    t5, t5, -1
@@ -97,7 +97,7 @@ TEST_BEGIN
         lw      t1, 0(t2)
         addi    t1, t1, -1000
         sltiu   t1, t1, 4
-        CHECK(18, t1, 1)
+        CYCLE_CHECK(18, t1, 1)
         lw      t1, 4(t2)
         CHECK(19, t1, 0)
 
@@ -141,12 +141,19 @@ TEST_BEGIN
         csrw    mtvec, t0
 
         // interrupts in the middle of real work don't disturb it: sum 1..100 while
-        // the timer fires every 20 ticks
+        // the timer fires every 20 ticks. With caches (SLOW_FLAG) a trip through the handler
+        // can take more than 20 ticks, and it would never get back to the loop: there it is
+        // 1..1000 with the timer every 500 ticks
         li      s3, 0
         li      a0, 0
         li      a1, 100
         li      a2, 20
-        mv      s7, a2                  // the handler re-arms from s7 when it is set
+        li      t0, SLOW_FLAG
+        lw      t0, 0(t0)
+        beqz    t0, 3f
+        li      a1, 1000
+        li      a2, 500
+3:      mv      s7, a2                  // the handler re-arms from s7 when it is set
         lw      t0, 0(t2)
         add     t0, t0, a2
         sw      t0, 0(a7)
@@ -158,7 +165,12 @@ TEST_BEGIN
         csrci   mstatus, 8
         li      t0, -1                  // and disarm it
         sw      t0, 4(a7)
-        CHECK(26, a0, 5050)
+        li      t1, 5050
+        li      t0, SLOW_FLAG
+        lw      t0, 0(t0)
+        beqz    t0, 3f
+        li      t1, 500500
+3:      CHECK_REG(26, a0, t1)
         sltiu   t0, s3, 3               // at least a few fired
         CHECK(27, t0, 0)
 

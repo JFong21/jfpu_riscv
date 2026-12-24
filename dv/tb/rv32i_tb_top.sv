@@ -21,10 +21,19 @@
 //
 // DEBUG=1 (DebugTest, make -C dv debug): the core's debug module is built and its JTAG pins
 // come out here for tb/jtag.py. tr_dstep is dcsr.step, which masks interrupts.
+//
+// ICACHE_SETS/DCACHE_SETS > 0 (make -C dv CACHE=1): every address outside the IO window is cached
+// (CACHE_MASK = 0), and the memory behind the caches is tb/cache_mem.sv: 4 KiB that aliases like
+// the ISS's (CACHE_ABITS = 12), loaded with the program. So every fetch, load and store goes
+// through the caches, which are tiny to make them miss and evict all the time. cm_wait picks its
+// latency profile (cache_mem.sv)
 module rv32i_tb_top #(
     parameter IMEM_SYNC = 0,
     parameter DMEM_SYNC = 0,
-    parameter bit DEBUG = 0
+    parameter bit DEBUG = 0,
+    parameter int ICACHE_SETS = 0,
+    parameter int DCACHE_SETS = 0,
+    parameter bit DC_WB = 1
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -68,16 +77,36 @@ module rv32i_tb_top #(
     input  logic        jtag_tdi,
     output logic        jtag_tdo,
 
+    input  logic [1:0]  cm_wait,      // cache_mem latency profile (cached configs)
+
     // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
     output logic [127:0] cov_ev
 );
+
+    logic         cm_valid, cm_ready, cm_we, cm_rvalid;
+    logic [27:0]  cm_addr;
+    logic [127:0] cm_wdata, cm_rdata;
+    logic [15:0]  cm_wbe;
+    // always there (cocotb reaches it by name); without caches nothing drives it
+    cache_mem #(.WORDS(1024)) u_cmem (
+        .clk (clk), .rst_n (rst_n), .wait_mode (cm_wait),
+        .m_valid (cm_valid), .m_ready (cm_ready), .m_we (cm_we), .m_addr (cm_addr),
+        .m_wdata (cm_wdata), .m_wbe (cm_wbe), .m_rvalid (cm_rvalid), .m_rdata (cm_rdata),
+        .n_reads (), .n_writes ()
+    );
 
     rv32i_core #(
         .IMEM_HEXFILE (""),
         .DMEM_HEXFILE (""),
         .IMEM_SYNC    (IMEM_SYNC),
         .DMEM_SYNC    (DMEM_SYNC),
-        .DEBUG        (DEBUG)
+        .DEBUG        (DEBUG),
+        .ICACHE_SETS  (ICACHE_SETS),
+        .DCACHE_SETS  (DCACHE_SETS),
+        .DC_WB        (DC_WB),
+        .CACHE_BASE   (32'h0),
+        .CACHE_MASK   (32'h0),
+        .CACHE_ABITS  (12)
     ) u_core (
         .clk        (clk),
         .rst_n      (rst_n),
@@ -96,7 +125,16 @@ module rv32i_tb_top #(
         .jtag_tms   (jtag_tms),
         .jtag_tdi   (jtag_tdi),
         .jtag_tdo   (jtag_tdo),
-        .ndmreset_o ()
+        .ndmreset_o (),
+        .m_valid    (cm_valid),
+        .m_ready    (cm_ready),
+        .m_we       (cm_we),
+        .m_addr     (cm_addr),
+        .m_wdata    (cm_wdata),
+        .m_wbe      (cm_wbe),
+        .m_rvalid   (cm_rvalid),
+        .m_rdata    (cm_rdata),
+        .cache_ev   ()
     );
     assign tr_dstep = u_core.dp.dcsr_step;
     assign tr_dhalt = u_core.dp.dbg_halted_q;

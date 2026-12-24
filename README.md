@@ -37,6 +37,11 @@ In order, with a small branch predictor.
   OpenOCD + GDB halt, step, set breakpoints and watchpoints (2 hardware triggers), read and
   write registers and memory, and load programs. `make debug-test` runs a GDB session against
   the simulation. See `docs/debug.md`
+- instruction and data caches (`ICACHE_SETS`, `DCACHE_SETS`) in front of a big slow memory on
+  a 128-bit line port (DDR2 in the SoC): direct mapped, 16-byte lines, a hit costs nothing, an
+  instruction miss refetches like a predicted branch, a data miss holds the pipeline from WB.
+  Write-back or write-through (`DC_WB`). `fence.i` (Zifencei) cleans the data cache and
+  invalidates the instruction cache. See `docs/caches.md`
 
 ## Using it
 
@@ -56,6 +61,9 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
+| `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
+| `DC_WB` | 1 | data cache write-back + allocate (1) or write-through + no-allocate (0) |
+| `CACHE_BASE` / `CACHE_MASK` / `CACHE_ABITS` | `0x8000_0000` / `0xF800_0000` / 27 | the cached region, `(addr & CACHE_MASK) == CACHE_BASE` (the IO window wins), and the memory's address bits |
 
 Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
 

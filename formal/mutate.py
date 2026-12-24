@@ -198,6 +198,19 @@ MUTANTS = {
         "assign trap_vector = (DEBUG && dbg_mode) ? {dpc_r + 30'd1, 2'b00} :", "dbg_pc_i0d0"),
     "dbg_resume_running": ("rv32i_datapath.sv",
         "if (dbg_resume_req && dbg_halted_q)", "if (dbg_resume_req)", "dbg_pc_i1d1"),
+    # instruction cache refetch (docs/caches.md), against the ic_* tasks (ICACHE=1, free misses)
+    "ic_miss_runs": ("rv32i_datapath.sv",
+        "assign id_kill      = ICACHE && (id_miss || refetch_q);",
+        "assign id_kill      = ICACHE && refetch_q;", "ic_pc_i1d1"),
+    "ic_refetch_next": ("rv32i_datapath.sv",
+        "if (pc_en && !refetch_q) refetch_pc <= if_id_q.pc;",
+        "if (pc_en && !refetch_q) refetch_pc <= if_id_q.pc + 32'd4;", "ic_pc_i1d1"),
+    "ic_no_ifid_flush": ("rv32i_hazard_unit.sv",
+        "assign if_id_flush = !hold && (redirect_taken || refetch);",
+        "assign if_id_flush = !hold && redirect_taken;", "ic_pc_i1d1"),
+    "ic_refetch_beats_redirect": ("rv32i_datapath.sv",
+        "if (redirect_any || refetch_q) refetch_q <= 1'b0;",
+        "if (refetch_q) refetch_q <= 1'b0;", "ic_pc_i1d1"),
 }
 
 

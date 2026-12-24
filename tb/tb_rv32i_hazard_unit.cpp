@@ -20,7 +20,7 @@ static vluint64_t sim_time = 0;
 static bool late_load = false;
 
 struct Inputs {
-    bool ex_valid, hit_mem, hit_wb, redirect, mem_stall, ex_busy;
+    bool ex_valid, hit_mem, hit_wb, redirect, mem_stall, ex_busy, refetch;
 };
 
 struct Outputs {
@@ -30,7 +30,8 @@ struct Outputs {
 static Outputs model(const Inputs& in) {
     bool load_use = in.ex_valid && (in.hit_mem || (late_load && in.hit_wb));
     if (in.mem_stall || in.ex_busy || load_use) return { false, false, false, false, load_use, false };
-    return { true, true, in.redirect, in.redirect, false, true };
+    // refetch (instruction cache miss, a flop) flushes IF/ID like a redirect but not ID/EX
+    return { true, true, in.redirect || in.refetch, in.redirect, false, true };
 }
 
 static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
@@ -40,6 +41,7 @@ static void drive(Vrv32i_hazard_unit* dut, const Inputs& in) {
     dut->redirect_taken = in.redirect;
     dut->mem_stall      = in.mem_stall;
     dut->ex_busy        = in.ex_busy;
+    dut->refetch        = in.refetch;
     dut->eval();
 }
 
@@ -60,18 +62,20 @@ static void check(Vrv32i_hazard_unit* dut, const Outputs& e, const char* name) {
 
 struct Case { const char* name; Inputs in; Outputs exp; };
 
-// {ex_valid, hit_mem, hit_wb, redirect, mem_stall, ex_busy}
+// {ex_valid, hit_mem, hit_wb, redirect, mem_stall, ex_busy, refetch}
 static const Case kCases[] = {
-    {"idle",                     {1, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 1}},
-    {"load in MEM",              {1, 1, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 0}},
-    {"bubble in EX never waits", {0, 1, 1, 0, 0, 0}, {1, 1, 0, 0, 0, 1}},
-    {"redirect alone",           {1, 0, 0, 1, 0, 0}, {1, 1, 1, 1, 0, 1}},
-    {"load_use beats redirect",  {1, 1, 0, 1, 0, 0}, {0, 0, 0, 0, 1, 0}},
-    {"bus wait freezes",         {1, 0, 0, 0, 1, 0}, {0, 0, 0, 0, 0, 0}},
-    {"bus wait and load_use",    {1, 1, 0, 0, 1, 0}, {0, 0, 0, 0, 1, 0}},
-    {"bus wait beats redirect",  {1, 0, 0, 1, 1, 0}, {0, 0, 0, 0, 0, 0}},
-    {"mdu busy holds",           {1, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0}},
-    {"mdu busy and load_use",    {1, 1, 0, 0, 0, 1}, {0, 0, 0, 0, 1, 0}},
+    {"idle",                     {1, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 1}},
+    {"load in MEM",              {1, 1, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 0}},
+    {"bubble in EX never waits", {0, 1, 1, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 1}},
+    {"redirect alone",           {1, 0, 0, 1, 0, 0, 0}, {1, 1, 1, 1, 0, 1}},
+    {"load_use beats redirect",  {1, 1, 0, 1, 0, 0, 0}, {0, 0, 0, 0, 1, 0}},
+    {"bus wait freezes",         {1, 0, 0, 0, 1, 0, 0}, {0, 0, 0, 0, 0, 0}},
+    {"bus wait and load_use",    {1, 1, 0, 0, 1, 0, 0}, {0, 0, 0, 0, 1, 0}},
+    {"bus wait beats redirect",  {1, 0, 0, 1, 1, 0, 0}, {0, 0, 0, 0, 0, 0}},
+    {"mdu busy holds",           {1, 0, 0, 0, 0, 1, 0}, {0, 0, 0, 0, 0, 0}},
+    {"mdu busy and load_use",    {1, 1, 0, 0, 0, 1, 0}, {0, 0, 0, 0, 1, 0}},
+    {"refetch flushes IF/ID",    {1, 0, 0, 0, 0, 0, 1}, {1, 1, 1, 0, 0, 1}},
+    {"hold beats refetch",       {1, 1, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 1, 0}},
 };
 
 int main(int argc, char** argv) {
@@ -93,8 +97,9 @@ int main(int argc, char** argv) {
     }
 
     // every input combination, hit_wb included (LATE_LOAD decides whether it counts)
-    for (int v = 0; v < 64; v++) {
-        Inputs in = {bool(v & 1), bool(v & 2), bool(v & 4), bool(v & 8), bool(v & 16), bool(v & 32)};
+    for (int v = 0; v < 128; v++) {
+        Inputs in = {bool(v & 1), bool(v & 2), bool(v & 4), bool(v & 8), bool(v & 16), bool(v & 32),
+                     bool(v & 64)};
         drive(dut, in);
         tfp->dump(sim_time++);
         check(dut, model(in), "sweep");

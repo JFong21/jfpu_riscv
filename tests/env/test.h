@@ -7,6 +7,8 @@
 #define TEST_H
 
 #define TOHOST      0x00000ff8
+// non-zero: exact cycle counts don't hold on this core (CYCLE_CHECK), set by the testbench
+#define SLOW_FLAG   0x00000ff4
 
 // cpu_top's default IO_BASE. tb_firmware hangs 16 plain rw scratch registers off the
 // Wishbone port here (+0x00..+0x3c), reset to zero for every test
@@ -34,6 +36,17 @@
         li    TESTNUM, num;         \
         li    TESTTMP, expected;    \
         bne   reg, TESTTMP, fail
+
+// a check on an exact cycle count (mcycle deltas, a timer due in N ticks). The cached dv configs
+// (make -C dv CACHE=1) put a non-zero word at SLOW_FLAG: there a cache miss may land between any
+// two instructions and legitimately change the count, so these checks are skipped and the rest
+// of the test still runs. Every other run (no caches) leaves the word 0 and checks them
+#define CYCLE_CHECK(num, reg, expected) \
+        li    TESTTMP, SLOW_FLAG;   \
+        lw    TESTTMP, 0(TESTTMP);  \
+        bnez  TESTTMP, 89f;         \
+        CHECK(num, reg, expected);  \
+89:
 
 // same thing for a value already sitting in a register
 #define CHECK_REG(num, reg, other)  \

@@ -42,9 +42,27 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 def irq_rate(seed):
     """How often the testbench raises the external interrupt, per cycle, for one program:
     a third get none, the rest a light or a heavy storm."""
-    return random.Random(seed * 7919).choice([0.0, 0.0, 0.002, 0.01, 0.03, 0.05])
+    r = random.Random(seed * 7919).choice([0.0, 0.0, 0.002, 0.01, 0.03, 0.05])
+    # a chance per cycle. With the cached configs' tiny caches and slow memory an instruction can
+    # cost 50+ cycles, so the handler alone outlasts the gap between interrupts and the program
+    # never gets past it (a livelock of the test, rand_1 in 4x2 lines write-through): a tenth
+    return r / 10 if (os.environ.get("CACHE") or "0") == "1" else r
 WORDS = 1024
-TIMEOUT = int((os.environ.get("TIMEOUT_CYCLES") or "200000"))
+CACHED = (os.environ.get("CACHE") or "0") == "1"
+# firmware checks on exact cycle counts (mcycle deltas, a timer due in N ticks, the multiplier's
+# latency) don't hold when a cache miss can land between two instructions. In the cached configs
+# every program gets a non-zero word at SLOW_FLAG (tests/env/test.h), and those checks
+# (CYCLE_CHECK) skip themselves; everything else in the test still runs and must pass
+SLOW_FLAG = 0xFF4
+
+
+def flag_slow(image):
+    """The program image as the core's memories and the ISS alike start with it."""
+    if not CACHED:
+        return image
+    return image.ljust(SLOW_FLAG, b"\0")[:SLOW_FLAG] + (1).to_bytes(4, "little") + image[SLOW_FLAG + 4:]
+# the cached configs' tiny caches with slow memory run some programs at an IPC of ~0.1
+TIMEOUT = int((os.environ.get("TIMEOUT_CYCLES") or ("2000000" if os.environ.get("CACHE") == "1" else "200000")))
 
 
 class BaseTest(uvm_test):
@@ -52,7 +70,8 @@ class BaseTest(uvm_test):
         ConfigDB().set(None, "*", "DUT", cocotb.top)
         self.env = RV32IEnv("env", self)
         self.failures = []
-        self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}"
+        self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}" \
+                   + (os.environ.get("CACHE_CFG") or "")
         self.cov = Coverage(self.cfg)
         self.ran = 0
 
@@ -70,6 +89,10 @@ class BaseTest(uvm_test):
         for i, w in enumerate(words):
             imem[i].value = w
             dmem[i].value = w
+        if CACHED:                          # the memory behind the caches (tb/cache_mem.sv)
+            cmem = d.u_cmem.mem
+            for i, w in enumerate(words):
+                cmem[i].value = w
 
     def reset_errors(self):
         """What has to be true of the core while rst_n is low."""
@@ -96,6 +119,8 @@ class BaseTest(uvm_test):
         await FallingEdge(d.clk)
         self.load(image)
         self.env.slave.reset(irq_rate, seed, wait or waits(seed))
+        # the cached memory's latency: none, light or heavy, per program
+        d.cm_wait.value = random.Random(seed * 104729 + 7).choice([0, 1, 1, 2, 2]) if CACHED else 0
         self.env.mon.restart()
         bad = []
         for _ in range(3):
@@ -112,6 +137,7 @@ class BaseTest(uvm_test):
 
     async def run_program(self, name, image, phase_ns=0, irq_rate=0.0, seed=0):
         d = cocotb.top
+        image = flag_slow(image)
         env = self.env
         env.sb.start(image, self.cov)
         bad = await self.reset_core(image, phase_ns, irq_rate, seed)
@@ -130,6 +156,9 @@ class BaseTest(uvm_test):
         why = list(sb.errors)
         if sb.tohost is None:
             why.append(f"timed out after {cycles} cycles, no tohost write")
+            why.append(f"at the end: pc {int(d.u_core.dp.pc.value):#x}, EX {int(d.tr_irq_pc.value):#x}, "
+                       f"valid (WB MEM EX ID) {int(d.tr_valid.value):04b}, "
+                       f"mem_stall {int(d.tr_stall.value)}, {sb.iss.retired} retired, {sb.n_irq} interrupts")
         elif sb.tohost != 1 and not why:
             why.append(f"program reported failure, tohost={sb.tohost:#x} "
                        f"(subtest {sb.tohost >> 1})")
@@ -302,7 +331,9 @@ class DebugTest(BaseTest):
             # is ~800 clocks of JTAG, and the programs run only a few thousand cycles)
             if rng.random() < 0.3:
                 dpc = await dbg.reg_read(DPC)
-                if dpc & 3 or dpc >= 4096:
+                # a word address in the program: its code is below 0xC00 (rvgen), and far_jump
+                # runs some of it at an aliased high pc (the memories alias every 4 KB)
+                if dpc & 3 or (dpc & 0xFFF) >= 0xC00:
                     self.dbg_err.append(f"{name}: dpc {dpc:#x}")
                 await dbg.reg_write(DPC, dpc)
             if rng.random() < 0.4:
@@ -326,8 +357,11 @@ class DebugTest(BaseTest):
             if rng.random() < 0.3:
                 a = rng.randrange(0, 4096, 4)
                 got = await dbg.mem_read(a)
-                if got != int(dmem[a >> 2].value):
-                    self.dbg_err.append(f"{name}: sb read {a:#x} = {got:#x}, memory has {int(dmem[a >> 2].value):#x}")
+                # with caches the current word may be only in the data cache (write-back), so
+                # the RAM array is stale: compare with the ISS, which is up to the last store
+                want = self.env.sb.iss._word(a) if CACHED else int(dmem[a >> 2].value)
+                if got != want:
+                    self.dbg_err.append(f"{name}: sb read {a:#x} = {got:#x}, memory has {want:#x}")
                 if rng.random() < 0.5:
                     await dbg.mem_write(a, got ^ 0xFFFF, 1)
                     if await dbg.mem_read(a) != got ^ 0xFFFF:
@@ -335,6 +369,8 @@ class DebugTest(BaseTest):
                     await dbg.mem_write(a, got)
             await self.step_onto_trigger(dbg, name)
             nsteps = rng.choice([0, 1, 1, 2, 3, 6])
+            # sometimes the next instruction is patched first, and put back after the steps
+            patch = await self.patch_code(dbg, name) if nsteps and rng.random() < 0.5 else None
             if nsteps:
                 await dbg.reg_write(DCSR, dcsr | 4)
             for _ in range(nsteps):
@@ -348,7 +384,39 @@ class DebugTest(BaseTest):
                 self.steps += 1
             if nsteps:
                 await dbg.reg_write(DCSR, dcsr & ~4)
+            if patch:
+                await self.poke_code(dbg, *patch)
             await dbg.resume()
+
+    async def poke_code(self, dbg, a, w):
+        """Writes one word over the system bus, and into the ISS's memory, which fetches from it."""
+        await dbg.mem_write(a, w)
+        self.env.sb.iss.ram[a:a + 4] = w.to_bytes(4, "little")
+
+    async def patch_code(self, dbg, name):
+        """Code the debugger writes while the hart is halted is what runs after the resume (a
+        software breakpoint's ebreak, a loader): with caches, the write may sit dirty in the data
+        cache and the old word in the instruction cache, so every resume cleans the one and
+        invalidates the other. When dpc holds an ALU instruction writing one of the random code's
+        working registers (x1..x26), it becomes xori rd, rd, 1 in the ISS's memory and the core's
+        alike; the steps then run it, and the ISS comparison says which one the core fetched.
+        jalr ignores bit 0 and misaligned loads/stores trap, so the program still ends. Returns
+        what to put back after the steps."""
+        dpc = await dbg.reg_read(DPC)
+        iss = self.env.sb.iss
+        if dpc & 3 or dpc >= 0xC00:     # the random programs' code (rvgen TEXT_LIMIT)
+            return None
+        old = await dbg.mem_read(dpc)
+        if old != iss.peek(dpc):
+            self.dbg_err.append(f"{name}: sb read of code at {dpc:#x} = {old:#x}, ISS has {iss.peek(dpc):#x}")
+            return None
+        rd = (old >> 7) & 31
+        if old & 0x7F not in (0x13, 0x17, 0x33, 0x37) or not 1 <= rd <= 26:
+            return None
+        new = (1 << 20) | (rd << 15) | (4 << 12) | (rd << 7) | 0x13
+        await self.poke_code(dbg, dpc, new)
+        self.patches += 1
+        return dpc, old
 
     async def step_onto_trigger(self, dbg, name):
         """A step that ends on a load or store a load/store trigger matches: both want to
@@ -361,7 +429,10 @@ class DebugTest(BaseTest):
         dpc = await dbg.reg_read(DPC)
         if dpc + 4 >= 4096:
             return
-        x, y = int(imem[dpc >> 2].value), int(imem[(dpc >> 2) + 1].value)
+        if CACHED:      # code may have changed (rvgen smc, patch_code): the ISS has it all
+            x, y = self.env.sb.iss.peek(dpc), self.env.sb.iss.peek(dpc + 4)
+        else:
+            x, y = int(imem[dpc >> 2].value), int(imem[(dpc >> 2) + 1].value)
         if x & 0x7F not in (0x13, 0x17, 0x33, 0x37) or y & 0x7F not in (0x03, 0x23):
             return
         base, is_ld = (y >> 15) & 31, (y & 0x7F) == 0x03
@@ -408,7 +479,7 @@ class DebugTest(BaseTest):
         length = int((os.environ.get("RAND_LEN") or "1200"))
         work = os.path.join(HERE, "..", "build", "rand")
         os.makedirs(work, exist_ok=True)
-        self.halts = self.steps = self.trig_steps = 0
+        self.halts = self.steps = self.trig_steps = self.patches = 0
         self.dbg_err = []
         global TIMEOUT
         TIMEOUT = max(TIMEOUT, 2000000)
@@ -432,7 +503,7 @@ class DebugTest(BaseTest):
                 self.failures.append(name)
             for e in self.dbg_err[nerr:nerr + 5]:
                 self.logger.error(e)
-        self.logger.info(f"debugger: {self.halts} halts, {self.steps} single steps, "
+        self.logger.info(f"debugger: {self.halts} halts, {self.steps} single steps, {self.patches} code patches, "
                          f"{self.trig_steps} steps onto a load/store trigger")
         assert self.halts > 0 and self.steps > 0, "the debugger never got to halt or step"
 
@@ -441,6 +512,7 @@ class DebugTest(BaseTest):
         session it is in (resumes) before the final check, so it never edits a register
         while check_program reads it."""
         d, env = cocotb.top, self.env
+        image = flag_slow(image)
         env.sb.start(image, self.cov)
         bad = await self.reset_core(image, 0, irq_rate(seed), seed)
         env.sb.errors += [f"reset: {b}" for b in bad]

@@ -105,6 +105,7 @@ package rv32i_pkg;
     localparam logic [2:0] IMM_B = 3'b010;
     localparam logic [2:0] IMM_U = 3'b011;
     localparam logic [2:0] IMM_J = 3'b100;
+    localparam logic [2:0] IMM_4 = 3'b101;   // the constant 4: fence.i jumps to pc + 4
 
     typedef struct packed {
         // branch prediction (rv32i_btb): what IF's lookup found for this pc. bp_taken means
@@ -178,6 +179,7 @@ package rv32i_pkg;
         logic        RegWrite;
         logic        MemRead;
         logic        MemWrite;
+        logic        Fence;      // fence.i (rv32i_core with caches): clean + invalidate from MEM
         logic        valid;
     } ex_mem_t;
 

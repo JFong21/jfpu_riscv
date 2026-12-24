@@ -31,6 +31,8 @@
 //     aligned, all per the spec's values). The insn checks are about the base ISA, and the
 //     trap tasks below cover the rest
 //   - with TRAPS: any instruction word at all, any operands, the three interrupt lines free
+//   - with ICACHE: if_miss is free (any fetch may miss, again and again); live does not count
+//     the cycles a miss costs
 //   - with STALLS: mem_stall (a bus wait from rv32i_dbus, which this harness leaves out) is
 //     free, except that it is only raised while MEM or WB holds a load or store: whatever the
 //     bus does, the pipeline must retire the same instructions with the same results.
@@ -73,7 +75,8 @@ module rv32i_isa_formal #(
     parameter bit TRAPS         = 0,    // free instruction words and interrupt lines
     parameter bit STALLS        = 0,    // free bus waits (mem_stall)
     parameter bit CHK_TRAP      = 0,    // trap (needs TRAPS)
-    parameter bit DEBUG         = 0     // debug halts: the debugger halts and resumes at will
+    parameter bit DEBUG         = 0,    // debug halts: the debugger halts and resumes at will
+    parameter bit ICACHE        = 0     // instruction cache misses: any fetch may miss
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
@@ -81,7 +84,8 @@ module rv32i_isa_formal #(
     input logic [2:0]  irq_in,           // {ext, timer, soft}, only used with TRAPS
     input logic        stall_in,         // the bus wait, see the header
     input logic        dbg_halt_in,      // haltreq / resumereq, only used with DEBUG
-    input logic        dbg_resume_in
+    input logic        dbg_resume_in,
+    input logic        miss_in           // the instruction in ID missed, only used with ICACHE
 );
     // reset for the first two cycles, then never again
     logic [1:0] rcnt = 0;
@@ -96,7 +100,8 @@ module rv32i_isa_formal #(
     assign mip = TRAPS ? irq_in : 3'b000;
     logic        stall;
     assign stall = STALLS && stall_in;
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .DEBUG(DEBUG)) dut (
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .DEBUG(DEBUG),
+                     .ICACHE(ICACHE)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
@@ -111,7 +116,12 @@ module rv32i_isa_formal #(
         .dbg_halt_req(DEBUG && dbg_halt_in), .dbg_resume_req(DEBUG && dbg_resume_in),
         .dbg_halted(), .dbg_resume_ack(),
         .dbg_reg_req(1'b0), .dbg_reg_wr(1'b0), .dbg_reg_addr(16'd0), .dbg_reg_wdata(32'd0),
-        .dbg_reg_ack(), .dbg_reg_err(), .dbg_reg_rdata()
+        .dbg_reg_ack(), .dbg_reg_err(), .dbg_reg_rdata(),
+        // instruction cache (ICACHE): the solver says when the instruction in ID missed, any
+        // time, as often as it likes (the refetched one may miss again). The pipeline must
+        // drop it and fetch it again, and retire the same stream. fence.i needs the whole
+        // core (rv32i_core's cache sync), so it stays illegal here and dv checks it
+        .if_miss(ICACHE && miss_in), .if_fill_req(), .if_fill_addr(), .if_issue(), .fence_mem()
     );
 
     // ---- the spec -----------------------------------------------------------------------
@@ -417,7 +427,7 @@ module rv32i_isa_formal #(
     logic [3:0] idle, mbusy;
     // (halted in debug mode doesn't count either: nothing retires until the debugger resumes)
     always @(posedge clk) idle <= (!rst_n || rvfi_valid || (DEBUG && dut.dbg_mode_q)) ? 4'd0 :
-                                  (stall || dut.mdu_busy) ? idle :
+                                  (stall || dut.mdu_busy || (ICACHE && (miss_in || dut.refetch_q))) ? idle :
                                   (idle == 4'hf ? idle : idle + 4'd1);
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));

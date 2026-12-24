@@ -48,7 +48,7 @@ TEST_BEGIN
         li      s3, 0
         .word   0x00000000              // all zeros
         .word   0xffffffff
-        .word   0x0000100f              // fence.i: not implemented
+        .word   0x0000200f              // MISC-MEM funct3 010: reserved (fence.i, 001, is legal with caches)
         .word   0xc0001073              // csrw cycle, x0: read-only
         .word   0x7c002573              // csrr a0, 0x7c0: no such CSR
         .word   0x10200073              // sret: no S-mode

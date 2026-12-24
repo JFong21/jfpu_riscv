@@ -5,6 +5,8 @@
 # stall_* tasks (STALLS=1) let the bus hold the pipeline for any number of cycles whenever MEM
 # has a load or store (rv32i_dbus' mem_stall); the same checks must hold. They run the two
 # extreme memory configurations at a lower depth (a wait spends cycles without retiring).
+# ic_* tasks (ICACHE=1) let any fetch miss in the instruction cache (rv32i_datapath's refetch);
+# the cache needs IMEM_SYNC=1, so they run i1d1.
 [tasks]
 alu_i0d0 bmc alu i0d0
 alu_i0d1 bmc alu i0d1
@@ -51,6 +53,13 @@ dbg_mem_i1d1 bmc mem abc dbg i1d1
 dbg_stall_pc_i1d1 bmc pc stall abc dbg i1d1
 dbg_trap_i0d0 bmc trap abc dbg i0d0
 dbg_trap_i1d1 bmc trap abc dbg i1d1
+ic_alu_i1d1 bmc alu i1d1
+ic_ctrl_i1d1 bmc ctrl i1d1
+ic_mem_i1d1 bmc mem i1d1
+ic_pc_i1d1 bmc pc i1d1
+ic_reg_i1d1 bmc reg abc i1d1
+ic_stall_pc_i1d1 bmc pc stall i1d1
+ic_trap_i1d1 bmc trap abc i1d1
 coverdbg cdbg
 coverdbgtrap cdbg
 cover cover
@@ -133,6 +142,13 @@ dbg_mem_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa
 dbg_stall_pc_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G STALLS=1 -G DEBUG=1
 dbg_trap_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1 -G DEBUG=1
 dbg_trap_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1 -G DEBUG=1
+ic_alu_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G ICACHE=1
+ic_ctrl_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=1 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G ICACHE=1
+ic_mem_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=1 -G CHK_REG=0 -G CHK_PC=0 -G ICACHE=1
+ic_pc_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G ICACHE=1
+ic_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G ICACHE=1
+ic_stall_pc_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G STALLS=1 -G ICACHE=1
+ic_trap_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1 -G ICACHE=1
 coverdbg: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G STALLS=1 -G DEBUG=1
 coverdbgtrap: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G TRAPS=1 -G DEBUG=1
 cover: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1

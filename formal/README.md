@@ -25,6 +25,7 @@ access MEM made. Then:
 | M | all of the above | with `RV32I_MDU_ALTOPS` the M unit computes cheap stand-ins (`spec_mdu`: `mul` = a ^ k, `div` = (a - b) ^ 1, ...) and divides in 2 steps, so M instructions are in every task's instruction stream: their results, the operands the unit latched (what the record takes for them), forwarding in and out, flushes, interrupts waiting for them. `mdu_live`: an M instruction waits at most 5 cycles of its own; `mdu_hold`: nothing retires, traps or redirects meanwhile |
 | all, with bus waits | `stall_` | mem, pc, reg and trap again with `STALLS=1`: whenever MEM holds a load or store, the solver may hold the bus (`mem_stall`) for any number of cycles. Nothing may retire, commit, trap or write twice, and forwarding must survive the frozen pipeline. i0d0 and i1d1 only, depth 12 |
 | debug halts | `dbg_` | pc, reg and mem with `DEBUG=1` (docs/debug.md): the halt and resume requests are free inputs, so a debugger may halt the pipeline on any instruction in any state (load-use, M unit busy, branch prediction, bus wait in `dbg_stall_pc`) and resume at any time. Nothing may be lost, repeated or corrupted by a halt, a store or load killed by it never reaches the bus, and `live` doesn't count halted cycles. No abstract register writes (they change x without an instruction); stepping, triggers and ebreak entry need SYSTEM instructions, so they are checked in simulation (dv `DebugTest`, `tests/debug`). i0d0 and i1d1, depth 14, ABC. `coverdbg`: a halt, a retirement after the resume, and a halt that kills a store |
+| instruction cache misses | `ic_` | alu, ctrl, mem, pc, reg, pc with bus waits and trap with `ICACHE=1` (docs/caches.md): `if_miss` is a free input, so any instruction in ID may miss, as often as the solver likes (the refetched one may miss again). The pipeline must drop it, fetch it again and retire the same stream; `live` doesn't count the cycles a miss costs. `fence.i` needs the whole core (the cache sync in `rv32i_core`), so it stays illegal here and dv checks it. i1d1 only (the cache needs `IMEM_SYNC=1`). Mutants `ic_*`: a missed instruction that runs anyway, a refetch to the wrong pc, no IF/ID flush on the refetch, a refetch that outlives a redirect |
 
 Each runs in all four memory configurations, suffix `iXdY` = `IMEM_SYNC=X, DMEM_SYNC=Y`.
 `covertrap` shows an interrupt (direct and vectored), an illegal instruction, an ecall, an mret,
@@ -50,9 +51,9 @@ boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is 
 ```sh
 pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby to the yowasp-* names
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
-formal/run_all.sh 4                       # all 47 tasks, 4 at a time; writes formal/results.txt
+formal/run_all.sh 4                       # all 57 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
-python3 formal/mutate.py 4                # inject 44 known bugs (15 pipeline/load-use, 12 trap, 6 misaligned, 4 stall, 7 M), check each is caught
+python3 formal/mutate.py 4                # inject the known bugs in formal/mutate.py (pipeline/load-use, trap, misaligned, stall, M, branch prediction, debug, I-cache refetch), check each is caught
 ```
 
 Results on the cloud container (4 cores), 2026-12-22: all 39 tasks pass in 24.5 minutes with
