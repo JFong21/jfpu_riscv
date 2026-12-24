@@ -317,8 +317,10 @@ Things that bite:
 ## 9. What you don't get
 
 Only machine mode: no S/U modes, PMP or PLIC. No hardware misaligned accesses (they trap).
-No caches or MMU. No branch prediction beyond "not taken" — a taken branch costs two flushed
-slots. One bus access in flight at a time, and no bus timeout or error. No debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
+No caches or MMU. Branch prediction is a 32-entry branch target buffer for branches and `jal`
+(`docs/branch_prediction.md`): `jalr`/`ret` is not predicted, and a mispredicted or unknown taken
+branch costs two flushed slots. Busy-wait delay loops run faster with it: time anything that
+must be exact with `mtime`. One bus access in flight at a time, and no bus timeout or error. No debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
 
 ## 10. Checking your integration
 

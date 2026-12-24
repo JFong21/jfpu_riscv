@@ -10,7 +10,7 @@ Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
 
 ## The pipeline
 
-In order, no branch prediction.
+In order, with a small branch predictor.
 
 - forwarding into EX from EX/MEM and MEM/WB, EX/MEM wins when both hit
 - load-use is the only pipeline stall - one bubble, since there's deliberately no MEM->EX bypass
@@ -20,7 +20,10 @@ In order, no branch prediction.
   block RAM's read off the EX paths, and that path was what stopped 100 MHz.
   The consumer waits in EX, not ID: the check uses only pipeline flops, so a block-RAM
   instruction memory's read never reaches the PC enable (same bubbles as checking in ID)
-- branches and jumps resolve in EX with their own comparator, so a taken one costs two flushed slots
+- branches and jumps resolve in EX with their own comparator. A 32-entry branch target buffer
+  (`rv32i_btb`) predicts taken branches and `jal` in IF, so a correctly predicted one costs
+  nothing; a wrong guess, or a taken branch it doesn't know yet, costs two flushed slots. EX checks
+  every prediction. 9-18% fewer cycles on the SoC firmware. See `docs/branch_prediction.md`
 - `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
   forwarding them works like anything else
 - the register file reads write-first, which is what covers a producer and consumer three apart
@@ -44,6 +47,8 @@ interrupt, tie to 0 if unused), and a Wishbone B4 pipelined master.
 | `IO_BASE` / `IO_MASK` | `0x1000_0000` / `0xF000_0000` | an address is MMIO when `(addr & IO_MASK) == IO_BASE` |
 | `TIMER_EN` / `TIMER_BASE` | 1 / `0x1F00_0000` | the core's own mtime/mtimecmp/msip, 64 KiB that never reach the bus |
 | `TIMER_DIV` | 1 | mtime counts every `TIMER_DIV` clocks |
+| `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
+| `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 
 Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
 

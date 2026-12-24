@@ -19,7 +19,7 @@ access MEM made. Then:
 | reg | `reg_` | rs1/rs2 values used equal what the last writer of that register wrote (catches forwarding and hazard bugs) |
 | pc | `pc_` | each retired pc is the previous one's next pc, from the reset vector |
 | live | `pc_` | an instruction retires at least every 7 cycles |
-| mem | `pc_`, `trap_` | only valid instructions drive a store onto the data bus |
+| mem | `pc_`, `trap_` | only valid instructions drive a store or a load onto the data bus (a load can have side effects: an IO register that pops a FIFO) |
 | trap | `trap_` | the trap architecture (docs/interrupts.md) against a shadow of the CSRs kept from the spec: no illegal/ecall/ebreak and no misaligned load, store, jump or taken branch retires, and each traps with the right mcause/mtval (address or target for a misaligned one); traps are precise (the killed instruction is the next on the path, mepc is its pc, the pc goes to mtvec or BASE+4*cause); an interrupt is taken only when enabled and pending and is the highest priority, and no instruction retires while one was due; mret goes to mepc; CSR reads return the shadow's value |
 | reg, with traps | `regtrap_` | the reg check with any instruction word and free interrupt lines: forwarding into and out of CSR instructions, and around traps |
 | M | all of the above | with `RV32I_MDU_ALTOPS` the M unit computes cheap stand-ins (`spec_mdu`: `mul` = a ^ k, `div` = (a - b) ^ 1, ...) and divides in 2 steps, so M instructions are in every task's instruction stream: their results, the operands the unit latched (what the record takes for them), forwarding in and out, flushes, interrupts waiting for them. `mdu_live`: an M instruction waits at most 5 cycles of its own; `mdu_hold`: nothing retires, traps or redirects meanwhile |
@@ -110,11 +110,34 @@ the two extreme memory configurations only.
 | multiply result taken a cycle early | alu (`insn_rd_data`) |
 | finished result not cleared when the instruction leaves EX | alu |
 | interrupt taken in the middle of a computation | trap (`mdu_hold`) |
+| branch prediction: the ID check (`bp_ok`) ignored | pc (`pc_cont`) |
+| branch prediction: the offset not compared | pc (`pc_cont`, i1d1) |
+| branch prediction: `jalr` taken for a predictable `jal` | trap (`pc_cont`) |
+| a predicted branch that falls through isn't corrected | ctrl (`insn_next`) |
+| a predicted `jal` redirects again (to pc + 4) | ctrl (`insn_next`, i1d1) |
+| a predicted branch that falls through is sent to its target | ctrl (`insn_next`, i1d0) |
+| a replayed instruction also retires | ctrl (`insn_next`) |
+| a replayed store reaches memory | trap (`mem_valid`) |
+| a replay refetches the next instruction instead of itself | trap (`pc_cont`) |
+| predicted target adds the offset unsigned | pc (`pc_cont`) |
+| a replayed instruction writes its register | regtrap |
+| a replayed load reaches the bus | trap (`mem_rd_valid`) |
+| a replayed CSR instruction writes the CSR | trap |
+| a replayed `mret` returns | trap |
 
 The JALR mutant was first *missed*: the harness assumed the pipeline's own jump target was
 aligned, which threw away exactly the traces where the pipeline got it wrong. The assumption
 is now stated on the spec's target. Assumptions that talk about the design's outputs instead
 of its inputs are the classic way a formal check goes blind.
+
+Six of the branch-prediction mutants were first *missed* too, for two reasons worth
+remembering. The pc check follows the pipeline's own redirects (`mem_next` is where the
+pipeline really went), so it can't tell a redirect to the wrong place from a right one; only
+the spec comparison (`insn_next`) can. And a replay needs a stale table entry: a taken branch
+has to retire and then be fetched again as something else, ~9 steps, and what the replay then
+does wrong reaches WB a few steps after that, past depth 12. A mutant that can't be reached
+inside the depth passes for the wrong reason, so check where a mutant's first failure could
+possibly appear before picking its task.
 
 One M mutant is left to simulation on purpose: with `IMEM_SYNC=1`, not re-reading the
 instruction memory at `if_id_q.pc` while the M unit is busy. Formal can't see it, because the

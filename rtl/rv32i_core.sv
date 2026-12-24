@@ -25,7 +25,8 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter bit          TIMER_EN     = 1'b1,
     parameter logic [31:0] TIMER_BASE   = 32'h1F00_0000,  // 64 KiB aligned, inside the IO window
     parameter int          TIMER_DIV    = 1,              // mtime counts every TIMER_DIV clocks
-    parameter bit          M_EXT        = 1'b1            // M extension: hardware mul/div
+    parameter bit          M_EXT        = 1'b1,           // M extension: hardware mul/div
+    parameter int          BTB_ENTRIES  = 32              // branch predictor size, 0 = none
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -129,7 +130,8 @@ module rv32i_core import rv32i_pkg::*; #(
         .wb_stall_i (wb_stall_i)
     );
 
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT)) dp (
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT),
+                     .BTB_ENTRIES(BTB_ENTRIES)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),

@@ -109,6 +109,7 @@ class Gen:
         self.length = length * 2 if self.r.random() < 0.25 else length
         self.lines = []
         self.label = 0
+        self.mis_br = seed % len(BRANCH)    # misalign(): which branch kind is next
         self.lits = []
         cand = [f"x{i}" for i in range(1, 27)]
         self.pool = self.r.sample(cand, self.r.randint(8, 14))
@@ -461,6 +462,18 @@ class Gen:
         else:
             self.emit(f"bgeu x29, x28, {top}")
 
+    def io_loop(self):
+        """A status-poll-shaped loop: an IO load, then the backward branch right behind it. From
+        the second pass the branch is predicted (rv32i_btb), and it sits in EX while the load
+        waits on the bus (pipe:bp:held_wait)."""
+        top = self.new_label()
+        self.emit(f"li x29, {self.r.randint(2, 4)}")
+        self.place(top)
+        op, size = self.r.choice(LOADS)
+        self.emit(f"{op} {self.reg(avoid=('x31',))}, {self.r.randrange(0, 64, 4)}(x31)")
+        self.emit("addi x29, x29, -1")
+        self.emit(f"bne x29, x0, {top}")
+
     def back_jump(self):
         a, b, c = self.new_label(), self.new_label(), self.new_label()
         self.emit(f"j {b}")
@@ -673,13 +686,15 @@ class Gen:
             self.emit(f"la {t}, {lbl}")
             self.emit(f"jalr {self.r.choice(['x0', self.reg()])}, {self.r.choice([2, 3, -2, 6])}({t})")
         else:
-            # taken or not, on random or forwarded operands; only a taken one traps
-            op = self.r.choice(BRANCH)
+            # taken or not, on random or forwarded operands; only a taken one traps. The kinds
+            # take turns, so each one's taken bin (misalign:<op>_taken) doesn't rest on luck
+            op = BRANCH[self.mis_br % len(BRANCH)]
+            self.mis_br += 1
             if self.r.random() < 0.3:
                 a = self.reg()
                 self.alu(rd=a)
                 self.emit(f"{op} {a}, {self.src()}, {lbl}{d:+d}")
-            elif self.r.random() < 0.5:
+            elif self.r.random() < 0.7:
                 taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
                          "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
                 self.emit(f"{op} {taken}, {lbl}{d:+d}")
@@ -1042,6 +1057,10 @@ class Gen:
         if vectored:
             self.emit("ori x28, x28, 1")
         self.emit("csrw mtvec, x28")
+        # every mscratch bit both ways, whatever values the random code happens to write
+        self.emit("li x28, -1")
+        self.emit("csrw mscratch, x28")
+        self.emit("csrw mscratch, x0")
         self.emit(f"li x28, {self.r.choice([0, 0x8, 0x80, 0x800, 0x808, 0x880, 0x888, 0x888]):#x}")
         self.emit("csrw mie, x28")
         if self.r.random() < 0.8:
@@ -1062,7 +1081,7 @@ class Gen:
         menu = [(self.alu, 22), (self.chain, 6), (self.load, 5), (self.store, 5),
                 (self.load_use, 6), (self.load_x0, 1), (self.store_load, 4),
                 (self.neg_off_mem, 2), (self.branch, 9), (self.corner_branch, 4),
-                (self.corner_alu, 10), (self.back_loop, 3), (self.back_jump, 2),
+                (self.corner_alu, 10), (self.back_loop, 3), (self.io_loop, 1), (self.back_jump, 2),
                 (self.jal, 3), (self.jalr, 3), (self.double_redirect, 1), (self.far_jump, 1),
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
                 (self.two_producers, 2), (self.x0_producer, 1),

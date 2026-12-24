@@ -91,6 +91,12 @@ package rv32i_pkg;
     localparam logic [2:0] IMM_J = 3'b100;
 
     typedef struct packed {
+        // branch prediction (rv32i_btb): what IF's lookup found for this pc. bp_taken means
+        // fetch went on at pc + bp_off*4 instead of pc + 4
+        logic        bp_hit;
+        logic        bp_taken;
+        logic [1:0]  bp_ctr;
+        logic [18:0] bp_off;
         logic [31:0] pc;
         logic [31:0] pc_plus_4;
         logic [31:0] instr;
@@ -98,6 +104,15 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
+        // branch prediction (rv32i_btb, rv32i_datapath "branch prediction"), worked out in ID.
+        // bp_ok: a branch or jal whose offset is the one the table holds, so a predicted target
+        // is its real target. bp_pt: predicted taken and bp_ok. bp_rp: predicted taken, not
+        // bp_ok (replay). A flush clears bp_pt and bp_rp; the rest is only read at retire
+        logic        bp_hit;
+        logic        bp_pt;
+        logic        bp_rp;
+        logic        bp_ok;
+        logic [1:0]  bp_ctr;
         // EX-side load-use check (rv32i_hazard_unit): which sources the instruction reads.
         // Up top like the trap fields, and a flush leaves them alone (the check is gated by valid)
         logic        uses_rs1;
