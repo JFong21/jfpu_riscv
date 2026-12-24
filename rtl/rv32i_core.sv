@@ -191,8 +191,11 @@ module rv32i_core import rv32i_pkg::*; #(
             assign funct3     = go ? {!d_mem_wr && d_mem_size != 2'd2, d_mem_size} : dp_funct3;
 
             // ... and a write to RAM goes to the instruction memory too, once
+            // (only inside the instruction memory: with DMEM_WORDS > IMEM_WORDS a write past
+            // its end would otherwise wrap around onto the code)
             logic to_ram;
-            assign to_ram       = (d_mem_addr & IO_MASK) != IO_BASE;
+            assign to_ram       = (d_mem_addr & IO_MASK) != IO_BASE &&
+                                  d_mem_addr[31:2] < 30'(IMEM_WORDS);
             assign imem_wr_addr = d_mem_addr;
             assign imem_wr_be   = (go && d_mem_wr && to_ram && !mem_stall) ?
                                   store_lanes({1'b0, d_mem_size}, d_mem_addr[1:0]) : 4'b0000;

@@ -279,6 +279,9 @@ class DebugTest(BaseTest):
       - system bus reads of RAM equal the data memory; a write reads back and is undone
       - 0-3 single steps: each one retires exactly one instruction or takes one trap, and
         stops with cause step (4); no interrupt is taken while stepping (stepie = 0)
+      - when dpc is an ALU instruction followed by a load or store: a load/store trigger on
+        that access, then a step, must halt on the access with cause trigger (2), not step,
+        tdata1.hit set and dpc on the access (the trigger outranks the step)
     and the program then runs on to tohost against the ISS as usual."""
     tag = "debug"
 
@@ -330,6 +333,7 @@ class DebugTest(BaseTest):
                     if await dbg.mem_read(a) != got ^ 0xFFFF:
                         self.dbg_err.append(f"{name}: sb halfword write at {a:#x} didn't read back")
                     await dbg.mem_write(a, got)
+            await self.step_onto_trigger(dbg, name)
             nsteps = rng.choice([0, 1, 1, 2, 3, 6])
             if nsteps:
                 await dbg.reg_write(DCSR, dcsr | 4)
@@ -346,6 +350,42 @@ class DebugTest(BaseTest):
                 await dbg.reg_write(DCSR, dcsr & ~4)
             await dbg.resume()
 
+    async def step_onto_trigger(self, dbg, name):
+        """A step that ends on a load or store a load/store trigger matches: both want to
+        halt it, and the trigger outranks the step (spec 0.13.2 dcsr.cause priority), so the
+        halt must say cause 2 and set tdata1.hit, with the access not done (dpc = its pc).
+        Only tried when dpc holds a plain ALU instruction that doesn't write the access's base
+        register, so the address is known before the step."""
+        u = cocotb.top.u_core
+        imem = u.u_instr_mem.u_base_mem.mem
+        dpc = await dbg.reg_read(DPC)
+        if dpc + 4 >= 4096:
+            return
+        x, y = int(imem[dpc >> 2].value), int(imem[(dpc >> 2) + 1].value)
+        if x & 0x7F not in (0x13, 0x17, 0x33, 0x37) or y & 0x7F not in (0x03, 0x23):
+            return
+        base, is_ld = (y >> 15) & 31, (y & 0x7F) == 0x03
+        if (x >> 7) & 31 == base:
+            return
+        imm = (y >> 20) if is_ld else (((y >> 25) << 5) | ((y >> 7) & 31))
+        imm -= 4096 if imm & 2048 else 0
+        addr = ((await dbg.gpr_read(base)) + imm) & 0xFFFFFFFF
+        dcsr = await dbg.reg_read(DCSR)
+        await dbg.reg_write(0x7A0, 0)                             # tselect 0
+        await dbg.reg_write(0x7A2, addr)                          # tdata2
+        await dbg.reg_write(0x7A1, (2 << 28) | (1 << 27) | (1 << 12) | (1 << 6) | (1 if is_ld else 2))
+        await dbg.reg_write(DCSR, dcsr | 4)
+        await dbg.resume()
+        await dbg.wait(9, "halted after a step onto a trigger")
+        dcsr2, dpc2, t1 = await dbg.reg_read(DCSR), await dbg.reg_read(DPC), await dbg.reg_read(0x7A1)
+        await dbg.reg_write(0x7A1, 0)
+        await dbg.reg_write(DCSR, dcsr2 & ~4)
+        self.trig_steps += 1
+        if (dcsr2 >> 6) & 7 != 2 or not (t1 >> 20) & 1 or dpc2 != dpc + 4:
+            self.dbg_err.append(f"{name}: step from {dpc:#x} onto a {'load' if is_ld else 'store'} at "
+                                f"{addr:#x} with a trigger: cause {(dcsr2 >> 6) & 7}, hit {(t1 >> 20) & 1}, "
+                                f"dpc {dpc2:#x} (want 2, 1, {dpc + 4:#x})")
+
     async def run_all(self):
         d = cocotb.top
         count = int((os.environ.get("RAND_COUNT") or "30"))
@@ -353,7 +393,7 @@ class DebugTest(BaseTest):
         length = int((os.environ.get("RAND_LEN") or "1200"))
         work = os.path.join(HERE, "..", "build", "rand")
         os.makedirs(work, exist_ok=True)
-        self.halts = self.steps = 0
+        self.halts = self.steps = self.trig_steps = 0
         self.dbg_err = []
         global TIMEOUT
         TIMEOUT = max(TIMEOUT, 2000000)
@@ -377,7 +417,8 @@ class DebugTest(BaseTest):
                 self.failures.append(name)
             for e in self.dbg_err[nerr:nerr + 5]:
                 self.logger.error(e)
-        self.logger.info(f"debugger: {self.halts} halts, {self.steps} single steps")
+        self.logger.info(f"debugger: {self.halts} halts, {self.steps} single steps, "
+                         f"{self.trig_steps} steps onto a load/store trigger")
         assert self.halts > 0 and self.steps > 0, "the debugger never got to halt or step"
 
     async def run_debugged(self, name, image, dbg, rng, seed):

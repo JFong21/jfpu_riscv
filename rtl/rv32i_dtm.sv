@@ -7,7 +7,8 @@
 // The TAP runs in clk's domain, not TCK's. TCK, TMS and TDI go through two-flop synchronizers
 // and the TAP acts on TCK's edges as clk sees them: on a rising edge it captures, shifts and
 // changes state, on a falling edge it updates and drives TDO. So TCK has to be slow next to
-// clk, at most about clk/8 (12 MHz with a 100 MHz clk), but nothing here needs a TCK clock
+// clk, at most about clk/8 (12 MHz with a 100 MHz clk; on a board clk/16, since TDO changes ~3 clk
+// after TCK falls, plus pad delay), but nothing here needs a TCK clock
 // net, a clock-domain crossing to the Debug Module, or timing constraints of its own; the
 // whole debug path is ordinary clk logic. The same block works with a JTAG adapter on board
 // pins and with OpenOCD's remote_bitbang driving a simulation.

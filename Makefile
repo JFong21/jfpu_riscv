@@ -232,6 +232,7 @@ $(FW_BUILD)/gdb_demo.elf: $(FW_DIR)/debug/gdb_demo.c $(FW_DEPS)
 
 .PHONY: debug-sim debug-test
 debug-sim:
+	@mkdir -p $(dir $(DBG_OBJ_DIR))
 	verilator --cc --exe --build -j 0 -O2 -Wno-fatal -Wno-lint -Wno-style \
 		--top-module rv32i_core -Mdir $(DBG_OBJ_DIR) -GDEBUG=1 $(PARAMS) $(MEM_FLAGS) \
 		$(FW_RTL) $(abspath $(TB_DIR)/tb_debug.cpp) -o debug_sim > $(DBG_OBJ_DIR).log 2>&1 \

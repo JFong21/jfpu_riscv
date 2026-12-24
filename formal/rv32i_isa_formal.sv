@@ -558,6 +558,12 @@ module rv32i_isa_formal #(
             // a halt that killed a store in EX
             c_dbg:       cover(rst_n && rvfi_valid && dbg_resumed);
             c_dbg_st:    cover(rst_n && dut.dbg_take && dut.id_ex_q.MemWrite);
+            // with TRAPS: a halt that beats a pending interrupt, and one that kills an
+            // instruction that would have trapped (the dbg_trap tasks aren't vacuous)
+            if (TRAPS) begin
+                c_dbg_irq:  cover(rst_n && dut.dbg_take && dut.irq_pending);
+                c_dbg_exc:  cover(rst_n && dut.dbg_take && dut.exc_early);
+            end
         end
         if (TRAPS) begin
             c_irq:        cover(wb_trap && wb_irq);

@@ -33,7 +33,9 @@ then `openocd -f tests/debug/openocd.cfg` and
 
 On a board, connect any OpenOCD JTAG adapter to the four pins and replace the
 `remote_bitbang` lines of `openocd.cfg` with the adapter's interface config (the SoC's
-guide 36 has a Pmod wiring and config for the Nexys A7). Keep TCK at or below clk/8.
+guide 36 has a Pmod wiring and config for the Nexys A7). Keep TCK at or below clk/8; on a
+board, aim for clk/16 or slower (6 MHz at 100 MHz), because TDO changes about three clk cycles
+after TCK falls, plus pad and cable delay, and the adapter samples it on the next rising edge.
 
 ## What it supports
 
@@ -44,7 +46,7 @@ guide 36 has a Pmod wiring and config for the Nexys A7). Keep TCK at or below cl
 | Registers | abstract command Access Register, 32-bit: x0-x31 and every CSR, incl. `dcsr`, `dpc`, `tselect`, `tdata1`, `tdata2`, `tinfo`. No program buffer |
 | Memory | System Bus Access, 8/16/32-bit, `sbreadonaddr`, `sbreadondata`, `sbautoincrement`, while running or halted. A write to RAM also writes the instruction memory (loading programs, software breakpoints) |
 | Triggers | 2 × `mcontrol` (type 2): execute (exact pc) and load/store address match, `action` = enter debug mode, `timing` = before. So GDB has 2 hardware breakpoints/watchpoints |
-| Not supported | program buffer, abstract memory access, `hartreset`, `resethaltreq`, `abstractauto`, quick access, authentication, `dcsr.stopcount/stoptime` (counters and timer keep running while halted), trigger chaining, value matching |
+| Not supported | program buffer, abstract memory access, `hartreset`, `resethaltreq`, `abstractauto`, quick access, authentication, `dcsr.stopcount/stoptime` (counters and timer keep running while halted), trigger chaining, value matching, M-mode access to the trigger CSRs (only the debugger reaches `tselect`/`tdata*`/`tinfo`; an instruction naming one traps as illegal, which the spec allows only when no triggers exist) |
 
 OpenOCD 0.12 prints a warning that it can't run `fence.i` without a program buffer. Nothing
 needs it here: the core has no instruction cache, and the debugger's writes go straight into
@@ -85,7 +87,8 @@ core halted; one sent while it runs fails with `cmderr` 4.
 
 **The JTAG transport** (`rv32i_dtm`) is sampled in the clk domain through two-flop
 synchronizers instead of running on TCK, so there is no second clock, no clock crossing and no
-extra timing constraint. The cost is the speed limit: TCK at most clk/8.
+extra timing constraint. The cost is the speed limit: TCK at most clk/8 (clk/16 on a board, for
+TDO's sake, see above).
 
 ## Ports
 
@@ -104,9 +107,13 @@ IDCODE is `JTAG_IDCODE` (default `0x1DEB0001`; OpenOCD's `-expected-id`).
   states while a JTAG debugger (`dv/tb/jtag.py`) keeps halting them at random moments,
   checking `dcsr.cause`, reading GPRs against the register file, writing and restoring GPRs and
   memory, reading CSRs, checking error codes, and single-stepping (each step must retire exactly
-  one instruction or take one trap). The ISS scoreboard checks every program as in
+  one instruction or take one trap), including steps onto a load or store that a trigger
+  watches (the halt must report the trigger, which outranks the step). The ISS scoreboard checks every program as in
   `RandomTest`: halting must not change what the program does
 - `formal/isa.sby` `dbg_*` tasks: the pipeline checks (`pc`, `reg`, `mem`, with and without bus
   stalls) with a debugger that may halt and resume at any cycle. They prove that a halt never
   loses, repeats or corrupts an instruction, and that a killed load or store never reaches
-  the bus. `coverdbg` shows a halt, a resume and a halt that kills a store are reachable
+  the bus. `dbg_trap_*` add free interrupts and illegal instructions: traps (mcause, mepc,
+  mtval, the vector) stay right when halts land among them. `coverdbg` shows a halt, a resume
+  and a halt that kills a store are reachable, `coverdbgtrap` a halt that beats a pending
+  interrupt and one that kills an instruction that would have trapped
