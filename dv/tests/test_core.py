@@ -386,7 +386,22 @@ class DebugTest(BaseTest):
                                 f"{addr:#x} with a trigger: cause {(dcsr2 >> 6) & 7}, hit {(t1 >> 20) & 1}, "
                                 f"dpc {dpc2:#x} (want 2, 1, {dpc + 4:#x})")
 
+    def debug_build(self):
+        return (os.environ.get("DEBUG") or "0") == "1"
+
+    def check_phase(self):
+        if self.debug_build():
+            super().check_phase()
+
+    def report_phase(self):
+        if self.debug_build():
+            super().report_phase()
+
     async def run_all(self):
+        if not self.debug_build():
+            # regress/cov-regress run every test on DEBUG=0 builds: nothing to debug there
+            self.logger.info("DebugTest skipped: DEBUG=0 build (make -C dv dbg-regress)")
+            return
         d = cocotb.top
         count = int((os.environ.get("RAND_COUNT") or "30"))
         base = int((os.environ.get("RAND_SEED") or "1")) + 300000
