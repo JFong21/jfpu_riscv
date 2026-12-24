@@ -33,11 +33,17 @@ In order, with a small branch predictor.
 - the M extension in EX (`rv32i_mdu`): multiply in 4 extra cycles on four DSP-sized partial
   products, divide/remainder in 35 (restoring, one bit a cycle). IF/ID/EX wait for it while
   MEM and WB drain. `M_EXT=0` leaves it out. See `docs/m_extension.md`
+- JTAG debug (`DEBUG=1`): a RISC-V External Debug 0.13.2 debug module and JTAG port, so stock
+  OpenOCD + GDB halt, step, set breakpoints and watchpoints (2 hardware triggers), read and
+  write registers and memory, and load programs. `make debug-test` runs a GDB session against
+  the simulation. See `docs/debug.md`
 
 ## Using it
 
 `rv32i_core` is the block. Ports are `clk`, `rst_n`, `irq_ext_i` (the machine external
-interrupt, tie to 0 if unused), and a Wishbone B4 pipelined master.
+interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG debug port
+(`dbg_rst_n`, `jtag_tck/tms/tdi/tdo`, `ndmreset_o`: tie the inputs to 0 and `dbg_rst_n` to
+`rst_n` when `DEBUG=0`).
 
 | parameter | default | |
 |---|---|---|
@@ -49,6 +55,7 @@ interrupt, tie to 0 if unused), and a Wishbone B4 pipelined master.
 | `TIMER_DIV` | 1 | mtime counts every `TIMER_DIV` clocks |
 | `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
+| `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 
 Everything that isn't MMIO is RAM, aliased into the 4 KiB it has.
 

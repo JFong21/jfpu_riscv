@@ -5,6 +5,16 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- JTAG debug (docs/debug.md): **new parameter `DEBUG`** (default 0, nothing built) and
+  **new ports** `dbg_rst_n`, `jtag_tck`, `jtag_tms`, `jtag_tdi`, `jtag_tdo`, `ndmreset_o`. With
+  `DEBUG=1`, `rv32i_dtm` (JTAG TAP, sampled with clk, TCK at most clk/8) and `rv32i_dm` (RISC-V
+  External Debug 0.13.2 debug module: halt, resume, step, ndmreset, abstract register access to
+  GPRs and CSRs, system bus access) let stock OpenOCD 0.12 and GDB debug the core. Halting is
+  taken in EX like an interrupt but without the trap; `dcsr`, `dpc`, 2 `mcontrol` triggers
+  (execute, load/store address), `ebreak` into debug mode. The instruction memory gets a write
+  port (debugger writes to RAM land in both). `make debug-test` (OpenOCD + GDB against the
+  simulation, 24 checks), `make -C dv dbg-regress` (random halts against the ISS), formal
+  `dbg_*` tasks. Timing with `DEBUG=1`: see the PR
 - timing: a load's consumer now waits in EX instead of ID (`rv32i_hazard_unit` checks ID/EX
   against the load in MEM, or in WB with `DMEM_SYNC=1`, all flops). With `IMEM_SYNC=1` the
   instruction memory's read no longer reaches the PC and pipeline enables: BRAM -> decode ->
