@@ -23,4 +23,6 @@ rtl/rv32i_data_mem.sv
 rtl/rv32i_base_mem.sv
 rtl/rv32i_dbus.sv
 rtl/rv32i_timer.sv
+rtl/rv32i_dtm.sv
+rtl/rv32i_dm.sv
 rtl/rv32i_core.sv

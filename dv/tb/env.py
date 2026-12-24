@@ -257,6 +257,7 @@ class RetireMonitor(uvm_component):
         self.sb = None          # interrupts go straight to the scoreboard
         self.timer = TimerModel()
         self.hist = {}          # cycle -> TimerModel.state()
+        self.hist_keys = collections.deque()   # the cycles hist holds, oldest first
         self.restart()
 
     def restart(self):
@@ -297,9 +298,16 @@ class RetireMonitor(uvm_component):
             else:
                 self.timer.step(pending)
             pending = None
-            self.hist[self.cycle] = self.timer.state(int(d.irq_ext_i.value))
-            self.hist[self.cycle]["stall"] = int(d.tr_stall.value)
-            self.hist.pop(self.cycle - 20000, None)
+            if not int(d.tr_dhalt.value):
+                self.hist[self.cycle] = self.timer.state(int(d.irq_ext_i.value))
+                self.hist[self.cycle]["stall"] = int(d.tr_stall.value)
+                self.hist[self.cycle]["dstep"] = int(d.tr_dstep.value)
+                self.hist_keys.append(self.cycle)
+            # keep the last 20000 cycles the core wasn't halted in (DebugTest): the ISS steps
+            # lazily, on events, so after a long debugger halt it still asks about cycles from
+            # before it. Halted cycles have no instruction in EX, so it never asks about those
+            if len(self.hist_keys) > 20000:
+                self.hist.pop(self.hist_keys.popleft(), None)
             if int(d.tr_st_we.value) and is_timer(int(d.tr_st_addr.value)):
                 pending = (int(d.tr_st_addr.value), int(d.tr_st_data.value),
                            int(d.tr_st_funct3.value))

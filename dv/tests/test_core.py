@@ -5,6 +5,10 @@
     ResetTest     resets a running program at chosen moments (Wishbone cycle open, stall,
                   redirect, bus wait), checks the core goes quiet and comes back clean, then runs a
                   fresh program to completion against the ISS
+    DebugTest     (DEBUG=1 build) random programs again, with a JTAG debugger (tb/jtag.py) that
+                  keeps halting them, single-stepping, and reading and writing registers, CSRs
+                  and memory, while interrupts and bus waits go on. Halting must be invisible:
+                  the ISS comparison is the same as RandomTest's
 
 Every program runs against a Wishbone slave with its own wait-state profile (env.waits):
 a third with none, the rest with stall_i and late acks at random.
@@ -30,6 +34,7 @@ from pyuvm import uvm_test, ConfigDB
 
 from env import RV32IEnv, Coverage, waits
 from rvgen import build_image
+from jtag import Debugger, DebugError, DCSR, DPC
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
@@ -264,9 +269,208 @@ class ResetTest(BaseTest):
                                        irq_rate=irq_rate(base + 2 * k + 1), seed=base + 2 * k + 1)
 
 
+@pyuvm.test()
+class DebugTest(BaseTest):
+    """Random programs under a debugger. Each halt is checked on the spot:
+      - halted at all, dcsr.cause = haltreq (3), and dpc a word address in the program
+      - abstract reads of a few GPRs equal the register file (so everything older has
+        written back), and a GPR write reads back, then is undone
+      - CSR reads: misa, mstatus.MPP; dpc writes back to itself
+      - system bus reads of RAM equal the data memory; a write reads back and is undone
+      - 0-3 single steps: each one retires exactly one instruction or takes one trap, and
+        stops with cause step (4); no interrupt is taken while stepping (stepie = 0)
+      - when dpc is an ALU instruction followed by a load or store: a load/store trigger on
+        that access, then a step, must halt on the access with cause trigger (2), not step,
+        tdata1.hit set and dpc on the access (the trigger outranks the step)
+    and the program then runs on to tohost against the ISS as usual."""
+    tag = "debug"
+
+    async def debugger(self, dbg, rng, name):
+        d, u, mon = cocotb.top, cocotb.top.u_core, self.env.mon
+        rf = u.dp.u_regfile.reg_list
+        dmem = u.dm.u_base_mem.mem
+        while True:
+            await ClockCycles(d.clk, rng.choice([1, 5, 20, 60, 150, rng.randint(1, 600)]))
+            if self.env.sb.tohost is not None:
+                return
+            await dbg.halt()
+            self.halts += 1
+            dcsr = await dbg.reg_read(DCSR)
+            if (dcsr >> 6) & 7 != 3:
+                self.dbg_err.append(f"{name}: halted with dcsr.cause {(dcsr >> 6) & 7}, not haltreq")
+            # a session does a random part of the work, so halts come often (each DMI access
+            # is ~800 clocks of JTAG, and the programs run only a few thousand cycles)
+            if rng.random() < 0.3:
+                dpc = await dbg.reg_read(DPC)
+                if dpc & 3 or dpc >= 4096:
+                    self.dbg_err.append(f"{name}: dpc {dpc:#x}")
+                await dbg.reg_write(DPC, dpc)
+            if rng.random() < 0.4:
+                for r in rng.sample(range(1, 32), 2):
+                    got = await dbg.gpr_read(r)
+                    if got != int(rf[r].value):
+                        self.dbg_err.append(f"{name}: x{r} reads {got:#x}, register file has {int(rf[r].value):#x}")
+            if rng.random() < 0.3:
+                r = rng.randint(1, 31)
+                old = int(rf[r].value)
+                v = rng.getrandbits(32)
+                await dbg.gpr_write(r, v)
+                if await dbg.gpr_read(r) != v:
+                    self.dbg_err.append(f"{name}: x{r} write {v:#x} didn't read back")
+                await dbg.gpr_write(r, old)
+            if rng.random() < 0.15:
+                if await dbg.reg_read(0x301) >> 30 != 1 or (await dbg.reg_read(0x300) >> 11) & 3 != 3:
+                    self.dbg_err.append(f"{name}: misa/mstatus read wrong")
+                if await dbg.try_reg(0x1020) != 3 or await dbg.try_reg(0xF11, True, 1) != 3:
+                    self.dbg_err.append(f"{name}: a missing or read-only register didn't fail with cmderr 3")
+            if rng.random() < 0.3:
+                a = rng.randrange(0, 4096, 4)
+                got = await dbg.mem_read(a)
+                if got != int(dmem[a >> 2].value):
+                    self.dbg_err.append(f"{name}: sb read {a:#x} = {got:#x}, memory has {int(dmem[a >> 2].value):#x}")
+                if rng.random() < 0.5:
+                    await dbg.mem_write(a, got ^ 0xFFFF, 1)
+                    if await dbg.mem_read(a) != got ^ 0xFFFF:
+                        self.dbg_err.append(f"{name}: sb halfword write at {a:#x} didn't read back")
+                    await dbg.mem_write(a, got)
+            await self.step_onto_trigger(dbg, name)
+            nsteps = rng.choice([0, 1, 1, 2, 3, 6])
+            if nsteps:
+                await dbg.reg_write(DCSR, dcsr | 4)
+            for _ in range(nsteps):
+                ret0, exc0 = mon.retired, len(mon.exc_cycles)
+                await dbg.resume()
+                await dbg.wait(9, "halted after a step")
+                dcsr = await dbg.reg_read(DCSR)
+                n = (mon.retired - ret0) + (len(mon.exc_cycles) - exc0)
+                if (dcsr >> 6) & 7 != 4 or n != 1:
+                    self.dbg_err.append(f"{name}: a step ran {n} instructions/traps, cause {(dcsr >> 6) & 7}")
+                self.steps += 1
+            if nsteps:
+                await dbg.reg_write(DCSR, dcsr & ~4)
+            await dbg.resume()
+
+    async def step_onto_trigger(self, dbg, name):
+        """A step that ends on a load or store a load/store trigger matches: both want to
+        halt it, and the trigger outranks the step (spec 0.13.2 dcsr.cause priority), so the
+        halt must say cause 2 and set tdata1.hit, with the access not done (dpc = its pc).
+        Only tried when dpc holds a plain ALU instruction that doesn't write the access's base
+        register, so the address is known before the step."""
+        u = cocotb.top.u_core
+        imem = u.u_instr_mem.u_base_mem.mem
+        dpc = await dbg.reg_read(DPC)
+        if dpc + 4 >= 4096:
+            return
+        x, y = int(imem[dpc >> 2].value), int(imem[(dpc >> 2) + 1].value)
+        if x & 0x7F not in (0x13, 0x17, 0x33, 0x37) or y & 0x7F not in (0x03, 0x23):
+            return
+        base, is_ld = (y >> 15) & 31, (y & 0x7F) == 0x03
+        if (x >> 7) & 31 == base:
+            return
+        imm = (y >> 20) if is_ld else (((y >> 25) << 5) | ((y >> 7) & 31))
+        imm -= 4096 if imm & 2048 else 0
+        addr = ((await dbg.gpr_read(base)) + imm) & 0xFFFFFFFF
+        dcsr = await dbg.reg_read(DCSR)
+        await dbg.reg_write(0x7A0, 0)                             # tselect 0
+        await dbg.reg_write(0x7A2, addr)                          # tdata2
+        await dbg.reg_write(0x7A1, (2 << 28) | (1 << 27) | (1 << 12) | (1 << 6) | (1 if is_ld else 2))
+        await dbg.reg_write(DCSR, dcsr | 4)
+        await dbg.resume()
+        await dbg.wait(9, "halted after a step onto a trigger")
+        dcsr2, dpc2, t1 = await dbg.reg_read(DCSR), await dbg.reg_read(DPC), await dbg.reg_read(0x7A1)
+        await dbg.reg_write(0x7A1, 0)
+        await dbg.reg_write(DCSR, dcsr2 & ~4)
+        self.trig_steps += 1
+        if (dcsr2 >> 6) & 7 != 2 or not (t1 >> 20) & 1 or dpc2 != dpc + 4:
+            self.dbg_err.append(f"{name}: step from {dpc:#x} onto a {'load' if is_ld else 'store'} at "
+                                f"{addr:#x} with a trigger: cause {(dcsr2 >> 6) & 7}, hit {(t1 >> 20) & 1}, "
+                                f"dpc {dpc2:#x} (want 2, 1, {dpc + 4:#x})")
+
+    def debug_build(self):
+        return (os.environ.get("DEBUG") or "0") == "1"
+
+    def check_phase(self):
+        if self.debug_build():
+            super().check_phase()
+
+    def report_phase(self):
+        if self.debug_build():
+            super().report_phase()
+
+    async def run_all(self):
+        if not self.debug_build():
+            # regress/cov-regress run every test on DEBUG=0 builds: nothing to debug there
+            self.logger.info("DebugTest skipped: DEBUG=0 build (make -C dv dbg-regress)")
+            return
+        d = cocotb.top
+        count = int((os.environ.get("RAND_COUNT") or "30"))
+        base = int((os.environ.get("RAND_SEED") or "1")) + 300000
+        length = int((os.environ.get("RAND_LEN") or "1200"))
+        work = os.path.join(HERE, "..", "build", "rand")
+        os.makedirs(work, exist_ok=True)
+        self.halts = self.steps = self.trig_steps = 0
+        self.dbg_err = []
+        global TIMEOUT
+        TIMEOUT = max(TIMEOUT, 2000000)
+        # The debug module has its own reset (dbg_rst_n), like on a board where the debugger
+        # stays connected while the core is reset: attach once, keep it across programs.
+        d.jtag_tck.value = 0
+        d.jtag_tms.value = 1
+        d.jtag_tdi.value = 0
+        d.dbg_rst_n.value = 0
+        await ClockCycles(d.clk, 3)
+        d.dbg_rst_n.value = 1
+        dbg = Debugger(d, hold=4)
+        await dbg.attach()
+        for seed in range(base, base + count):
+            rng = random.Random(seed)
+            dbg.j.hold = rng.choice([4, 5, 7])          # TCK must stay at or below clk / 8
+            name = f"dbg_{seed}"
+            nerr = len(self.dbg_err)
+            await self.run_debugged(name, build_image(seed, length, work), dbg, rng, seed)
+            if len(self.dbg_err) > nerr and name not in self.failures:
+                self.failures.append(name)
+            for e in self.dbg_err[nerr:nerr + 5]:
+                self.logger.error(e)
+        self.logger.info(f"debugger: {self.halts} halts, {self.steps} single steps, "
+                         f"{self.trig_steps} steps onto a load/store trigger")
+        assert self.halts > 0 and self.steps > 0, "the debugger never got to halt or step"
+
+    async def run_debugged(self, name, image, dbg, rng, seed):
+        """run_program, with the debugger at work while it runs. The debugger finishes the
+        session it is in (resumes) before the final check, so it never edits a register
+        while check_program reads it."""
+        d, env = cocotb.top, self.env
+        env.sb.start(image, self.cov)
+        bad = await self.reset_core(image, 0, irq_rate(seed), seed)
+        env.sb.errors += [f"reset: {b}" for b in bad]
+        d.rst_n.value = 1
+        env.mon.active = True
+        start = env.mon.cycle
+
+        async def session():
+            try:
+                await self.debugger(dbg, rng, name)
+            except DebugError as e:
+                self.dbg_err.append(f"{name}: {e}")
+                env.sb.tohost = env.sb.tohost or -1
+        task = cocotb.start_soon(session())
+        while env.sb.tohost is None and env.mon.cycle - start < TIMEOUT:
+            await ClockCycles(d.clk, 16)
+        if env.sb.tohost is None:
+            task.kill()
+            dbg.j.hold = 4
+            await dbg.attach()          # the TAP may have been left mid-shift
+        else:
+            await task
+        await ClockCycles(d.clk, 8)
+        env.mon.active = False
+        self.check_program(name, env.mon.cycle - start)
+
+
 # pyuvm registers each test as test_<n>, so TESTCASE=RandomTest finds the class instead of
 # the cocotb test. Point the class names at the cocotb tests.
 for _k, _v in list(globals().items()):
-    if _k.startswith("test_") and getattr(_v, "name", None) in ("FirmwareTest", "RandomTest", "ResetTest"):
+    if _k.startswith("test_") and getattr(_v, "name", None) in ("FirmwareTest", "RandomTest", "ResetTest", "DebugTest"):
         globals()[_v.name] = _v
         del globals()[_k]

@@ -22,6 +22,9 @@
 #   make test                 # every module testbench, then rv32i_datapath,
 #                              # rv32i_core and the firmware suite under all
 #                              # four memory configs; non-zero exit on any fail
+#   make debug-test           # JTAG debug: stock OpenOCD + GDB debug the core in
+#                              # simulation (tests/debug, docs/debug.md); takes
+#                              # IMEM_SYNC/DMEM_SYNC/PARAMS too. Needs openocd, gdb-multiarch
 #   make clean                # remove sim/, waves/ and tests/build
 #
 # Requires: verilator, a C++ compiler (g++/clang++), gtkwave (for `wave`).
@@ -45,7 +48,7 @@ DEPS_rv32i_pipe_id_ex  := rv32i_pkg
 DEPS_rv32i_pipe_ex_mem := rv32i_pkg
 DEPS_rv32i_pipe_mem_wb := rv32i_pkg
 DEPS_rv32i_datapath    := $(PIPE_REGS) $(CORE_DEPS)
-DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus rv32i_timer
+DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus rv32i_timer rv32i_dtm rv32i_dm
 
 # Firmware tests: real assembly and C, built with the riscv64-unknown-elf
 # toolchain and linked flat into the 4 KiB the core can address. Each one
@@ -217,6 +220,26 @@ fwsim: $(FW_RUN)
 		$(FW_RTL) $(abspath $(TB_DIR)/tb_firmware.cpp) \
 		-o firmware_sim
 	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN)
+
+# ---- JTAG debug (docs/debug.md): the core built with DEBUG=1, its JTAG pins on an OpenOCD
+# remote_bitbang port (tb/tb_debug.cpp). It boots recurse; the GDB script loads gdb_demo itself
+DBG_OBJ_DIR := $(SIM_DIR)/debug_obj_$(MEM_CFG)$(VARIANT)
+DBG_CFLAGS  := $(subst -Os,-Og -g,$(subst -march=rv32i_zicsr,-march=rv32im_zicsr,$(FW_CFLAGS)))
+
+$(FW_BUILD)/gdb_demo.elf: $(FW_DIR)/debug/gdb_demo.c $(FW_DEPS)
+	@mkdir -p $(FW_BUILD)
+	$(RISCV)gcc $(DBG_CFLAGS) $(FW_LDFLAGS) $(FW_ENV)/crt0.S $< -o $@ -lgcc
+
+.PHONY: debug-sim debug-test
+debug-sim:
+	@mkdir -p $(dir $(DBG_OBJ_DIR))
+	verilator --cc --exe --build -j 0 -O2 -Wno-fatal -Wno-lint -Wno-style \
+		--top-module rv32i_core -Mdir $(DBG_OBJ_DIR) -GDEBUG=1 $(PARAMS) $(MEM_FLAGS) \
+		$(FW_RTL) $(abspath $(TB_DIR)/tb_debug.cpp) -o debug_sim > $(DBG_OBJ_DIR).log 2>&1 \
+		|| { tail -30 $(DBG_OBJ_DIR).log; false; }
+
+debug-test: $(FW_BUILD)/gdb_demo.elf $(FW_BUILD)/recurse.hex debug-sim
+	tests/debug/run_gdb_test.sh $(FW_BUILD)/gdb_demo.elf $(DBG_OBJ_DIR)/debug_sim $(FW_BUILD)/recurse.hex
 
 clean:
 	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)

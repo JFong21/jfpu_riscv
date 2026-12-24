@@ -9,13 +9,17 @@
 #   make -C dv VCOV=1                  also collect Verilator line/branch/toggle coverage
 #   make -C dv cov-regress             all four configs with VCOV=1, then both coverage reports
 #   make -C dv cov-report              just the reports, from what build/ already has
+#   make -C dv dbg-regress             DebugTest (a JTAG debugger halting, stepping and poking
+#                                      random programs) in all four configs, DEBUG=1 builds
 #
 # A failing random seed can be replayed alone with RAND_SEED=<n> RAND_COUNT=1, and
 # the program it ran is in build/rand/rand_<n>.S. WAVES=1 dumps an FST.
 
 IMEM_SYNC ?= 0
 DMEM_SYNC ?= 0
-export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES
+# DEBUG=1 builds the core's debug module (DebugTest needs it; the other tests run either way)
+DEBUG     ?= 0
+export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES DEBUG DBG_EPISODES
 
 REPO := $(abspath ..)
 
@@ -25,8 +29,8 @@ TOPLEVEL        := rv32i_tb_top
 MODULE          := test_core
 VERILOG_SOURCES := $(addprefix $(REPO)/,$(shell cat $(REPO)/rv32i_core.f)) \
                    $(abspath tb/rv32i_tb_top.sv)
-CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)
-EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -Wno-fatal -Wno-lint -Wno-style
+CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(if $(filter 1,$(DEBUG)),_dbg)
+EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) -Wno-fatal -Wno-lint -Wno-style
 EXTRA_ARGS      += $(VFLAGS)
 ifeq ($(VCOV),1)
 # line + toggle, and the branch points --coverage-line adds. Verilator 5.020 always
@@ -57,15 +61,27 @@ endif
 fw:
 	$(MAKE) -C $(REPO) fw
 
+# cocotb's make exits 0 even when a test fails, so the loops below stop on the results file
+no_fail = if grep -q '<failure' build/results_$(1).xml; then echo "FAILED: $(1) (build/results_$(1).xml)"; exit 1; fi
+
+# JTAG debugger against random programs (DebugTest), all four memory configs
+dbg-regress: fw
+	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
+		$(MAKE) --no-print-directory sim DEBUG=1 TESTCASE=DebugTest IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2_dbg); \
+	done
+
 regress: fw
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
 		$(MAKE) --no-print-directory sim IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2); \
 	done
 
 cov-regress: fw
 	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
 		$(MAKE) --no-print-directory sim VCOV=1 IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2); \
 		mv -f coverage.dat build/cov/i$$1d$$2.dat; \
 	done
 	$(MAKE) --no-print-directory cov-report
@@ -77,4 +93,4 @@ cov-report:
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: run fw regress cov-regress cov-report
+.PHONY: run fw dbg-regress regress cov-regress cov-report

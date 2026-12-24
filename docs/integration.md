@@ -89,7 +89,15 @@ rv32i_core #(
     .wb_sel_o   (wb_sel  ),
     .wb_ack_i   (wb_ack  ),
     .wb_dat_i   (wb_dat_r),
-    .wb_stall_i (wb_stall)
+    .wb_stall_i (wb_stall),
+    .irq_ext_i  (1'b0    ),
+    // JTAG debug, only used with DEBUG = 1 (docs/debug.md)
+    .dbg_rst_n  (rst_n   ),
+    .jtag_tck   (1'b0    ),
+    .jtag_tms   (1'b0    ),
+    .jtag_tdi   (1'b0    ),
+    .jtag_tdo   (        ),
+    .ndmreset_o (        )
 );
 ```
 
@@ -103,6 +111,7 @@ rv32i_core #(
 | `IMEM_SYNC` / `DMEM_SYNC` | 0 | 0 = LUTRAM (combinational read), 1 = block RAM (registered read) |
 | `IO_BASE` / `IO_MASK` | `0x1000_0000` / `0xF000_0000` | an address is MMIO when `(addr & IO_MASK) == IO_BASE` |
 | `M_EXT` | 1 | the M extension (`rv32i_mdu`, [m_extension.md](m_extension.md)). 0 leaves it out: M encodings trap as illegal, and 4 DSPs and a few hundred LUTs come back |
+| `DEBUG` | 0 | JTAG debug for OpenOCD + GDB ([debug.md](debug.md)). 1 builds the debug module and JTAG port |
 
 `IMEM_SYNC`/`DMEM_SYNC` do not change behaviour or cycle counts — only what the
 memories synthesize into. Block RAM is the right default on an FPGA; LUTRAM burns
@@ -123,6 +132,10 @@ LUTs but is handy for comparison. Both are tested in the core's suite.
 | `wb_ack_i` | in | 1 | the cycle after the request is taken (free) or later (the core waits) |
 | `wb_dat_i` | in | 32 | read data, in lane position |
 | `wb_stall_i` | in | 1 | can't take the request this cycle; tie low if never needed |
+| `dbg_rst_n` | in | 1 | resets the debug logic only (`DEBUG = 1`): the board's power-on reset, so the debugger stays attached while it resets the core. Never feed `ndmreset_o` back into it |
+| `jtag_tck`, `jtag_tms`, `jtag_tdi` | in | 1 | JTAG from the adapter, asynchronous (sampled with `clk`: TCK at most clk/8, clk/16 on a board). Tie to 0 without `DEBUG` |
+| `jtag_tdo` | out | 1 | JTAG to the adapter |
+| `ndmreset_o` | out | 1 | the debugger resets the system: OR it into `rst_n` (the core's and your peripherals') |
 
 ## 4. Memory map
 
@@ -320,7 +333,7 @@ Only machine mode: no S/U modes, PMP or PLIC. No hardware misaligned accesses (t
 No caches or MMU. Branch prediction is a 32-entry branch target buffer for branches and `jal`
 (`docs/branch_prediction.md`): `jalr`/`ret` is not predicted, and a mispredicted or unknown taken
 branch costs two flushed slots. Busy-wait delay loops run faster with it: time anything that
-must be exact with `mtime`. One bus access in flight at a time, and no bus timeout or error. No debug module, so bring-up debugging is LEDs, a UART you write yourself, or an ILA.
+must be exact with `mtime`. One bus access in flight at a time, and no bus timeout or error. The JTAG debug module (`DEBUG = 1`, docs/debug.md) has no program buffer and two hardware triggers.
 
 ## 10. Checking your integration
 
