@@ -42,9 +42,19 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 def irq_rate(seed):
     """How often the testbench raises the external interrupt, per cycle, for one program:
     a third get none, the rest a light or a heavy storm."""
-    return random.Random(seed * 7919).choice([0.0, 0.0, 0.002, 0.01, 0.03, 0.05])
+    r = random.Random(seed * 7919).choice([0.0, 0.0, 0.002, 0.01, 0.03, 0.05])
+    # a chance per cycle. With the cached configs' tiny caches and slow memory an instruction can
+    # cost 50+ cycles, so the handler alone outlasts the gap between interrupts and the program
+    # never gets past it (a livelock of the test, rand_1 in 4x2 lines write-through): a tenth
+    return r / 10 if (os.environ.get("CACHE") or "0") == "1" else r
 WORDS = 1024
-TIMEOUT = int((os.environ.get("TIMEOUT_CYCLES") or "200000"))
+CACHED = (os.environ.get("CACHE") or "0") == "1"
+# firmware tests that check exact cycle counts (mcycle deltas, a timer due in N cycles, the
+# multiplier's latency): a cache miss between two instructions legitimately changes those, so in
+# the cached configs only their ISS comparison counts, not their own verdict
+CYCLE_EXACT = {"csr", "irq", "muldiv"}
+# the cached configs' tiny caches with slow memory run some programs at an IPC of ~0.1
+TIMEOUT = int((os.environ.get("TIMEOUT_CYCLES") or ("2000000" if os.environ.get("CACHE") == "1" else "200000")))
 
 
 class BaseTest(uvm_test):
@@ -52,7 +62,8 @@ class BaseTest(uvm_test):
         ConfigDB().set(None, "*", "DUT", cocotb.top)
         self.env = RV32IEnv("env", self)
         self.failures = []
-        self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}"
+        self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}" \
+                   + (os.environ.get("CACHE_CFG") or "")
         self.cov = Coverage(self.cfg)
         self.ran = 0
 
@@ -70,6 +81,10 @@ class BaseTest(uvm_test):
         for i, w in enumerate(words):
             imem[i].value = w
             dmem[i].value = w
+        if CACHED:                          # the memory behind the caches (tb/cache_mem.sv)
+            cmem = d.u_cmem.mem
+            for i, w in enumerate(words):
+                cmem[i].value = w
 
     def reset_errors(self):
         """What has to be true of the core while rst_n is low."""
@@ -96,6 +111,8 @@ class BaseTest(uvm_test):
         await FallingEdge(d.clk)
         self.load(image)
         self.env.slave.reset(irq_rate, seed, wait or waits(seed))
+        # the cached memory's latency: none, light or heavy, per program
+        d.cm_wait.value = random.Random(seed * 104729 + 7).choice([0, 1, 1, 2, 2]) if CACHED else 0
         self.env.mon.restart()
         bad = []
         for _ in range(3):
@@ -130,6 +147,12 @@ class BaseTest(uvm_test):
         why = list(sb.errors)
         if sb.tohost is None:
             why.append(f"timed out after {cycles} cycles, no tohost write")
+            why.append(f"at the end: pc {int(d.u_core.dp.pc.value):#x}, EX {int(d.tr_irq_pc.value):#x}, "
+                       f"valid (WB MEM EX ID) {int(d.tr_valid.value):04b}, "
+                       f"mem_stall {int(d.tr_stall.value)}, {sb.iss.retired} retired, {sb.n_irq} interrupts")
+        elif sb.tohost != 1 and not why and CACHED and name in CYCLE_EXACT:
+            self.logger.info(f"{name}: its own cycle-count check failed (subtest {sb.tohost >> 1}), "
+                             "expected with cache misses; every instruction matched the ISS")
         elif sb.tohost != 1 and not why:
             why.append(f"program reported failure, tohost={sb.tohost:#x} "
                        f"(subtest {sb.tohost >> 1})")

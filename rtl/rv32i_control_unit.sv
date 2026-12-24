@@ -9,7 +9,8 @@
 
 
 module rv32i_control_unit import rv32i_pkg::*; #(
-    parameter bit M_EXT = 1'b1
+    parameter bit M_EXT  = 1'b1,
+    parameter bit FENCEI = 1'b0    // fence.i is legal (rv32i_core with caches)
 )(
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
@@ -174,9 +175,20 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 RegWrite = 1'b1;
             end
 
-            // fence orders nothing on a single in-order hart with no caches, so it runs as a nop.
-            // fence.i (funct3 001) isn't implemented: there is no way to write the IMEM anyway
-            OP_FENCE: legal = funct3 == 3'b000;
+            // fence orders nothing on a single in-order hart (the data cache, if any, is the only
+            // path to cached memory, and peripherals are never cached), so it runs as a nop.
+            // fence.i (funct3 001) only exists with FENCEI (rv32i_core with caches; without them
+            // nothing can write the instruction memory but the debugger). It runs as a jump to
+            // pc + 4, so everything fetched behind it is thrown away and fetched again, and
+            // rv32i_datapath marks it for MEM, where rv32i_core cleans the data cache and
+            // invalidates the instruction cache before the jump's target is fetched
+            OP_FENCE: begin
+                legal = funct3 == 3'b000 || (FENCEI && funct3 == 3'b001);
+                if (FENCEI && funct3 == 3'b001) begin
+                    imm_fmt = IMM_4;
+                    Jump    = 1'b1;
+                end
+            end
 
             OP_SYSTEM: begin
                 if (funct3 == 3'b000) begin

@@ -21,6 +21,22 @@
 // (and its peripherals'). The debugger's memory accesses go through the same data bus as the
 // core's loads and stores, in cycles the MEM stage leaves free, and its RAM writes also land in
 // the instruction memory. With DEBUG = 0 none of it is built and the pins do nothing
+//
+// caches (docs/caches.md): with ICACHE_SETS / DCACHE_SETS > 0, the region where
+// (addr & CACHE_MASK) == CACHE_BASE is cached memory behind the m_* port (DDR2 in the SoC):
+// rv32i_icache fetches from it and rv32i_dcache loads and stores to it, 16-byte lines, one
+// 128-bit word of the port each. Everything else stays as it was: the IO window is never cached,
+// and the rest of the address space is the instruction and data memories. The IO window wins
+// where the two overlap (CACHE_MASK = 0 caches every address outside it). Only the low
+// CACHE_ABITS address bits take part, the memory's size, so the tags are no wider than they
+// need to be, and an address the memory aliases is the same line in the cache. The port is a simple
+// command/response pair: m_valid/m_ready take one command (a line read, or a write of the bytes
+// in m_wbe), and reads come back on m_rvalid in order. This core keeps at most one read in
+// flight. The caches need the block-RAM memory timing (IMEM_SYNC = DMEM_SYNC = 1).
+// fence.i, and a debugger resuming the hart, clean the data cache (write every dirty line
+// back) and then invalidate the instruction cache, so code written as data (a loader, GDB's
+// software breakpoints) is what gets fetched. cache_ev pulses once per cache event, for
+// performance counters outside
 
 module rv32i_core import rv32i_pkg::*; #(
     parameter              IMEM_HEXFILE = "tests/hand_asm/program1.hex",
@@ -37,7 +53,13 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter bit          M_EXT        = 1'b1,           // M extension: hardware mul/div
     parameter int          BTB_ENTRIES  = 32,             // branch predictor size, 0 = none
     parameter bit          DEBUG        = 1'b0,           // JTAG debug (rv32i_dm, rv32i_dtm)
-    parameter logic [31:0] JTAG_IDCODE  = 32'h1DEB_0001
+    parameter logic [31:0] JTAG_IDCODE  = 32'h1DEB_0001,
+    parameter int          ICACHE_SETS  = 0,              // instruction cache lines, 0 = none
+    parameter int          DCACHE_SETS  = 0,              // data cache lines, 0 = none
+    parameter bit          DC_WB        = 1'b1,           // data cache: write-back (1) or -through (0)
+    parameter logic [31:0] CACHE_BASE   = 32'h8000_0000,  // the cached region
+    parameter logic [31:0] CACHE_MASK   = 32'hF800_0000,
+    parameter int          CACHE_ABITS  = 27              // cached memory size: 2^27 = 128 MB
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -62,11 +84,31 @@ module rv32i_core import rv32i_pkg::*; #(
     input  logic        jtag_tms,
     input  logic        jtag_tdi,
     output logic        jtag_tdo,
-    output logic        ndmreset_o      // the debugger resets the system (OR into rst_n)
+    output logic        ndmreset_o,     // the debugger resets the system (OR into rst_n)
+
+    // cached memory (ICACHE_SETS or DCACHE_SETS > 0). Tie m_ready, m_rvalid low when unused
+    output logic         m_valid,
+    input  logic         m_ready,
+    output logic         m_we,
+    output logic [27:0]  m_addr,        // line address: byte address >> 4
+    output logic [127:0] m_wdata,
+    output logic [15:0]  m_wbe,         // writes: 1 = write that byte
+    input  logic         m_rvalid,
+    input  logic [127:0] m_rdata,
+    // one pulse per event: {dcache write-back, dcache miss, dcache access, icache miss, icache access}
+    output logic [4:0]   cache_ev
 );
 
+    localparam bit CACHED = ICACHE_SETS > 0 || DCACHE_SETS > 0;
+
+    initial begin
+        if (ICACHE_SETS > 0 && !IMEM_SYNC) $fatal(1, "rv32i_core: the instruction cache needs IMEM_SYNC = 1");
+        if (DCACHE_SETS > 0 && !DMEM_SYNC) $fatal(1, "rv32i_core: the data cache needs DMEM_SYNC = 1");
+    end
+
     logic  [31:0]   imem_addr;
-    logic  [31:0]   imem_rdata;
+    logic  [31:0]   imem_rdata;     // what fetch gets: the instruction memory's, or the cache's
+    logic  [31:0]   tcm_rdata;
     logic  [31:0]   dmem_addr;      // the data bus request: the MEM stage's, or the debugger's
     logic  [31:0]   dmem_wdata;
     logic  dmem_re;
@@ -89,6 +131,18 @@ module rv32i_core import rv32i_pkg::*; #(
     logic  [31:0]   d_mem_addr, d_mem_wdata;
     logic  [31:0]   imem_wr_addr, imem_wr_data;
     logic  [3:0]    imem_wr_be;
+
+    // caches
+    logic        if_miss, if_fill_req, fence_mem, fence_wait;
+    logic [31:0] if_fill_addr;
+    logic        dc_sync_req, dc_sync_done, ic_inv_req, ic_inv_done;
+    logic        dc_valid, dc_ready, dc_we, dc_rvalid;
+    logic [27:0] dc_addr;
+    logic [127:0] dc_wdata;
+    logic [15:0] dc_wbe;
+    logic        ic_valid, ic_ready, ic_rvalid;
+    logic [27:0] ic_addr;
+    logic        dp_resume_req;
 
     logic         ram_re, ram_we;
     logic  [31:0] ram_rdata;
@@ -135,7 +189,7 @@ module rv32i_core import rv32i_pkg::*; #(
                       .WRITABLE(DEBUG))  u_instr_mem (
         .clk       (clk       ),
         .addr      (imem_addr ),
-        .instr     (imem_rdata),
+        .instr     (tcm_rdata ),
         .wr_addr   (imem_wr_addr),
         .wr_be     (imem_wr_be  ),
         .wr_data   (imem_wr_data)
@@ -175,7 +229,7 @@ module rv32i_core import rv32i_pkg::*; #(
             // in WB, like a load. While a slave keeps it waiting the pipeline holds as usual.
             // The MEM stage's next access simply follows it on the bus
             logic go, in_wb;
-            assign go = d_mem_req && !dp_re && !dp_we && !in_wb;
+            assign go = d_mem_req && !dp_re && !dp_we && !in_wb && !fence_mem;
             always_ff @(posedge clk or negedge rst_n) begin
                 if (!rst_n)                 in_wb <= 1'b0;
                 else if (!mem_stall)        in_wb <= go;
@@ -224,7 +278,10 @@ module rv32i_core import rv32i_pkg::*; #(
     endgenerate
 
     rv32i_dbus #(.DMEM_SYNC(DMEM_SYNC), .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
-                 .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE)) u_dbus (
+                 .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE),
+                 .DCACHE_SETS(DCACHE_SETS), .DC_WB(DC_WB),
+                 .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
+                 .CACHE_ABITS(CACHE_ABITS)) u_dbus (
         .clk        (clk       ),
         .rst_n      (rst_n     ),
         .addr       (dmem_addr ),
@@ -250,11 +307,24 @@ module rv32i_core import rv32i_pkg::*; #(
         .wb_sel_o   (wb_sel_o  ),
         .wb_ack_i   (wb_ack_i  ),
         .wb_dat_i   (wb_dat_i  ),
-        .wb_stall_i (wb_stall_i)
+        .wb_stall_i (wb_stall_i),
+        .fence_wait (fence_wait),
+        .dc_sync_req  (dc_sync_req ),
+        .dc_sync_done (dc_sync_done),
+        .dc_valid   (dc_valid  ),
+        .dc_ready   (dc_ready  ),
+        .dc_we      (dc_we     ),
+        .dc_addr    (dc_addr   ),
+        .dc_wdata   (dc_wdata  ),
+        .dc_wbe     (dc_wbe    ),
+        .dc_rvalid  (dc_rvalid ),
+        .dc_rdata   (m_rdata   ),
+        .dc_ev      (cache_ev[4:2])
     );
 
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT),
-                     .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG)) dp (
+                     .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
+                     .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),
@@ -271,7 +341,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .irq_ext    (irq_ext_i),
         .mtime      (mtime),
         .dbg_halt_req   (d_halt_req  ),
-        .dbg_resume_req (d_resume_req),
+        .dbg_resume_req (dp_resume_req),
         .dbg_halted     (d_halted    ),
         .dbg_resume_ack (d_resume_ack),
         .dbg_reg_req    (d_reg_req   ),
@@ -280,7 +350,124 @@ module rv32i_core import rv32i_pkg::*; #(
         .dbg_reg_wdata  (d_reg_wdata ),
         .dbg_reg_ack    (d_reg_ack   ),
         .dbg_reg_err    (d_reg_err   ),
-        .dbg_reg_rdata  (d_reg_rdata )
+        .dbg_reg_rdata  (d_reg_rdata ),
+        .if_miss        (if_miss     ),
+        .if_fill_req    (if_fill_req ),
+        .if_fill_addr   (if_fill_addr),
+        .fence_mem      (fence_mem   )
     );
+
+    // ---- caches (docs/caches.md)
+    // instruction fetch: the cache answers for the cached region, the instruction memory for
+    // the rest. Both are read on the edge IF/ID takes the pc, so the choice is a flop too
+    generate
+        if (ICACHE_SETS > 0) begin : g_icache
+            logic        ic_sel_q, ic_hit;
+            logic [31:0] ic_rdata;
+            always_ff @(posedge clk) ic_sel_q <= (imem_addr & CACHE_MASK) == CACHE_BASE &&
+                                                 (imem_addr & IO_MASK) != IO_BASE;
+
+            rv32i_icache #(.SETS(ICACHE_SETS), .ABITS(CACHE_ABITS)) u_icache (
+                .clk       (clk         ),
+                .rst_n     (rst_n       ),
+                .addr      (imem_addr   ),
+                .rdata     (ic_rdata    ),
+                .hit       (ic_hit      ),
+                .fill_req  (if_fill_req ),
+                .fill_addr (if_fill_addr),
+                .busy      (            ),
+                .inv_req   (ic_inv_req  ),
+                .inv_done  (ic_inv_done ),
+                .m_valid   (ic_valid    ),
+                .m_ready   (ic_ready    ),
+                .m_addr    (ic_addr     ),
+                .m_rvalid  (ic_rvalid   ),
+                .m_rdata   (m_rdata     ),
+                .ev_miss   (cache_ev[1] )
+            );
+            assign imem_rdata  = ic_sel_q ? ic_rdata : tcm_rdata;
+            assign if_miss     = ic_sel_q && !ic_hit;
+            // an instruction from the cached region moving on from ID
+            assign cache_ev[0] = ic_sel_q && dp.if_id_q.valid && !dp.id_kill && dp.id_ex_en;
+        end else begin : g_no_icache
+            assign imem_rdata  = tcm_rdata;
+            assign if_miss     = 1'b0;
+            assign ic_inv_done = 1'b1;
+            assign ic_valid    = 1'b0;
+            assign ic_addr     = '0;
+            assign cache_ev[1:0] = 2'b00;
+        end
+    endgenerate
+
+    // memory port: the data cache first (a miss there holds the whole pipeline), then the
+    // instruction cache. One read in flight at a time; rd_dc says whose it is
+    generate
+        if (CACHED) begin : g_port
+            logic rd_busy, rd_dc, pick_dc;
+            assign pick_dc  = dc_valid && (dc_we || !rd_busy);
+            assign m_valid  = pick_dc || (ic_valid && !rd_busy);
+            assign m_we     = pick_dc && dc_we;
+            assign m_addr   = pick_dc ? dc_addr : ic_addr;
+            assign m_wdata  = dc_wdata;
+            assign m_wbe    = pick_dc ? dc_wbe : 16'hFFFF;
+            assign dc_ready = pick_dc && m_ready;
+            assign ic_ready = !pick_dc && ic_valid && !rd_busy && m_ready;
+            assign dc_rvalid = m_rvalid && rd_dc;
+            assign ic_rvalid = m_rvalid && !rd_dc;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    rd_busy <= 1'b0;
+                    rd_dc   <= 1'b0;
+                end else if (m_valid && m_ready && !m_we) begin
+                    rd_busy <= 1'b1;
+                    rd_dc   <= pick_dc;
+                end else if (m_rvalid) begin
+                    rd_busy <= 1'b0;
+                end
+            end
+
+            // bringing the caches in step: clean the data cache, then invalidate the instruction
+            // cache. For a fence.i in MEM (which holds the pipeline meanwhile, and goes on at the
+            // next edge the pipeline moves once it is done), and for a debugger's resume (passed
+            // on to the datapath once done, since the debugger may have written code while the
+            // hart was halted)
+            typedef enum logic [1:0] {Y_IDLE, Y_DCLEAN, Y_IINV, Y_DONE} y_t;
+            y_t   y;
+            logic y_resume;          // this round is for a resume
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    y        <= Y_IDLE;
+                    y_resume <= 1'b0;
+                end else case (y)
+                    Y_IDLE:   if (fence_mem || d_resume_req) begin
+                                  y        <= Y_DCLEAN;
+                                  y_resume <= !fence_mem;
+                              end
+                    Y_DCLEAN: if (dc_sync_done) y <= Y_IINV;
+                    Y_IINV:   if (ic_inv_done)  y <= Y_DONE;
+                    Y_DONE:   if (y_resume || !mem_stall) y <= Y_IDLE;
+                    default:  y <= Y_IDLE;
+                endcase
+            end
+            assign dc_sync_req   = y == Y_DCLEAN;
+            assign ic_inv_req    = y == Y_IINV;
+            assign fence_wait    = fence_mem && !(y == Y_DONE && !y_resume);
+            assign dp_resume_req = y == Y_DONE && y_resume;
+        end else begin : g_no_port
+            assign m_valid  = 1'b0;
+            assign m_we     = 1'b0;
+            assign m_addr   = '0;
+            assign m_wdata  = '0;
+            assign m_wbe    = '0;
+            assign dc_ready = 1'b0;
+            assign ic_ready = 1'b0;
+            assign dc_rvalid = 1'b0;
+            assign ic_rvalid = 1'b0;
+            assign dc_sync_req   = 1'b0;
+            assign ic_inv_req    = 1'b0;
+            assign fence_wait    = 1'b0;
+            assign dp_resume_req = d_resume_req;
+        end
+    endgenerate
 
 endmodule

@@ -96,6 +96,13 @@ ILLEGAL_WORDS = [0x00000000, 0xFFFFFFFF, 0x00004501, 0x0000100F, 0x04000033, 0x0
                  0x06B50533, 0x00106013]
 
 
+# the cached configs (make -C dv CACHE=1): fence.i is legal there, and programs change their own
+# code (Gen.smc)
+CACHED = os.environ.get("CACHE") == "1"
+if CACHED:
+    ILLEGAL_WORDS = [w for w in ILLEGAL_WORDS if w != 0x0000100F]
+
+
 class TextOverflow(Exception):
     pass
 
@@ -764,6 +771,29 @@ class Gen:
                 (self.r.choice([1, 2, 3, 5, 6, 7]) << 12) | (self.r.randrange(32) << 7) | 0x73
         self.emit(f".word {w:#010x}")
 
+    def smc(self):
+        """CACHE=1 only: self-modifying code. Store a new instruction over one further on, then
+        fence.i, then run it: the store sits in the data cache (dirty, with write-back) and the
+        old word may be in the instruction cache, so fence.i must clean one and invalidate the
+        other. Sometimes a few instructions go between the fence.i and the new one, sometimes
+        the store and the fence.i are apart; an interrupt may land anywhere in between."""
+        slot = self.new_label()
+        t = self.reg()
+        v = self.reg(avoid=(t,))
+        rd, rs = self.reg(), self.reg()
+        imm = self.r.randrange(-2048, 2048)
+        new = ((imm & 0xFFF) << 20) | (int(rs[1:]) << 15) | (int(rd[1:]) << 7) | 0x13  # addi
+        self.emit(f"la {t}, {slot}")
+        self.li(v, new)
+        self.emit(f"sw {v}, 0({t})")
+        for _ in range(self.r.choice([0, 0, 1, 3])):
+            self.alu()
+        self.emit("fence.i")
+        for _ in range(self.r.choice([0, 0, 1, 2])):
+            self.alu()
+        self.place(slot)
+        self.emit(f"xori {self.reg()}, {self.reg()}, 0x5a5")   # what was there before
+
     def mret_to(self):
         lbl = self.new_label()
         t = self.reg()
@@ -1087,6 +1117,8 @@ class Gen:
                 (self.two_producers, 2), (self.x0_producer, 1),
                 (self.csr, 6), (self.illegal, 1), (self.mret_to, 1), (self.timer, 1),
                 (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2), (self.muldiv, 5)]
+        if CACHED:
+            menu.append((self.smc, 3))
         items, weights = zip(*menu)
         while len(self.lines) < self.length:
             self.r.choices(items, weights)[0]()
@@ -1115,7 +1147,7 @@ def assemble(src, workdir, name, prefix="riscv64-unknown-elf-"):
     binf = os.path.join(workdir, name + ".bin")
     with open(s, "w") as f:
         f.write(src)
-    p = subprocess.run([prefix + "gcc", "-march=rv32im_zicsr", "-mabi=ilp32", "-nostdlib",
+    p = subprocess.run([prefix + "gcc", "-march=rv32im_zicsr_zifencei", "-mabi=ilp32", "-nostdlib",
                         "-nostartfiles", "-Wl,--no-warn-rwx-segments",
                         "-T", os.path.join(here, "rand.ld"), s, "-o", elf],
                        capture_output=True, text=True)

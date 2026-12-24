@@ -19,6 +19,18 @@ IMEM_SYNC ?= 0
 DMEM_SYNC ?= 0
 # DEBUG=1 builds the core's debug module (DebugTest needs it; the other tests run either way)
 DEBUG     ?= 0
+# CACHE=1: instruction + data caches in front of every non-IO address (tb/rv32i_tb_top.sv), tiny
+# so they miss all the time: ICACHE_SETS lines of 16 bytes, DCACHE_SETS, DC_WB write-back (1) or
+# write-through (0). Needs IMEM_SYNC=1 DMEM_SYNC=1. make -C dv cache-regress runs the cached set
+CACHE       ?= 0
+ICACHE_SETS ?= 8
+DCACHE_SETS ?= 4
+DC_WB       ?= 1
+ifeq ($(CACHE),1)
+CACHE_CFG := _c$(ICACHE_SETS)x$(DCACHE_SETS)$(if $(filter 0,$(DC_WB)),wt,wb)
+CACHE_ARGS := -GICACHE_SETS=$(ICACHE_SETS) -GDCACHE_SETS=$(DCACHE_SETS) -GDC_WB=$(DC_WB)
+endif
+export CACHE CACHE_CFG
 export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES DEBUG DBG_EPISODES
 
 REPO := $(abspath ..)
@@ -28,9 +40,9 @@ TOPLEVEL_LANG   := verilog
 TOPLEVEL        := rv32i_tb_top
 MODULE          := test_core
 VERILOG_SOURCES := $(addprefix $(REPO)/,$(shell cat $(REPO)/rv32i_core.f)) \
-                   $(abspath tb/rv32i_tb_top.sv)
-CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(if $(filter 1,$(DEBUG)),_dbg)
-EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) -Wno-fatal -Wno-lint -Wno-style
+                   $(abspath tb/cache_mem.sv) $(abspath tb/rv32i_tb_top.sv)
+CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(CACHE_CFG)$(if $(filter 1,$(DEBUG)),_dbg)
+EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) $(CACHE_ARGS) -Wno-fatal -Wno-lint -Wno-style
 EXTRA_ARGS      += $(VFLAGS)
 ifeq ($(VCOV),1)
 # line + toggle, and the branch points --coverage-line adds. Verilator 5.020 always
@@ -77,6 +89,15 @@ regress: fw
 		$(call no_fail,i$$1d$$2); \
 	done
 
+# the cached configs (CACHE=1): write-back and write-through, a few cache sizes
+CACHE_CFGS := 8:4:1 8:4:0 64:32:1 4:2:0
+cache-regress: fw
+	@for cfg in $(CACHE_CFGS); do set -- `echo $${cfg} | tr : ' '`; \
+		wt=`[ $$3 = 0 ] && echo wt || echo wb`; \
+		$(MAKE) --no-print-directory sim IMEM_SYNC=1 DMEM_SYNC=1 CACHE=1 ICACHE_SETS=$$1 DCACHE_SETS=$$2 DC_WB=$$3 || exit 1; \
+		$(call no_fail,i1d1_c$$1x$$2$${wt}); \
+	done
+
 cov-regress: fw
 	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
@@ -93,4 +114,4 @@ cov-report:
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: run fw dbg-regress regress cov-regress cov-report
+.PHONY: run fw dbg-regress cache-regress regress cov-regress cov-report

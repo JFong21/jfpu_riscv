@@ -32,13 +32,29 @@
 // adds early (flop) terms to the commit decisions, and nothing to the redirect select. While
 // halted the debug module reads the register file through the rs2 port, writes it through
 // MEM/WB (which is empty), and reaches the CSRs through rv32i_csr's dbg_csr port
+//
+// instruction cache (ICACHE, docs/caches.md): rv32i_core fetches from rv32i_icache, which says
+// in ID whether the instruction there is really there (if_miss). A missed instruction becomes a
+// bubble on its way into EX, and ID asks for its line (if_fill_req). Then fetch goes back for it:
+// refetch_q, a flop, steers the next PC to the missed pc the way a predicted branch does, and
+// kills whatever fetch brought into ID meanwhile. It keeps missing, and being fetched again every
+// three cycles, until the line is in. So a miss only ever reaches flops in the cycle it is seen
+// (ID/EX's control bits, refetch_q), and nothing that steers the PC waits on the tag compare.
+// A redirect from EX is older, and wins: it drops the refetch.
+//
+// fence.i (FENCEI): decoded as a jump to pc + 4 (rv32i_control_unit), so everything fetched behind
+// it is dropped and fetched again; it never goes in the branch predictor. Fence marks it in
+// EX/MEM, where rv32i_core holds the pipeline (mem_stall) while it cleans the data cache and
+// invalidates the instruction cache, before the jump's target is fetched
 
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
     parameter DMEM_SYNC = 0,    // only changes the hazard rules, see rv32i_hazard_unit LATE_LOAD
     parameter bit M_EXT = 1'b1,
     parameter int BTB_ENTRIES = 32, // branch target buffer size; 0 builds no predictor
-    parameter bit DEBUG = 1'b0      // halt/resume/step, register access, triggers (rv32i_dm)
+    parameter bit DEBUG = 1'b0,     // halt/resume/step, register access, triggers (rv32i_dm)
+    parameter bit ICACHE = 1'b0,    // fetch can miss (if_miss): rv32i_icache
+    parameter bit FENCEI = 1'b0     // fence.i is legal, and marked for MEM (Fence)
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -73,7 +89,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
     input  logic [31:0]  dbg_reg_wdata,
     output logic         dbg_reg_ack,       // pulse: done (a write lands in the register file next edge)
     output logic         dbg_reg_err,       // with ack: no such register, or read-only
-    output logic [31:0]  dbg_reg_rdata      // with ack, for a read
+    output logic [31:0]  dbg_reg_rdata,     // with ack, for a read
+
+    // instruction cache (ICACHE): the instruction in ID wasn't in the cache (from flops and a
+    // compare), and the fill request for it
+    input  logic         if_miss,
+    output logic         if_fill_req,
+    output logic [31:0]  if_fill_addr,
+    // fence.i (FENCEI): it is in MEM; rv32i_core holds mem_stall until the caches are in step
+    output logic         fence_mem
 );
 
     if_id_t  if_id_d,  if_id_q;
@@ -152,10 +176,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
         end
     endgenerate
 
+    // instruction cache refetch (see the header): a flop, so it goes in where the prediction does
+    logic        refetch_q, id_miss, id_kill;
+    logic [31:0] refetch_pc;
+
     rv32i_pc_mux  u_pc_mux (
         .pc_plus_4        (pc_plus_4          ),
-        .pred_target      (bp_target          ),
-        .pred_taken       (bp_taken           ),
+        .pred_target      (refetch_q ? refetch_pc : bp_target),
+        .pred_taken       (refetch_q || bp_taken  ),
         .redirect_target  (redirect_any_target),
         .redirect_taken   (redirect_any       ),
         .pc_next          (pc_next        )
@@ -234,7 +262,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign id_rs2    = id_raw[24:20];
     assign id_rd     = id_instr[11:7];
 
-    rv32i_control_unit #(.M_EXT(M_EXT)) u_control_unit (
+    rv32i_control_unit #(.M_EXT(M_EXT), .FENCEI(FENCEI)) u_control_unit (
         .opcode      (opcode   ),
         .funct3      (id_funct3),
         .funct7      (funct7   ),
@@ -386,6 +414,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     rv32i_hazard_unit #(.LATE_LOAD(DMEM_SYNC)) u_hazard_unit (
         .ex_valid        (ex_v            ),
+        .refetch         (refetch_q       ),
         .hit_mem         (hit_mem_q       ),
         .hit_wb          (hit_wb_q        ),
         .redirect_taken  (redirect_any    ),
@@ -399,6 +428,29 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .load_use        (load_use        )
     );
 
+    // ---- instruction cache (ICACHE, see the header)
+    //   id_miss  the instruction in ID wasn't in the cache: it goes into EX as a bubble, and its
+    //            line is asked for (the cache ignores the ask while a fill runs)
+    //   refetch_q  set as ID moves on past a miss (pc_en), unless EX redirects then: the next
+    //            PC is the missed one, and whatever is in ID meanwhile is dropped too
+    // While IF/ID holds (pc_en low) the missed instruction just stays in ID, read again every
+    // cycle (IMEM_SYNC re-reads if_id_q.pc), and goes on once it hits
+    assign id_miss      = ICACHE && if_id_q.valid && if_miss;
+    assign id_kill      = ICACHE && (id_miss || refetch_q);
+    assign if_fill_req  = id_miss && !refetch_q;
+    assign if_fill_addr = if_id_q.pc;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            refetch_q <= 1'b0;
+        else if (ICACHE && pc_en) begin
+            if (redirect_any || refetch_q) refetch_q <= 1'b0;
+            else if (id_miss)              refetch_q <= 1'b1;
+        end
+    end
+    always_ff @(posedge clk)
+        if (pc_en && !refetch_q) refetch_pc <= if_id_q.pc;
+
     // operand refresh (rv32i_pipe_id_ex): EX held on a load takes what WB writes to its
     // sources. Gated by !mem_stall, the one edge the register file takes it on too
     logic wb_wr, upd1, upd2;
@@ -410,7 +462,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .clk     (clk        ),
         .rst_n   (rst_n      ),
         .en      (id_ex_en   ),
-        .flush   (id_ex_flush || dbg_mq),   // while halted: bubbles, so EX stays quiet
+        // while halted: bubbles, so EX stays quiet. A missed fetch goes in as a bubble too
+        .flush   (id_ex_flush || dbg_mq || (id_kill && id_ex_en)),
         .d       (id_ex_d    ),
         .upd1    (upd1       ),
         .upd2    (upd2       ),
@@ -661,8 +714,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // the table update (rv32i_btb registers it): at retire, a branch or jal that hit with the
     // offset it was made with moves its counter; any other taken branch or jal is put in,
     // weakly taken; anything else that hit (a stale entry) is dropped, as is a replay's
-    logic bp_bj, bp_match;
-    assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc);
+    logic bp_bj, bp_match, ex_fencei;
+    // fence.i is a jump to pc + 4 here, but not a jal: bp_ok would never accept it
+    assign ex_fencei = FENCEI && id_ex_q.Jump && id_ex_q.instr[6:0] == OP_FENCE;
+    assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc && !ex_fencei);
     assign bp_match = id_ex_q.bp_hit && id_ex_q.bp_ok;
     assign bpu_en   = (retire && (bp_match || (bp_bj && redirect_taken) || id_ex_q.bp_hit)) ||
                       replay_take;
@@ -766,6 +821,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
         MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
+        Fence:      ex_fencei && retire,
         valid:      retire
     };
 
@@ -783,6 +839,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign dmem_re    = ex_mem_q.MemRead;
     assign dmem_we    = ex_mem_q.MemWrite;
     assign funct3     = ex_mem_q.funct3;   // sizes the access, so it's MEM's funct3 and not IF's
+    assign fence_mem  = FENCEI && ex_mem_q.Fence;
 
     // a debugger's register write goes in here while halted (MEM is empty then), and WB
     // writes it like any other result. Off every EX path: MEM/WB's inputs are all flops

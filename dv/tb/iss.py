@@ -30,6 +30,9 @@ in mie and mstatus), and due_irq() says whether one was due when an instruction 
 
 MASK32 = 0xFFFFFFFF
 RAM_BYTES = 4096
+# the cached dv configs (make -C dv CACHE=1) build fence.i; it is a nop here, since this
+# memory is fetched from directly
+FENCEI = (__import__("os").environ.get("CACHE") or "0") == "1"
 IO_BASE, IO_MASK = 0x10000000, 0xF0000000
 IO_REGS = 16
 TOHOST = 0xFF8
@@ -93,8 +96,8 @@ def illegal_reason(ins):
         if f7 in (0, 1) or (f7 == 0x20 and f3 in (0, 5)):      # f7 = 1: the M extension
             return None
         return "funct7"
-    if op == 0x0F:
-        return None if f3 == 0 else "funct3"
+    if op == 0x0F:                  # fence; fence.i only on a core with caches (CACHE=1)
+        return None if f3 == 0 or (f3 == 1 and FENCEI) else "funct3"
     if op == 0x73:
         if f3 == 0:
             return None if ins in (0x00000073, 0x00100073, 0x30200073, 0x10500073) else "system"
@@ -496,7 +499,7 @@ class RV32I:
                 wr = a | y
             else:
                 wr = a & y
-        elif op == 0x0F:                                # fence: a nop on this core
+        elif op == 0x0F:                                # fence, fence.i: nops here
             pass
         elif op == 0x73 and f3 == 0:
             if ins == 0x30200073:                       # mret
