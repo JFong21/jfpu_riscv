@@ -32,7 +32,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_btb
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg

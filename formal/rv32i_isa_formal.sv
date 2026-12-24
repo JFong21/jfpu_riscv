@@ -267,7 +267,10 @@ module rv32i_isa_formal #(
         mem_pc    <= dut.id_ex_q.pc;
         mem_rs1   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.a_q : dut.op_a;
         mem_rs2   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.b_q : dut.op_b;
-        mem_next  <= dut.redirect_any ? dut.redirect_any_target : dut.id_ex_q.pc + 32'd4;
+        // no redirect: fetch went on at pc + 4, or at the branch's target if rv32i_btb predicted
+        // it taken and EX found it right (the pc check below is what holds the predictor to it)
+        mem_next  <= dut.redirect_any ? dut.redirect_any_target :
+                     dut.bp_pt        ? dut.redirect_target     : dut.id_ex_q.pc + 32'd4;
         mem_trap  <= rst_n && dut.trap;
         mem_irq   <= dut.irq_take;
         mem_cause <= dut.trap_code;
@@ -516,6 +519,13 @@ module rv32i_isa_formal #(
         c_loaduse:  cover(rst_n && dut.load_use && dut.id_ex_q.valid);
         c_taken:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100011 && wb_next != wb_pc + 4);
         c_store:    cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b0100011);
+        // branch prediction: a taken branch fetched on from its predicted target, one predicted
+        // taken that fell through, a jal predicted, and a replay (an entry that no longer
+        // matches the instruction at its pc: the solver can change what a pc holds)
+        c_bp_hit:   cover(rst_n && dut.ex_go && dut.bp_pt && dut.id_ex_q.Branch && dut.redirect_taken);
+        c_bp_wrong: cover(rst_n && dut.ex_go && dut.bp_pt && dut.id_ex_q.Branch && !dut.redirect_taken);
+        c_bp_jal:   cover(rst_n && dut.ex_go && dut.bp_pt && dut.id_ex_q.Jump);
+        c_bp_rp:    cover(rst_n && dut.replay_take);
         c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);
         // M: a divide whose operand was forwarded from MEM as it started, and one whose result
         // goes straight on to the next instruction

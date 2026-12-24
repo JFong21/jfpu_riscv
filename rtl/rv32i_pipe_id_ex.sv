@@ -49,6 +49,7 @@ module rv32i_pipe_id_ex import rv32i_pkg::*; (
                 q.MemWrite <= 1'b0;
                 q.Branch   <= 1'b0;
                 q.Jump     <= 1'b0;
+                q.bp_taken <= 1'b0;
                 q.WBSel    <= 2'b00;
                 q.valid    <= 1'b0;
             end

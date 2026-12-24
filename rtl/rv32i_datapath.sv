@@ -15,6 +15,11 @@
 // waits, ID/EX takes whatever WB writes to its source registers (operand refresh), since the
 // forwarding paths it was counting on drain away
 //
+// branch prediction (BTB_ENTRIES > 0): rv32i_btb looks the PC up in IF, and a predicted-taken
+// branch or jal sends fetch to its target on the next cycle. EX checks every prediction and
+// redirects only when it was wrong, so a correctly predicted taken branch costs nothing and a
+// wrong one costs the two bubbles every taken branch used to. See docs/branch_prediction.md
+//
 // mem_stall (rv32i_dbus) freezes the whole pipeline for a cycle: every pipeline register
 // holds, EX commits nothing (no trap, CSR write, mret or retire), and WB doesn't write the
 // register file. Only the bus access that caused it moves on. See docs/interrupts.md
@@ -22,7 +27,8 @@
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
     parameter DMEM_SYNC = 0,    // only changes the hazard rules, see rv32i_hazard_unit LATE_LOAD
-    parameter bit M_EXT = 1'b1
+    parameter bit M_EXT = 1'b1,
+    parameter int BTB_ENTRIES = 32  // branch target buffer size; 0 builds no predictor
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -73,8 +79,44 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .pc        (pc        )
     );
 
+    // ---- branch prediction, lookup
+    logic        bp_hit, bp_taken;
+    logic [1:0]  bp_ctr;
+    logic [18:0] bp_off;
+    logic [31:0] bp_target;
+    logic        bpu_en, bpu_drop;      // EX's update, see "branch prediction" in EX
+    logic [1:0]  bpu_ctr;
+
+    generate
+        if (BTB_ENTRIES > 0) begin : g_btb
+            rv32i_btb #(.ENTRIES(BTB_ENTRIES)) u_btb (
+                .clk      (clk                    ),
+                .rst_n    (rst_n                  ),
+                .pc       (pc                     ),
+                .hit      (bp_hit                 ),
+                .taken    (bp_taken               ),
+                .ctr      (bp_ctr                 ),
+                .off      (bp_off                 ),
+                .target   (bp_target              ),
+                .upd_en   (bpu_en                 ),
+                .upd_drop (bpu_drop               ),
+                .upd_pc   (id_ex_q.pc             ),
+                .upd_off  (id_ex_q.imm[20:2]      ),
+                .upd_ctr  (bpu_ctr                )
+            );
+        end else begin : g_no_btb
+            assign bp_hit    = 1'b0;
+            assign bp_taken  = 1'b0;
+            assign bp_ctr    = 2'b00;
+            assign bp_off    = '0;
+            assign bp_target = '0;
+        end
+    endgenerate
+
     rv32i_pc_mux  u_pc_mux (
         .pc_plus_4        (pc_plus_4          ),
+        .pred_target      (bp_target          ),
+        .pred_taken       (bp_taken           ),
         .redirect_target  (redirect_any_target),
         .redirect_taken   (redirect_any       ),
         .pc_next          (pc_next        )
@@ -109,6 +151,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     endgenerate
 
     assign if_id_d = '{
+        bp_hit:    bp_hit,
+        bp_taken:  bp_taken,
+        bp_ctr:    bp_ctr,
+        bp_off:    bp_off,
         pc:        pc,
         pc_plus_4: pc_plus_4,
         instr:     IMEM_SYNC ? 32'h0 : imem_rdata,   // unused with a sync imem, trims away
@@ -194,7 +240,18 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .imm_out     (imm          )
     );
 
+    // the prediction is only usable if this is a branch or jal with the offset it was made with
+    // (always so for a hit, since the tag is the whole pc and the instruction memory is read
+    // only; checked anyway, so a wrong table can only cost cycles). imm[1] set would be a
+    // misaligned target: never predicted, the table never holds one
+    logic bp_ok;
+    assign bp_ok = (Branch || (Jump && !JumpSrc)) && (imm[20:2] == if_id_q.bp_off) && !imm[1];
+
     assign id_ex_d = '{
+        bp_hit:    if_id_q.bp_hit,
+        bp_taken:  if_id_q.bp_taken,     // a flushed IF/ID decodes as a nop: bp_ok low, inert
+        bp_ok:     bp_ok,
+        bp_ctr:    if_id_q.bp_ctr,
         uses_rs1:  uses_rs1,
         uses_rs2:  uses_rs2,
         pc:        if_id_q.pc,
@@ -388,6 +445,22 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // while EX waits on a load (its operands aren't in yet)
     assign ex_go = ex_v && !mem_stall && !mdu_busy && !load_use;
 
+    // ---- branch prediction, check (and see the lookup in IF)
+    // fetch already went on after this instruction to:
+    //   bp_pt  (predicted taken, bp_ok): its real target. Wrong only if it is a branch that
+    //          falls through: redirect to pc + 4
+    //   bp_rp  (predicted taken, not bp_ok): some address that may be wrong. Never happens with
+    //          a fixed program (see bp_ok); if it does, the instruction is replayed: killed
+    //          like a trap but without one, refetched, and its entry dropped
+    //   neither: pc + 4, as without a predictor. Redirect if it is taken
+    // bp_pt and bp_rp are flops, so the only late signal is redirect_taken, one LUT from
+    // bp_redirect as before, and every target select is a flop
+    logic bp_pt, bp_rp, bp_redirect, replay_take;
+    assign bp_pt       = id_ex_q.bp_taken &&  id_ex_q.bp_ok;
+    assign bp_rp       = id_ex_q.bp_taken && !id_ex_q.bp_ok;
+    assign bp_redirect = bp_pt ? !redirect_taken : redirect_taken;
+    assign replay_take = ex_go && bp_rp && !irq_pending;
+
     assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
     assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
                      (id_ex_q.funct3[1:0] == 2'b01 ? ea[0] :        // lh, lhu, sh
@@ -397,11 +470,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign exc_early = id_ex_q.Trap || ls_mis || jmp_mis;
 
     assign irq_take    = ex_go && irq_pending;
-    assign early_take  = ex_go && !irq_pending && exc_early;
-    assign br_mis_take = ex_go && !irq_pending && br_mis && redirect_taken;
+    assign early_take  = ex_go && !irq_pending && !bp_rp && exc_early;
+    assign br_mis_take = ex_go && !irq_pending && !bp_rp && br_mis && redirect_taken;
     assign exc_take    = early_take || br_mis_take;
     assign trap        = irq_take || exc_take;
-    assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending;
+    assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !bp_rp;
 
     assign exc_code  = id_ex_q.Trap             ? id_ex_q.TrapCause :
                        (jmp_mis || br_mis)      ? EXC_IMISALIGN     :
@@ -417,18 +490,36 @@ module rv32i_datapath import rv32i_pkg::*; #(
                        (jmp_mis || br_mis) ? redirect_target : alu_result;
     assign trap_tval = irq_take ? 32'd0 : exc_tval;
 
-    // a trap that isn't a misaligned branch, or an mret: known early, and it redirects. A
-    // misaligned branch redirects through redirect_taken, to the trap vector
-    assign sys_redirect        = irq_take || early_take || mret_take;
+    // a trap that isn't a misaligned branch, an mret, or a replay: known early, and it
+    // redirects. A misaligned branch redirects through redirect_taken, to the trap vector
+    // (never predicted, see bp_ok, so bp_pt is low for one and bp_redirect is redirect_taken)
+    assign sys_redirect        = irq_take || early_take || mret_take || replay_take;
     assign sys_target          = mret_take ? mepc : trap_vector;
-    assign redirect_any        = sys_redirect || redirect_taken;
-    assign redirect_any_target = (sys_redirect || br_mis) ? sys_target : redirect_target;
-    assign retire              = ex_go && !trap;
+    assign redirect_any        = sys_redirect || bp_redirect;
+    assign redirect_any_target = (irq_take || early_take || mret_take) ? sys_target       :
+                                 bp_rp                                 ? id_ex_q.pc       :
+                                 br_mis                                ? sys_target       :
+                                 bp_pt                                 ? id_ex_q.pc_plus_4 :
+                                                                         redirect_target;
+    assign retire              = ex_go && !trap && !replay_take;
+
+    // the table update (rv32i_btb registers it): at retire, a branch or jal that hit with the
+    // offset it was made with moves its counter; any other taken branch or jal is put in,
+    // weakly taken; anything else that hit (a stale entry) is dropped, as is a replay's
+    logic bp_bj, bp_match;
+    assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc);
+    assign bp_match = id_ex_q.bp_hit && id_ex_q.bp_ok;
+    assign bpu_en   = (retire && (bp_match || (bp_bj && redirect_taken) || id_ex_q.bp_hit)) ||
+                      replay_take;
+    assign bpu_drop = replay_take || !(bp_match || (bp_bj && redirect_taken));
+    assign bpu_ctr  = !bp_match       ? 2'b10 :
+                      redirect_taken  ? (id_ex_q.bp_ctr == 2'b11 ? 2'b11 : id_ex_q.bp_ctr + 2'b01) :
+                                        (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
     rv32i_csr #(.M_EXT(M_EXT)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
-        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending),
+        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !bp_rp),
         .csr_op      (id_ex_q.funct3            ),
         .csr_addr    (id_ex_q.imm[11:0]         ),
         .csr_zimm    (id_ex_q.rs1               ),
@@ -499,9 +590,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
         WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use,
-        MemRead:    id_ex_q.MemRead  && !trap && !load_use,
-        MemWrite:   id_ex_q.MemWrite && !trap && !load_use,
+        RegWrite:   id_ex_q.RegWrite && !trap && !mdu_busy && !load_use && !bp_rp,
+        MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp,
+        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp,
         valid:      retire
     };
 
@@ -546,5 +637,30 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .WBSel       (mem_wb_q.WBSel    ),
         .wb_data     (wb_data           )
     );
+
+`ifdef BP_TRACE
+    // simulation only: one line per retired branch or jump, for sizing the predictor offline
+    // (docs/branch_prediction.md): pc, kind (B branch, J jal, R jalr), taken, target, rd, rs1,
+    // predicted taken, redirected. The last line is END <cycles> <retired>
+    integer bp_fd;
+    longint bp_cyc, bp_ret;
+    initial begin
+        bp_fd  = $fopen("bp_trace.txt", "w");
+        bp_cyc = 0;
+        bp_ret = 0;
+    end
+    always_ff @(posedge clk) if (rst_n) begin
+        bp_cyc <= bp_cyc + 1;
+        if (retire) bp_ret <= bp_ret + 1;
+        if (retire && (id_ex_q.Branch || id_ex_q.Jump))
+            $fwrite(bp_fd, "%h %s %0d %h %0d %0d %0d %0d\n", id_ex_q.pc,
+                    id_ex_q.Branch ? "B" : (id_ex_q.JumpSrc ? "R" : "J"), redirect_taken,
+                    redirect_target, id_ex_q.rd, id_ex_q.rs1, bp_pt, bp_redirect);
+    end
+    final begin
+        $fwrite(bp_fd, "END %0d %0d\n", bp_cyc, bp_ret);
+        $fclose(bp_fd);
+    end
+`endif
 
 endmodule

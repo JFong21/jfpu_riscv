@@ -245,6 +245,23 @@ PIPE_EVENTS = [
     "mdu:result_fwd:mem", "mdu:result_fwd:wb",  # its result forwarded on from EX/MEM, MEM/WB
     "mdu:busy_redirect",                    # never: a redirect while it waits
     "mdu:busy_retire",                      # never: EX retires or traps while it waits
+    # branch prediction (rv32i_btb, docs/branch_prediction.md)
+    "bp:taken",                             # a predicted branch taken: fetch was already there
+    "bp:taken_fwd",                         # ... its compare on a forwarded operand
+    "bp:jal",                               # a predicted jal
+    "bp:fallthrough",                       # predicted taken, not taken: redirect to pc + 4
+    "bp:fallthrough_fwd",                   # ... on a forwarded operand
+    "bp:hit_not_predicted",                 # in the table, counter said not taken, was taken
+    "bp:alloc",                             # a taken branch or jal put in (or replaced)
+    "bp:ctr_to_taken", "bp:ctr_to_not_taken",   # the counter crosses the middle
+    "bp:ctr_ceiling", "bp:ctr_floor",       # ... and saturates
+    "bp:held_mdu",                          # a predicted instruction waits in ID behind an M one
+    "bp:held_wait",                         # a predicted one in EX frozen by a bus wait
+    "bp:held_load_use",                     # ... or waiting on a load
+    "bp:irq_on_predicted",                  # an interrupt taken on a predicted one
+    "bp:pending_miss",                      # IF's pc is in the table but its update is waiting
+    "bp:replay",                            # never: the table disagreed with the program
+    "bp:stale",                             # never: a hit that isn't the instruction put in
 ]
 
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
@@ -259,6 +276,8 @@ ILLEGAL = {
     "wait:stb_while_waiting": "a second Wishbone request went out before the first was acked",
     "mdu:busy_redirect": "nothing may redirect while an M instruction waits in EX",
     "mdu:busy_retire": "EX must not commit or trap while its M instruction has no result",
+    "bp:replay": "a replay means a table entry didn't match the (read-only) program",
+    "bp:stale": "a table hit must be the same branch or jal that was put in",
 }
 ILLEGAL_CFG = {
     "d1": {"fwd_wb:load": "with DMEM_SYNC=1 WB must never forward a load (the timing fix)"},

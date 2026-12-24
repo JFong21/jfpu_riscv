@@ -129,7 +129,10 @@ module rv32i_tb_top #(
     wire        ex_b    = ex_rr || ex_br || ex_st;                        // really reads rs2
     wire        id_v    = u_core.dp.if_id_q.valid;
     wire        lu      = u_core.dp.load_use;
-    wire        redir   = u_core.dp.redirect_taken;
+    // tkn: the branch or jump in EX is taken. redir: EX redirects fetch for it, which with the
+    // branch predictor is only a taken one it didn't predict or a predicted one that fell through
+    wire        tkn     = u_core.dp.redirect_taken;
+    wire        redir   = u_core.dp.bp_redirect;
     // load-use, as rv32i_hazard_unit sees it from EX: hz_ex* the load one ahead (in MEM),
     // hz_m* (LATE_LOAD) the load two ahead (in WB). The bin names (stall:ex:*, stall:mem:*)
     // date from when the consumer waited in ID with the load in EX or MEM
@@ -165,7 +168,7 @@ module rv32i_tb_top #(
 
     // misaligned exceptions and bus waits
     wire        ls_mis   = ex_v && u_core.dp.ls_mis;
-    wire        mis_any  = ls_mis || (ex_v && u_core.dp.jmp_mis) || (ex_br && u_core.dp.br_mis && redir);
+    wire        mis_any  = ls_mis || (ex_v && u_core.dp.jmp_mis) || (ex_br && u_core.dp.br_mis && tkn);
     wire        wb_wait  = u_core.u_dbus.wb_wait;
     wire        mem_wait = u_core.u_dbus.mem_wait;
     wire        w_valid  = u_core.dp.mem_wb_q.valid;
@@ -196,9 +199,40 @@ module rv32i_tb_top #(
             m_left   <= m_ret;
         end
 
+    // branch prediction (rv32i_btb): bp_go, the instruction in EX commits this cycle
+    wire        bp_go    = u_core.dp.ex_go;
+    wire        bp_pt    = u_core.dp.bp_pt;
+    wire        bp_hit   = u_core.dp.id_ex_q.bp_hit;
+    wire [1:0]  bp_ctr   = u_core.dp.id_ex_q.bp_ctr;
+    wire        bp_bj    = ex_br || ex_jal;
+    wire        bp_upd   = u_core.dp.bpu_en && !u_core.dp.bpu_drop;
+    // pc[31:7]: the tag of the default 32-entry table
+    wire        bp_pend  = u_core.dp.g_btb.u_btb.w_en && u_core.dp.g_btb.u_btb.valid[u_core.dp.g_btb.u_btb.r_idx]
+                           && u_core.dp.g_btb.u_btb.r_ent.tag == u_core.dp.pc[31:7]
+                           && u_core.dp.g_btb.u_btb.w_idx == u_core.dp.g_btb.u_btb.r_idx;
+
     wire [51:0] ev_pipe;
     assign cov_ev = {
-        33'd0,
+        15'd0,
+        // a stale entry or a replay: impossible with a fixed program (illegal bins)
+        bp_go && u_core.dp.retire && bp_hit && !u_core.dp.id_ex_q.bp_ok,  // bp:stale
+        u_core.dp.replay_take,                                       // bp:replay
+        bp_pend,                                                     // bp:pending_miss
+        bp_go && irq && bp_pt,                                       // bp:irq_on_predicted
+        !stall && lu && bp_pt,                                       // bp:held_load_use
+        stall && bp_pt,                                              // bp:held_wait
+        u_core.dp.mdu_busy && u_core.dp.if_id_q.bp_taken && id_v,    // bp:held_mdu
+        bp_upd && u_core.dp.bp_match && !tkn && bp_ctr == 2'b00,     // bp:ctr_floor
+        bp_upd && u_core.dp.bp_match && tkn && bp_ctr == 2'b11,      // bp:ctr_ceiling
+        bp_upd && u_core.dp.bp_match && !tkn && bp_ctr == 2'b10,     // bp:ctr_to_not_taken
+        bp_upd && u_core.dp.bp_match && tkn && bp_ctr == 2'b01,      // bp:ctr_to_taken
+        bp_upd && !u_core.dp.bp_match,                               // bp:alloc
+        bp_go && !u_core.dp.trap && bp_hit && !bp_pt && ex_br && tkn, // bp:hit_not_predicted
+        bp_go && bp_pt && ex_br && !tkn && fa != 2'b00,              // bp:fallthrough_fwd
+        bp_go && bp_pt && ex_br && !tkn,                             // bp:fallthrough
+        bp_go && bp_pt && ex_jal,                                    // bp:jal
+        bp_go && bp_pt && ex_br && tkn && fa != 2'b00,               // bp:taken_fwd
+        bp_go && bp_pt && ex_br && tkn,                              // bp:taken
         m_busy && (u_core.dp.retire || exc || irq),                  // mdu:busy_retire (illegal)
         m_busy && u_core.dp.redirect_any,                            // mdu:busy_redirect (illegal)
         !stall && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && mem_wb_m, // mdu:result_fwd:wb
@@ -232,7 +266,7 @@ module rv32i_tb_top #(
         wb_wait && m_ram_st,                                         // wait:ram_store_in_mem
         wb_wait && m_tmr,                                            // wait:timer_in_mem
         stall && ex_v && u_core.dp.id_ex_q.Csr,                      // wait:csr_in_ex
-        stall && ex_v && (u_core.dp.exc_early || u_core.dp.br_mis && redir), // wait:exc_in_ex
+        stall && ex_v && (u_core.dp.exc_early || u_core.dp.br_mis && tkn),  // wait:exc_in_ex
         stall && ex_v && u_core.dp.irq_pending,                      // wait:irq_due
         stall && redir,                                              // wait:redirect
         stall && lu,                                                 // wait:load_use
@@ -240,10 +274,10 @@ module rv32i_tb_top #(
         mem_wait,                                                    // wait:stall_i
         wb_wait,                                                     // wait:ack
         !stall && irq && mis_any,                                    // trap:irq_beats_misalign
-        !stall && exc && u_core.dp.br_mis && redir && fa != 2'b00,  // trap:misalign_br_fwd
+        !stall && exc && u_core.dp.br_mis && tkn && fa != 2'b00,    // trap:misalign_br_fwd
         !stall && exc && ls_mis && fa != 2'b00,                      // trap:misalign_base_fwd
         !stall && exc && ls_mis && u_core.dp.id_ex_q.MemWrite && m_v && u_core.dp.ex_mem_q.MemWrite, // trap:misalign_store_behind_store
-        !stall && ex_br && u_core.dp.br_mis && !redir,               // trap:misalign_br_not_taken
+        !stall && ex_br && u_core.dp.br_mis && !tkn,                 // trap:misalign_br_not_taken
         ev_pipe
     };
 
