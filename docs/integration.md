@@ -133,7 +133,7 @@ LUTs but is handy for comparison. Both are tested in the core's suite.
 | `wb_dat_i` | in | 32 | read data, in lane position |
 | `wb_stall_i` | in | 1 | can't take the request this cycle; tie low if never needed |
 | `dbg_rst_n` | in | 1 | resets the debug logic only (`DEBUG = 1`): the board's power-on reset, so the debugger stays attached while it resets the core. Never feed `ndmreset_o` back into it |
-| `jtag_tck`, `jtag_tms`, `jtag_tdi` | in | 1 | JTAG from the adapter, asynchronous (sampled with `clk`: TCK at most clk/8). Tie to 0 without `DEBUG` |
+| `jtag_tck`, `jtag_tms`, `jtag_tdi` | in | 1 | JTAG from the adapter, asynchronous (sampled with `clk`: TCK at most clk/8, clk/16 on a board). Tie to 0 without `DEBUG` |
 | `jtag_tdo` | out | 1 | JTAG to the adapter |
 | `ndmreset_o` | out | 1 | the debugger resets the system: OR it into `rst_n` (the core's and your peripherals') |
 

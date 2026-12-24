@@ -61,21 +61,27 @@ endif
 fw:
 	$(MAKE) -C $(REPO) fw
 
+# cocotb's make exits 0 even when a test fails, so the loops below stop on the results file
+no_fail = if grep -q '<failure' build/results_$(1).xml; then echo "FAILED: $(1) (build/results_$(1).xml)"; exit 1; fi
+
 # JTAG debugger against random programs (DebugTest), all four memory configs
 dbg-regress: fw
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
 		$(MAKE) --no-print-directory sim DEBUG=1 TESTCASE=DebugTest IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2_dbg); \
 	done
 
 regress: fw
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
 		$(MAKE) --no-print-directory sim IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2); \
 	done
 
 cov-regress: fw
 	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
 		$(MAKE) --no-print-directory sim VCOV=1 IMEM_SYNC=$$1 DMEM_SYNC=$$2 || exit 1; \
+		$(call no_fail,i$$1d$$2); \
 		mv -f coverage.dat build/cov/i$$1d$$2.dat; \
 	done
 	$(MAKE) --no-print-directory cov-report

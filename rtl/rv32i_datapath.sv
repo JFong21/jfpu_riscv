@@ -600,11 +600,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
                            op_a == id_ex_q.dbg_base[i];
     assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !irq_pending && !bp_rp;
     assign dbg_take   = ex_go && (dbg_early || dbg_dtrig);
-    assign dbg_cause  = (|id_ex_q.dbg_xhit) ? DBG_TRIGGER :
+    // a load/store trigger that matches outranks ebreak, haltreq and step too, even when one
+    // of those is what halts (cause and tdata1.hit are only written with the halt, so this
+    // late term reaches the CSR write data and nothing else)
+    assign dbg_cause  = ((|id_ex_q.dbg_xhit) || (|dtrig_hit)) ? DBG_TRIGGER :
                         ebreak_dbg          ? DBG_EBREAK  :
                         dbg_halt_req        ? DBG_HALTREQ :
                         step_done_q         ? DBG_STEP    : DBG_TRIGGER;
-    assign dbg_hit    = dbg_early ? id_ex_q.dbg_xhit : dtrig_hit;
+    assign dbg_hit    = id_ex_q.dbg_xhit | dtrig_hit;
 
     // while halted nothing in EX holds (ex_v is low), so only a debug bus access can stall
     assign resume_take = DEBUG && resume_go_q && !mem_stall;
