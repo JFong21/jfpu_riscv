@@ -93,6 +93,11 @@ c0 = val("counter")
 check(c0 == i0, "bump's argument (a0 = %d) is the number of passes so far (counter = %d)" % (i0, c0))
 run("continue")
 check(pc() == sym("bump") and val("$a0") == i0 + 1, "continue: the next call, with i + 1")
+# bump writes i to the first IO register (the test slave's register 0, the SoC's LEDs): a
+# system bus read that goes out over Wishbone
+check(val("*(volatile unsigned int *)0x10000000") == i0, "IO read over the bus: the register bump wrote holds %d" % i0)
+run("set var *(volatile unsigned int *)0x10000000 = 0x55AA")
+check(val("*(volatile unsigned int *)0x10000000") & 0xFFFF == 0x55AA, "IO write over the bus reads back")
 
 # ---- stepping
 p = pc()

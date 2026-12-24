@@ -101,6 +101,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [NTRIG-1:0]       trig_x, trig_st, trig_ld;
     logic [NTRIG-1:0][31:0] trig_addr;
     logic        ex_v;                      // EX holds an instruction that may run
+    logic        dbg_mq;                    // in debug mode (halting or halted): EX is blocked
     logic             dbg_early, dbg_dtrig, dbg_take, ebreak_dbg, resume_take;
     logic             resume_go_q, step_armed_q, step_done_q;
     logic [NTRIG-1:0] dtrig_hit, dbg_hit;
@@ -507,7 +508,6 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] trap_vector, mepc, trap_tval, exc_tval, csr_rdata;
 
     // after a halt EX runs nothing until the resume redirect has refilled it
-    logic dbg_mq;
     assign dbg_mq = DEBUG && dbg_mode_q;
     assign ex_v   = id_ex_q.valid && !dbg_mq;
     // nothing in EX commits while the pipeline is frozen, while an M instruction waits, or

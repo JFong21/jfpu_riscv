@@ -72,13 +72,16 @@ module rv32i_isa_formal #(
     parameter bit CHK_PC        = 1,    // pc, live, mem
     parameter bit TRAPS         = 0,    // free instruction words and interrupt lines
     parameter bit STALLS        = 0,    // free bus waits (mem_stall)
-    parameter bit CHK_TRAP      = 0     // trap (needs TRAPS)
+    parameter bit CHK_TRAP      = 0,    // trap (needs TRAPS)
+    parameter bit DEBUG         = 0     // debug halts: the debugger halts and resumes at will
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
     input logic [31:0] dmem_rdata,
     input logic [2:0]  irq_in,           // {ext, timer, soft}, only used with TRAPS
-    input logic        stall_in          // the bus wait, see the header
+    input logic        stall_in,         // the bus wait, see the header
+    input logic        dbg_halt_in,      // haltreq / resumereq, only used with DEBUG
+    input logic        dbg_resume_in
 );
     // reset for the first two cycles, then never again
     logic [1:0] rcnt = 0;
@@ -93,12 +96,22 @@ module rv32i_isa_formal #(
     assign mip = TRAPS ? irq_in : 3'b000;
     logic        stall;
     assign stall = STALLS && stall_in;
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC)) dut (
+    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .DEBUG(DEBUG)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
         .dmem_rdata(dmem_rdata), .funct3(funct3), .mem_stall(stall),
-        .irq_soft(mip[0]), .irq_timer(mip[1]), .irq_ext(mip[2]), .mtime(64'd0)
+        .irq_soft(mip[0]), .irq_timer(mip[1]), .irq_ext(mip[2]), .mtime(64'd0),
+        // debug (DEBUG): halt and resume requests are free, so a halt can land on any
+        // instruction in any pipeline state, and the checks must see the same retired stream.
+        // No abstract register access here: a debugger's register write changes x without
+        // an instruction, which reg would rightly flag. Without SYSTEM instructions dcsr,
+        // tdata1 stay reset (no stepping, triggers or ebreak entry): those are checked in
+        // simulation (dv DebugTest, tests/debug GDB run)
+        .dbg_halt_req(DEBUG && dbg_halt_in), .dbg_resume_req(DEBUG && dbg_resume_in),
+        .dbg_halted(), .dbg_resume_ack(),
+        .dbg_reg_req(1'b0), .dbg_reg_wr(1'b0), .dbg_reg_addr(16'd0), .dbg_reg_wdata(32'd0),
+        .dbg_reg_ack(), .dbg_reg_err(), .dbg_reg_rdata()
     );
 
     // ---- the spec -----------------------------------------------------------------------
@@ -402,7 +415,9 @@ module rv32i_isa_formal #(
     // ---- live: something retires at least every LIVE cycles the bus lets it -----------------
     // the cycles an M instruction waits in EX don't count here (mdu_live bounds those)
     logic [3:0] idle, mbusy;
-    always @(posedge clk) idle <= (!rst_n || rvfi_valid) ? 4'd0 : (stall || dut.mdu_busy) ? idle :
+    // (halted in debug mode doesn't count either: nothing retires until the debugger resumes)
+    always @(posedge clk) idle <= (!rst_n || rvfi_valid || (DEBUG && dut.dbg_mode_q)) ? 4'd0 :
+                                  (stall || dut.mdu_busy) ? idle :
                                   (idle == 4'hf ? idle : idle + 4'd1);
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
@@ -515,6 +530,8 @@ module rv32i_isa_formal #(
     end
 
     // ---- cover: the interesting hazards actually happen -------------------------------------
+    logic dbg_resumed = 1'b0;
+    always @(posedge clk) if (DEBUG && dut.dbg_halted_q && dbg_resume_in) dbg_resumed <= 1'b1;
     logic stall_q = 1'b0, stall_qq = 1'b0;
     always @(posedge clk) begin stall_q <= stall; stall_qq <= stall_q; end
     always @(*) begin
@@ -536,6 +553,12 @@ module rv32i_isa_formal #(
         c_mdu_fwd:  cover(rst_n && dut.g_mdu.u_mdu.start && dut.id_ex_q.funct3[2] && dut.fwd_a == 2'b01);
         c_mdu_res:  cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_b == 2'b01
                           && mem_insn[6:0] == 7'b0110011 && mem_insn[25]);
+        if (DEBUG) begin
+            // a halt, then a retirement after the resume (the debug tasks aren't vacuous), and
+            // a halt that killed a store in EX
+            c_dbg:       cover(rst_n && rvfi_valid && dbg_resumed);
+            c_dbg_st:    cover(rst_n && dut.dbg_take && dut.id_ex_q.MemWrite);
+        end
         if (TRAPS) begin
             c_irq:        cover(wb_trap && wb_irq);
             c_irq_vec:    cover(wb_trap && wb_irq && sh_mtvec[0]);

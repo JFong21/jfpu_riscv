@@ -181,7 +181,10 @@ class RV32I:
         """The interrupt the core must take in cycle c with the CSRs as they are, or None."""
         if not self.mie_bit:
             return None
-        due = self.mie & self.mip_of(self._hw_at(c))
+        hw = self._hw_at(c)
+        if hw and hw.get("dstep"):
+            return None             # a debugger single-step (dcsr.step, stepie = 0)
+        due = self.mie & self.mip_of(hw)
         for code in IRQ_PRIORITY:
             if due >> code & 1:
                 return code

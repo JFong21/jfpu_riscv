@@ -18,9 +18,13 @@
 // Memories are loaded through the backdoor: u_core.u_instr_mem.u_base_mem.mem and
 // u_core.dm.u_base_mem.mem are marked verilator public.
 
+//
+// DEBUG=1 (DebugTest, make -C dv debug): the core's debug module is built and its JTAG pins
+// come out here for tb/jtag.py. tr_dstep is dcsr.step, which masks interrupts.
 module rv32i_tb_top #(
     parameter IMEM_SYNC = 0,
-    parameter DMEM_SYNC = 0
+    parameter DMEM_SYNC = 0,
+    parameter bit DEBUG = 0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -55,6 +59,14 @@ module rv32i_tb_top #(
     output logic        tr_msip,
     output logic [63:0] tr_mtime,
     output logic        tr_stall,
+    output logic        tr_dstep,
+    output logic        tr_dhalt,        // halted by the debugger
+
+    input  logic        dbg_rst_n,    // debug module + DTM reset, separate so it survives program resets
+    input  logic        jtag_tck,
+    input  logic        jtag_tms,
+    input  logic        jtag_tdi,
+    output logic        jtag_tdo,
 
     // pipeline coverage events, one bit each, in fcov.PIPE_EVENTS order
     output logic [127:0] cov_ev
@@ -64,7 +76,8 @@ module rv32i_tb_top #(
         .IMEM_HEXFILE (""),
         .DMEM_HEXFILE (""),
         .IMEM_SYNC    (IMEM_SYNC),
-        .DMEM_SYNC    (DMEM_SYNC)
+        .DMEM_SYNC    (DMEM_SYNC),
+        .DEBUG        (DEBUG)
     ) u_core (
         .clk        (clk),
         .rst_n      (rst_n),
@@ -77,13 +90,28 @@ module rv32i_tb_top #(
         .wb_ack_i   (wb_ack_i),
         .wb_dat_i   (wb_dat_i),
         .wb_stall_i (wb_stall_i),
-        .irq_ext_i  (irq_ext_i)
+        .irq_ext_i  (irq_ext_i),
+        .dbg_rst_n  (dbg_rst_n),
+        .jtag_tck   (jtag_tck),
+        .jtag_tms   (jtag_tms),
+        .jtag_tdi   (jtag_tdi),
+        .jtag_tdo   (jtag_tdo),
+        .ndmreset_o ()
     );
+    assign tr_dstep = u_core.dp.dcsr_step;
+    assign tr_dhalt = u_core.dp.dbg_halted_q;
 
     wire   stall        = u_core.mem_stall;
     assign tr_stall     = stall;
     assign tr_ret       = u_core.dp.mem_wb_q.valid && !stall;
-    assign tr_rf_we     = u_core.dp.mem_wb_q.RegWrite && (u_core.dp.mem_wb_q.rd != 5'd0) && !stall;
+    // a debugger's register write (abstract command, put in MEM/WB while halted) is not an
+    // instruction's result: the ISS mustn't see it. DebugTest puts the old value back
+    logic dbg_wb_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)      dbg_wb_q <= 1'b0;
+        else if (!stall) dbg_wb_q <= u_core.dp.dbg_gpr_w;
+    assign tr_rf_we     = u_core.dp.mem_wb_q.RegWrite && (u_core.dp.mem_wb_q.rd != 5'd0) && !stall
+                       && !dbg_wb_q;
     assign tr_rf_rd     = u_core.dp.mem_wb_q.rd;
     assign tr_rf_data   = u_core.dp.wb_data;
     assign tr_st_we     = u_core.dp.ex_mem_q.MemWrite && !stall;
