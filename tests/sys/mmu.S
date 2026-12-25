@@ -4,7 +4,9 @@
 # they don't: megapages (and a misaligned one), SUM, MXR, MPRV, Svade A/D faults, sfence.vma,
 # a satp switch in S mode, fetch faults (U/S page rules, A=0, a PA outside the cached region),
 # delegated exceptions and interrupts, the S-mode privilege rules (TVM, TSR, TW, M CSRs, mret),
-# LR/SC reservations and AMOs to the IO window.
+# LR/SC reservations and AMOs to the IO window; and timing corners (20-24): medeleg ignored in M,
+# the walker sharing the data bus with MEM, a satp write while the walker reads the old root, an
+# interrupt pending as an AMO starts. tests/sys/mutate.py checks each subtest catches its bug.
 #
 # Result: tohost = 1 on pass, (subtest << 1) | 1 on the first failure. gp holds the subtest.
 #
@@ -41,11 +43,16 @@
 #define VA_XNA  0x40008000      /* ucode, X, A = 0               */
 #define VA_C    0x40009000      /* code_1, later code_2, S RX    */
 #define VA_MIS  0xC0400000      /* megapage with PPN[0] != 0     */
+#define VA_W    0x40400000      /* wcode: 13 S code pages (l2c)  */
+#define VA_WD   0x40800000      /* 12 data pages, all data_c (l2d) */
+#define VA_SWP  0x40C00000      /* swp, then codeA (root) / codeB (root2) */
+#define VA_KP   0x40C02000      /* kp, then codeA (root) / codeB (root2) */
 #define MEGA_OFF 0x40000000     /* VA 0xC000_0000 aliases PA 0x8000_0000 */
 
 #define UC_SPAGE 64             /* entry offsets in the U page (.balign 64 each; the blocks are short) */
 #define UC_WAIT  128
 #define UC_SRET  192
+#define UC_AMO   256
 
 #define VAL_A 0x11111111
 #define VAL_B 0x22222222
@@ -504,6 +511,134 @@ _start:
     EXPECT_NOTRAP
     EXPECT_REG s1, 2
 
+    #---- 20: medeleg doesn't apply in M: an exception raised in M traps to M even when delegated
+    TEST 20
+    CLEAR
+    li      t0, (1 << 2)
+    csrw    medeleg, t0
+    .word   0                       # illegal instruction, in M
+    csrw    medeleg, zero
+    EXPECT_COUNT 1
+    EXPECT_CAUSE 2
+    la      t0, s_info
+    lw      t1, 0(t0)
+    bnez    t1, fail
+
+    #---- 21: the walker's page-table reads share the data bus with MEM: an instruction TLB miss
+    #     right behind loads and stores (13 code pages > 8 ITLB entries, so every page boundary
+    #     misses, and 24 data pages > 8 DTLB entries, so data walks interleave). Each page ends
+    #     with lw/sw on its own data pages (all aliases of data_c), the very last load the first
+    #     touch of its page, so its data walk ends just as the ITLB walk for the next page wants
+    #     the bus and the load commits. The next page's first instructions use what was loaded.
+    #     A walker read that took MEM's slot loses a load or a store, or hands it a PTE
+    TEST 21
+    CLEAR
+    la      t0, l2c                 # l2c[k] -> page k of wcode (S, RX), k = 0..12
+    la      t1, wcode
+    srli    t1, t1, 2
+    ori     t1, t1, PTE_V|PTE_R|PTE_X|PTE_A
+    li      t2, 13
+    li      t3, 1024                # one page, in PTE units
+1:  sw      t1, 0(t0)
+    addi    t0, t0, 4
+    add     t1, t1, t3
+    addi    t2, t2, -1
+    bnez    t2, 1b
+    la      t0, l2d                 # l2d[i] -> data_c (RW), i = 0..11 and 16..27
+    la      t1, data_c
+    srli    t1, t1, 2
+    ori     t1, t1, PTE_V|PTE_R|PTE_W|PTE_A|PTE_D
+    li      t2, 12
+1:  sw      t1, 0(t0)
+    sw      t1, 64(t0)
+    addi    t0, t0, 4
+    addi    t2, t2, -1
+    bnez    t2, 1b
+    PTE_SYM root, 0x101, l2c, PTE_V
+    PTE_SYM root, 0x102, l2d, PTE_V
+    sfence.vma
+    li      s6, 4096
+    li      s7, 2                   # passes
+    li      s8, VA_W
+    li      s9, VA_WD
+    li      s10, 0x10000            # VA_WD + 64 KiB: the same pages again, under other VAs
+    sub     a0, s9, s6
+    li      s2, 0
+    li      s3, 0
+    li      t2, 0
+    li      t3, 0
+    RUN 1, VA_W
+    EXPECT_NOTRAP
+    EXPECT_REG s2, 2900             # sum over j = 1..24 of j + j(j+1)/2
+    la      t0, data_c
+    lw      t1, 0(t0)
+    EXPECT_REG t1, 24
+    lw      t1, 4(t0)
+    EXPECT_REG t1, 300
+
+    #---- 22: a satp write retires while the walker reads with the old root: the instruction
+    #     right behind it is on a page the ITLB doesn't have, mapped to different code in root
+    #     and root2. The walk started for it under root must be thrown away
+    TEST 22
+    CLEAR
+    PTE_SYM l2e, 0, swp,   PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2e, 1, codeA, PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2f, 0, swp,   PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2f, 1, codeB, PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM root,  0x103, l2e, PTE_V
+    PTE_SYM root2, 0x103, l2f, PTE_V
+    sfence.vma
+    li      s1, 0
+    RUN 1, VA_SWP
+    csrw    satp, s4
+    sfence.vma
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 2
+
+    #---- 23: an interrupt pending as an AMO starts waits until it has finished: its read
+    #     micro-op writes rd before the store, so stopping it in between and running it again
+    #     would read rd's new value (here rd = rs2)
+    TEST 23
+    CLEAR
+    la      t0, data_a
+    li      t1, 5
+    sw      t1, 0x100(t0)
+    li      t0, 0x222
+    csrw    mideleg, t0
+    li      t0, 2
+    csrs    mie, t0                 # SSIE
+    csrs    mip, t0                 # SSIP: in U it is taken at once
+    li      a0, VA_U + 0x100
+    li      a1, 9
+    RUN 0, (VA_UC + UC_AMO)
+    csrw    mie, zero
+    csrw    mideleg, zero
+    EXPECT_S_CAUSE 0x80000001
+    EXPECT_REG a1, 5
+    la      t0, data_a
+    lw      t1, 0x100(t0)
+    EXPECT_REG t1, 9
+
+    #---- 24: a walk still running when a satp write retires is thrown away. A taken branch
+    #     in a page's last word is predicted not taken, so the next page (codeA under root,
+    #     codeB under root2) is fetched on the wrong path and the walker starts on it under
+    #     root. The branch goes back to a satp write to root2 and a jump to that next page,
+    #     which must then run codeB
+    TEST 24
+    CLEAR
+    PTE_SYM l2e, 2, kp,    PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2e, 3, codeA, PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2f, 2, kp,    PTE_V|PTE_R|PTE_X|PTE_A
+    PTE_SYM l2f, 3, codeB, PTE_V|PTE_R|PTE_X|PTE_A
+    sfence.vma
+    li      s1, 0
+    li      s8, VA_KP + 4096
+    RUN 1, VA_KP
+    csrw    satp, s4
+    sfence.vma
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 2
+
 pass:
     li      t0, 1
     la      t1, tohost
@@ -688,6 +823,10 @@ ucode_sret:
     sret
     csrr    t1, sstatus
     ecall
+    .balign 64
+ucode_amo:                          # subtest 23
+    amoswap.w a1, a1, (a0)
+    ecall
     .balign 4096
 
 #---------------------------------------------------------------- two S code pages (subtest 19)
@@ -698,6 +837,76 @@ code_1:                             # the same sfence at the same offset, then d
     .balign 4096
 code_2:
     sfence.vma
+    li      s1, 2
+    ecall
+    .balign 4096
+
+#---------------------------------------------------------------- 13 S code pages (subtest 21)
+    # page k: use what the page before loaded, move to data page k, then (a few nops later,
+    # so each boundary has its own timing) lw/sw on it, the last one in the page's last word
+    .macro WPAGE k
+wp\k:
+    add     s2, s2, t2
+    add     s2, s2, t3
+    add     a0, a0, s6
+    add     a5, a0, s10
+    j       1f
+    .org    wp\k + 4096 - 28 - 4 * (\k % 4)
+1:
+    .rept   \k % 4
+    nop
+    .endr
+    lw      t1, 0(a0)
+    addi    t1, t1, 1
+    sw      t1, 0(a0)
+    add     s3, s3, t1
+    sw      s3, 4(a0)
+    lw      t2, 0(a0)
+    lw      t3, 4(a5)               # first touch of this VA page: a DTLB miss
+    .endm
+
+wcode:
+    WPAGE 0
+    WPAGE 1
+    WPAGE 2
+    WPAGE 3
+    WPAGE 4
+    WPAGE 5
+    WPAGE 6
+    WPAGE 7
+    WPAGE 8
+    WPAGE 9
+    WPAGE 10
+    WPAGE 11
+wtail:
+    add     s2, s2, t2
+    add     s2, s2, t3
+    li      t2, 0
+    li      t3, 0
+    sub     a0, s9, s6
+    addi    s7, s7, -1
+    beqz    s7, 1f
+    jr      s8
+1:  ecall
+    .balign 4096
+
+#---------------------------------------------------------------- satp switch (subtest 22)
+swp:
+    j       1f
+    .org    swp + 4092
+1:  csrw    satp, s5                # the next fetch (the next page) is under root2
+kp:                                 # subtest 24
+    j       3f
+2:  csrw    satp, s5
+    jr      s8                      # the next page, under root2
+    .org    kp + 4092
+3:  beq     zero, zero, 2b          # taken, predicted not: the next page is fetched first
+    .balign 4096
+codeA:
+    li      s1, 1
+    ecall
+    .balign 4096
+codeB:
     li      s1, 2
     ecall
     .balign 4096
@@ -716,6 +925,11 @@ root:   .skip 4096
 l2:     .skip 4096
 root2:  .skip 4096
 l2b:    .skip 4096
+l2c:    .skip 4096
+l2d:    .skip 4096
+l2e:    .skip 4096
+l2f:    .skip 4096
+data_c: .skip 4096
 data_a: .skip 4096
 data_b: .skip 4096
 trap_info:   .word 0, 0, 0, 0

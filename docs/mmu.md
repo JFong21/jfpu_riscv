@@ -108,17 +108,27 @@ and which makes a context switch safe without the kernel doing anything.
   140 tests, then `tests/sys/mmu.S`. `SYS_ARGS=+rand` gives the memory model random latency
   and ready. Skipped: `rv32ui-ma_data` (needs hardware misaligned access), `rv32mi-breakpoint`
   (triggers belong to the debugger), `rv32mi-pmpaddr` (no PMP entries)
-- `tests/sys/mmu.S`: 19 subtests for what riscv-tests leaves out: megapages and a misaligned
+- `tests/sys/mmu.S`: 24 subtests for what riscv-tests leaves out: megapages and a misaligned
   one, SUM, MXR, MPRV, A=0 and D=0 faults (and the PTE untouched), invalid PTEs, U/S page
   rules for loads and fetches, a fetch from a PA outside cached memory, `sfence.vma` (a load,
   and the instruction right behind the fence fetched from a remapped page), a `satp`
   switch seen by the very next load, LR/SC (a trap kills the reservation), AMO faults, atomics
   to IO, a delegated page fault, delegated software and timer interrupts in S and U (and not in
-  M), and the S/U privilege rules. Run against 10 hand-made RTL bugs (no SUM, no MXR, no A
-  check, no megapage alignment check, no DTLB flush, no ITLB flush, ITLB lookups not masked
-  during the late flush, reservation kept across traps, S interrupts in M, `sfence.vma`
-  legal under TVM): each fails the test. The DTLB's mask can't be reached (a load reaches EX
-  at least 3 cycles after the fence retires), so it is a safety net only
+  M), the S/U privilege rules, and (20-24) `medeleg` ignored in M, the walker sharing the data
+  bus with MEM (an ITLB miss on every page boundary right behind loads and stores that take
+  data walks of their own, 13 code and 24 data pages), a `satp` write while the walker reads
+  under the old root (the walk started for the instruction behind it, and one started on a
+  mispredicted path before it), and an interrupt pending as an AMO starts
+- `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 14
+  hand-made RTL bugs and checks that `mmu.S` fails with fixed and with random memory timing:
+  no SUM, no MXR, no A check, no megapage alignment check, no DTLB flush, no ITLB flush, ITLB
+  lookups not masked during the late flush, reservation kept across traps, S interrupts in M,
+  `sfence.vma` legal under TVM, `medeleg` applied in M, the walker taking the bus while EX
+  sends MEM an access, a walk not thrown away when `satp` changes under it, an interrupt
+  stopping an AMO after its rd is written. Not in the list because no program can tell: the
+  DTLB's mask during the late flush (a load reaches EX at least 3 cycles after the fence
+  retires), and the walker's kill at the start of a walk while a flush retires (the kill in
+  the cycle after covers the same walks)
 - `tb/tb_sys.cpp +rvtrace` prints every retirement (`R pc instr pN`) and trap
 - the default core (`MMU=0`) still passes `make test`, the dv regressions and formal; the formal
   harness doesn't cover `MMU=1` (it runs the datapath without the MMU)
