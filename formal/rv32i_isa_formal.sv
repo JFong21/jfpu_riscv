@@ -372,6 +372,9 @@ module rv32i_isa_formal #(
                         return (x[13:12] == 2'b01 && ad[0]) || (x[13:12] == 2'b10 && ad[1:0] != 0) ? 6'b1_00100 : 6'd0; end
             7'b0100011: begin ad = a + imm_s(x);
                         return (x[13:12] == 2'b01 && ad[0]) || (x[13:12] == 2'b10 && ad[1:0] != 0) ? 6'b1_00110 : 6'd0; end
+            // F: flw/fsw are word accesses (a is x[rs1] for both)
+            7'b0000111: begin ad = a + imm_i(x); return F_EXT && ad[1:0] != 0 ? 6'b1_00100 : 6'd0; end
+            7'b0100111: begin ad = a + imm_s(x); return F_EXT && ad[1:0] != 0 ? 6'b1_00110 : 6'd0; end
             7'b1101111, 7'b1100111: return spec_next(x, pc, a, b) % 4 != 0 ? 6'b1_00000 : 6'd0;
             7'b1100011: return taken(x[14:12], a, b) && (pc + imm_b(x)) % 4 != 0 ? 6'b1_00000 : 6'd0;
             default:    return 6'd0;
@@ -382,6 +385,8 @@ module rv32i_isa_formal #(
         case (x[6:0])
             7'b0000011: return a + imm_i(x);
             7'b0100011: return a + imm_s(x);
+            7'b0000111: return a + imm_i(x);
+            7'b0100111: return a + imm_s(x);
             default:    return spec_next(x, pc, a, b);
         endcase
     endfunction
