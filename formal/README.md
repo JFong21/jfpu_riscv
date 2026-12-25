@@ -64,6 +64,16 @@ each, stall_* (depth 12) 1 to 5 minutes. A free bus wait makes every step much h
 solver (trap at depth 11 took 134 s with waits against 6 s without), hence the lower depth and
 the two extreme memory configurations only.
 
+Run times have grown since then, as the core gained branch prediction, debug, caches and
+Xjfnn. Measured on the same 4-core container, 2026-12-25 (core master 03bf997, 4 tasks at a
+time): the depth-16 trap tasks are now the long pole. trap_i1d1 and trap_i1d0 take 68 minutes
+each, trap_i0d1 95, ic_trap_i1d1 101 and trap_i0d0 119. Most of that is the last two steps
+(each step costs 3-4x the one before). regtrap takes 4 to 8 minutes, stall_trap and stall_mem
+about 5, dbg_trap 2.5, nn_trap about 2, and the cover tasks 3 to 9. The whole of
+`run_all.sh 4` is therefore several hours, longer than a 30-minute background job, so run the
+trap tasks on their own. They were about 1.4x faster per step before Xjfnn, so most of the
+growth came earlier.
+
 ## Bug injection
 
 `mutate.py` checks the checks. Every mutant must make its task fail:
