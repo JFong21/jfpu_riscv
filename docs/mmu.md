@@ -82,7 +82,8 @@ entry's bits and the current mode, SUM and MXR, so changing those needs no flush
 **Flushes.** `sfence.vma` decodes as a jump to pc+4: it retires in EX, empties both TLBs, and
 the redirect throws away anything fetched behind it with the old mappings. A `satp` write
 does the same (it also kills a walk already started from the old root). So does a debugger's
-`satp` write while the hart is halted (`DEBUG=1`), so the hart resumes on the new page table.
+`satp` write while the hart is halted (`DEBUG=1`), so the hart resumes on the new page table
+(`make sys-dbg-test`).
 Neither flushes the instruction cache: it's tagged with physical addresses, so a new mapping
 can't make it return the wrong bytes. Code written as data still needs `fence.i`, as before.
 The TLBs empty a cycle after the flush retires (`fl_q`), and lookups miss in that cycle; a walk
@@ -126,6 +127,11 @@ and which makes a context switch safe without the kernel doing anything.
   cleared by `sret` (26), MPRV seen by the very next load (27), `sc` after `sc` (28), a pointer
   PTE at level 0 and a leaf past 4 GiB (29), no S fetch from a U page even with SUM (30), and
   `cycle`/`time`/`instret` from U against `mcounteren`/`scounteren` (31)
+- `make sys-dbg-test`: the same model with `DEBUG=1`, and `tb_sys`'s own JTAG debugger (a
+  store to `DBGREQ` asks it to halt the hart, write `satp` with an abstract command and resume).
+  `tests/sys/debug/dbgsatp.S` fills both TLBs under one page table, has the debugger switch to
+  another that maps the same pages elsewhere, and checks the next load and call see the new
+  pages with no `sfence.vma`. With the debugger's flush taken out of the RTL it fails
 - `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 28
   hand-made RTL bugs (the list is in the script, each with the subtest that catches it) and
   checks that `mmu.S` fails with fixed and with random memory timing. The first 19 subtests

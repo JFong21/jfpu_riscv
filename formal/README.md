@@ -61,7 +61,7 @@ that table, written out in the harness:
 | `d_ok`, `i_ok` | a TLB hit on the page: a translation exists, the physical page is the spec's (megapages keep VPN[0]), and the permission verdict is the spec's for the privilege level, SUM, MXR, load/store/fetch, A and D (Svade: A = 0, or a store with D = 0, faults) |
 | `d_walk` | a data walk reports the spec's outcome: none, page fault (invalid, W without R, misaligned megapage, pointer at level 0), access fault (past 4 GiB) |
 | `i_walk` | a remembered fetch fault (`i_wf`) is a real one, of the right kind |
-| `d_first`, `w_short`, `w_down` | a data request goes before a fetch's, a walk reads at most twice and its other states last a cycle: with reads acked within 2 cycles a data walk ends within two walks' time |
+| `d_first`, `w_short`, `w_down` | a data request goes before a fetch's, a walk reads at most twice and its other states last a cycle: with reads acked within W cycles a data walk ends within two walks' time, 2(3 + 2(W + 1)) cycles |
 | `w_hold` | the read request holds its address until acked |
 | flush | the page table may change at a flush (seen from the next cycle, like a satp write). Every check above is against the *current* table, so nothing filled from the old one may answer, including from a walk already running when the flush came; this is what checks the late flush (`fl_q`) and the walk kill |
 
@@ -74,7 +74,8 @@ hit, a denied store, a fetch hit in U, walk page and access faults, a remembered
 a refill after a flush that came mid-walk, and a hit after more fills than the TLB has
 entries. What the harness assumes is the datapath's side: a data walk request is held until
 done and no flush comes meanwhile (the load or store waits in EX); the bus acks a walker read
-only while asked and within 2 cycles. How the datapath uses the answers is tested by
+only while asked, after any number of cycles (an earlier version also assumed an ack
+within 2 cycles, narrower than a D-cache miss to DDR2; the proofs pass without it). How the datapath uses the answers is tested by
 `tests/sys/mmu.S` and riscv-tests (`make sys-test`, `tests/sys/mutate.py`).
 
     sby -f mmu.sby mmu_prove      # also mmu_small, mmu_bmc, mmu_cover

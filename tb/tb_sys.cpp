@@ -15,6 +15,10 @@
 //                   external interrupt, any write to +0x3C drops it
 //   0x1000_0040     CONSOLE: a byte written is printed
 //   0x1000_0044     EXIT: ends the run (1 = pass)
+//   0x1000_0048     DBGREQ: the testbench's debugger halts the hart over JTAG, writes satp = the
+//                   word stored with an abstract command, and resumes it (a core built with
+//                   DEBUG=1, make sys-dbg-test; tests/sys/debug), then sets scratch register 13
+//                   (+0x34) to 1. Without a debugger it fails
 //
 // Options (plusargs): +timeout=<cycles> (default 20M), +lat=<n> memory read latency (default 8),
 // +rand (random memory ready and latency 2-40, seeded by +seed=<n>), +vcd=<file>, +quiet.
@@ -38,6 +42,7 @@ static const uint32_t kRamBase  = 0x80000000;
 static const uint32_t kRamBytes = 128u << 20;
 static const uint32_t kConsole  = 0x10000040;
 static const uint32_t kExit     = 0x10000044;
+static const uint32_t kDbgReq   = 0x10000048;
 
 static std::vector<uint8_t> ram(kRamBytes, 0);
 static VerilatedVcdC* tfp = nullptr;
@@ -113,8 +118,19 @@ static bool irq = false;
 static bool exit_hit = false;
 static uint32_t exit_code = 0;
 static bool quiet = false;
+static bool dbg_req = false;
+static uint32_t dbg_satp = 0;
+static bool flop_fail = false;      // the datapath's flop forms disagreed with the direct ones
 
 static void tick(Vrv32i_core* dut) {
+    // the datapath's flop forms of the multi-cycle path's decisions (xm_q, xb_q) must agree
+    // with the direct ones every cycle
+    auto* dp = dut->rootp->rv32i_core->dp;
+    if (!flop_fail && (dp->xmem != dp->xmem_ref || dp->xm_busy != dp->xm_busy_ref)) {
+        printf("  cycle %llu: xmem %d/%d xm_busy %d/%d (flop/direct)\n", (unsigned long long)cycles,
+               dp->xmem, dp->xmem_ref, dp->xm_busy, dp->xm_busy_ref);
+        flop_fail = true;
+    }
     dut->clk = 0;
     dut->eval();
     if (tfp) tfp->dump(sim_time);
@@ -150,6 +166,7 @@ static void tick(Vrv32i_core* dut) {
         else if (we && idx == 14 && (sel & 1) && (dat & 1)) irq = true;
         if (we && adr == kConsole) { if (!quiet) { putchar(dat & 0xFF); fflush(stdout); } }
         if (we && adr == kExit) { exit_hit = true; exit_code = dat; }
+        if (we && adr == kDbgReq) { dbg_req = true; dbg_satp = dat; }
     }
     if (mv) {
         uint32_t base = (ml << 4) & (kRamBytes - 1);
@@ -180,6 +197,65 @@ static void tick(Vrv32i_core* dut) {
     dut->eval();
     if (tfp) tfp->dump(sim_time);
     sim_time++;
+}
+
+// ---------------------------------------------------------------- debugger
+// A JTAG master for the DEBUG=1 core's TAP (rv32i_dtm), enough for a halt, an abstract
+// register write and a resume (RISC-V debug spec 0.13.2). The TAP samples TCK with clk, so each
+// half period is held for kHold clocks.
+static const int kHold = 6;
+static int jtag_bit(Vrv32i_core* dut, int tms, int tdi) {
+    dut->jtag_tck = 0; dut->jtag_tms = tms; dut->jtag_tdi = tdi;
+    for (int i = 0; i < kHold; i++) tick(dut);
+    int tdo = dut->jtag_tdo;
+    dut->jtag_tck = 1;
+    for (int i = 0; i < kHold; i++) tick(dut);
+    return tdo;
+}
+// from Run-Test/Idle, shift n bits through IR (ir) or DR, back to Run-Test/Idle
+static uint64_t jtag_scan(Vrv32i_core* dut, bool ir, uint64_t v, int n) {
+    jtag_bit(dut, 1, 0);                    // Select-DR
+    if (ir) jtag_bit(dut, 1, 0);            // Select-IR
+    jtag_bit(dut, 0, 0);                    // Capture
+    jtag_bit(dut, 0, 0);                    // Shift
+    uint64_t out = 0;
+    for (int i = 0; i < n; i++)             // the last bit leaves for Exit1
+        out |= uint64_t(jtag_bit(dut, i == n - 1, (v >> i) & 1)) << i;
+    jtag_bit(dut, 1, 0);                    // Update
+    jtag_bit(dut, 0, 0);                    // Run-Test/Idle
+    for (int i = 0; i < 4; i++) jtag_bit(dut, 0, 0);   // the access finishes
+    return out;
+}
+// one dmi access (op 1 read, 2 write); returns the data of a read, from a following nop scan
+static uint32_t dmi(Vrv32i_core* dut, int op, uint32_t addr, uint32_t data = 0) {
+    jtag_scan(dut, false, (uint64_t(addr) << 34) | (uint64_t(data) << 2) | uint64_t(op), 41);
+    uint64_t r = jtag_scan(dut, false, 0, 41);
+    if ((r & 3) != 0) printf("  dmi status %d at 0x%02x\n", int(r & 3), addr);
+    return uint32_t(r >> 2);
+}
+static bool dbg_poll(Vrv32i_core* dut, uint32_t addr, uint32_t mask, uint32_t want) {
+    for (int i = 0; i < 200; i++)
+        if ((dmi(dut, 1, addr) & mask) == want) return true;
+    return false;
+}
+// halt, satp = value (abstract command: access register 0x180, 32-bit, write), resume
+static bool debugger_write_satp(Vrv32i_core* dut, uint32_t value) {
+    for (int i = 0; i < 6; i++) jtag_bit(dut, 1, 0);   // Test-Logic-Reset
+    jtag_bit(dut, 0, 0);                                // Run-Test/Idle
+    jtag_scan(dut, true, 0x11, 5);                      // IR = dmi
+    dmi(dut, 2, 0x10, 1);                               // dmcontrol.dmactive
+    dmi(dut, 2, 0x10, (1u << 31) | 1);                  // haltreq
+    if (!dbg_poll(dut, 0x11, 1u << 9, 1u << 9)) { printf("  debugger: no halt\n"); return false; }
+    dmi(dut, 2, 0x10, 1);
+    dmi(dut, 2, 0x04, value);                           // data0
+    dmi(dut, 2, 0x17, (2u << 20) | (1u << 17) | (1u << 16) | 0x180);
+    if (!dbg_poll(dut, 0x16, 1u << 12, 0)) { printf("  debugger: command busy\n"); return false; }
+    uint32_t cs = dmi(dut, 1, 0x16);
+    if ((cs >> 8) & 7) { printf("  debugger: cmderr %u\n", (cs >> 8) & 7); return false; }
+    dmi(dut, 2, 0x10, (1u << 30) | 1);                  // resumereq
+    if (!dbg_poll(dut, 0x11, 1u << 17, 1u << 17)) { printf("  debugger: no resume\n"); return false; }
+    dmi(dut, 2, 0x10, 1);
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -233,15 +309,22 @@ int main(int argc, char** argv) {
             uint32_t v = core->dmem_wdata;
             if (v != 0) { tohost = v; break; }
         }
-        // the datapath's flop forms of the multi-cycle path's decisions (Xm, xb_q) must agree
-        // with the direct ones every cycle
-        if (core->dp->xmem != core->dp->xmem_ref || core->dp->xm_busy != core->dp->xm_busy_ref) {
-            printf("  FAIL  %-28s cycle %llu: xmem %d/%d xm_busy %d/%d (flop/direct)\n", name,
-                   (unsigned long long)cycles, core->dp->xmem, core->dp->xmem_ref,
-                   core->dp->xm_busy, core->dp->xm_busy_ref);
+        if (flop_fail) {
+            printf("  FAIL  %-28s flop/direct mismatch\n", name);
             if (tfp) { tfp->close(); delete tfp; }
             delete dut;
             return 1;
+        }
+        if (dbg_req) {
+            dbg_req = false;
+            if (!debugger_write_satp(dut, dbg_satp)) {
+                printf("  FAIL  %-28s debugger request failed\n", name);
+                if (tfp) { tfp->close(); delete tfp; }
+                delete dut;
+                return 1;
+            }
+            regs[13] = 1;
+            continue;
         }
         tick(dut);
     }

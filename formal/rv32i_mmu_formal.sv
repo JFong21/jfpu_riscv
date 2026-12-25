@@ -31,7 +31,8 @@
 // The environment follows rv32i_datapath (assumptions):
 //   - a data walk request (d_req) is held, with its address and kind, until d_done; no flush
 //     comes while one is held (the load or store waits in EX, so nothing behind it retires)
-//   - the bus acks a walker read only while it is asked for, and within W_WAIT cycles
+//   - the bus acks a walker read only while it is asked for, after any number of cycles (a
+//     D-cache miss to DDR2 or a slow IO slave can take many; nothing here bounds it)
 //   - fetch-side requests (i_req, i_req_va), the lookup addresses, privilege levels, SUM, MXR
 //     and the trap's i_clr are free in every cycle
 // Lookups at M level aren't translated (rv32i_datapath ignores the answer), so i_ok and d_ok
@@ -41,8 +42,7 @@
 
 module rv32i_mmu_formal import rv32i_pkg::*; #(
     parameter int ITLB   = 8,
-    parameter int DTLB   = 8,
-    parameter int W_WAIT = 2            // the bus acks a walker read within this many cycles
+    parameter int DTLB   = 8
 )(
     input logic        clk,
     input logic [1:0]  priv,
@@ -154,13 +154,10 @@ module rv32i_mmu_formal import rv32i_pkg::*; #(
         assume(!(d_req && flush));
     end
 
-    // the bus: acks only an outstanding read, within W_WAIT cycles; the data is the table's
+    // the bus: acks only an outstanding read, as late as it likes; the data is the table's
     // for tv's two entries, anything for every other address
-    logic [3:0] wwait;
-    always @(posedge clk) wwait <= (!rst_n || !w_req || w_ack) ? 4'd0 : wwait + 1'b1;
     always @(*) if (rst_n) begin
         if (w_ack) assume(w_req);
-        if (w_req && wwait >= 4'(W_WAIT)) assume(w_ack);
         if (w_ack && w_addr == a1) assume(w_rdata == pte1);
         if (w_ack && w_addr == a0) assume(w_rdata == p0);
     end
@@ -200,8 +197,8 @@ module rv32i_mmu_formal import rv32i_pkg::*; #(
 
     // progress: a data request starts a walk as soon as the walker is free (it goes before a
     // fetch's), a walk reads at most twice (level 1, then level 0), and its other states last a
-    // cycle. With reads acked within W_WAIT cycles, a data walk therefore ends within two
-    // walks' time, 2 * (3 + 2 * (W_WAIT + 1)) cycles (a fetch walk may be running when it is
+    // cycle. With reads acked within W cycles, a data walk therefore ends within two
+    // walks' time, 2 * (3 + 2 * (W + 1)) cycles (a fetch walk may be running when it is
     // asked for). Checked as these steps, which hold at any depth, rather than as a cycle
     // count, which would need a BMC deeper than the solvers manage (about 20 cycles)
     logic [1:0] ws_q;
