@@ -2,8 +2,9 @@
 //
 // One hart, no program buffer. What a debugger gets:
 //   - halt, resume, single-step (dmcontrol haltreq/resumereq, dcsr.step), reset (ndmreset)
-//   - abstract commands, Access Register only, 32-bit: x0-x31 (regno 0x1000-0x101f) and every
-//     CSR (0x0000-0x0fff), including dcsr, dpc and the trigger CSRs. The core has to be halted.
+//   - abstract commands, Access Register only, 32-bit: x0-x31 (regno 0x1000-0x101f), f0-f31
+//     (0x1020-0x103f, with the F extension) and every CSR (0x0000-0x0fff), including dcsr, dpc
+//     and the trigger CSRs. The core has to be halted.
 //     The core does the access itself, through rv32i_datapath's dbg_reg port
 //   - System Bus Access (sbcs/sbaddress0/sbdata0, sbversion 1): 8/16/32-bit reads and writes
 //     anywhere the core's loads and stores reach (RAM, the timer, Wishbone), with

@@ -37,8 +37,10 @@
 //   fcvt.w(u).s: UNP, CVT1 (shift the significand to an integer plus guard and sticky),
 //              CVT2 (round, saturate, NV/NX)
 //
-// So: one-cycle ops 2 cycles in EX, fma/fadd/fsub/fmul and fcvt.s.w 7, fcvt.w.s 4, fdiv and
-// fsqrt 17 (the counts include the cycle the operands are latched in).
+// So busy lasts 2 cycles for the one-cycle ops (and for any special-case operand: a NaN,
+// infinity or zero decided in UNP), 7 for fma/fadd/fsub/fmul, 5 for fcvt.s.w(u), 4 for
+// fcvt.w(u).s and 18 for fdiv/fsqrt; the instruction spends one more cycle in EX than that
+// (fadd: 8 cycles in EX, 7 more than an add).
 //
 // Why the window is 76 bits: P has its top bit at 46 or 47 (both significands are normalized).
 // C sits at bits 75:52 when it is the bigger one (its shift is clamped at 0: P is then at least
@@ -47,8 +49,9 @@
 // far bigger, so its round bit is far above the sticky bit. The sum needs no more than that.
 //
 // RV32I_FPU_ALTOPS (formal only): the arithmetic paths (fma family, div, sqrt, the converts)
-// return a cheap function of their operands with the same timing, so a property checker can
-// model them (rv32i_isa_formal); the one-cycle operations stay exact. The real arithmetic is
+// return a cheap function of their operands (whatever the operands, special values too) and
+// take fewer cycles, so a bounded property check can model them and reach past them
+// (rv32i_isa_formal); the one-cycle operations stay exact. The real arithmetic is
 // checked in simulation (tb_rv32i_fpu, riscv-tests rv32uf) and, where that is practical, by
 // formal/fpu.sby.
 
@@ -474,9 +477,11 @@ module rv32i_fpu import rv32i_pkg::*; (
     end
 
 `ifdef RV32I_FPU_ALTOPS
-    // formal stand-ins (see the header): the same timing, a cheap function of the operands
+    // formal stand-ins (see the header): a cheap function of the operands, quicker
     logic [31:0] alt_r;
     assign alt_r = a_q ^ {b_q[15:0], b_q[31:16]} ^ c_q ^ ia_q ^ {27'd0, op_q};
+    logic        alt_op;          // the ops that get the stand-in (the rest stay exact)
+    assign alt_op = op_q <= FPU_SQRT || (op_q >= FPU_CVTWS && op_q <= FPU_CVTSWU);
 `endif
 
     // ------------------------------------------------------------ the sequence
@@ -507,6 +512,16 @@ module rv32i_fpu import rv32i_pkg::*; (
         end else begin
             case (st)
                 S_UNP: begin
+`ifdef RV32I_FPU_ALTOPS
+                    // formal: arithmetic is the stand-in whatever the operands, and quicker
+                    // (fma family and fcvt.s.w 3 cycles busy, div/sqrt 5, fcvt.w.s 4), so a
+                    // bounded check reaches past it
+                    if (alt_op) begin
+                        if (is_div || is_sqrt) begin st <= S_ITER; it_cnt <= 5'd2; end
+                        else if (op_q == FPU_CVTWS || op_q == FPU_CVTWUS) st <= S_CVT1;
+                        else st <= S_RND;
+                    end else
+`endif
                     if (sp_v) begin
                         result_q <= sp_r;
                         flags_q  <= sp_f;
@@ -523,7 +538,11 @@ module rv32i_fpu import rv32i_pkg::*; (
                 S_ADD:  st <= S_NORM;
                 S_ITER: begin
                     it_cnt <= it_cnt - 5'd1;
+`ifdef RV32I_FPU_ALTOPS
+                    if (it_cnt == 5'd1) st <= S_RND;
+`else
                     if (it_cnt == 5'd1) st <= S_NORM;
+`endif
                 end
                 S_NORM: st <= S_DEN;
                 S_DEN:  st <= S_RND;

@@ -568,7 +568,11 @@ module rv32i_csr import rv32i_pkg::*; #(
             assign w_fcsr   = wr_a && wa == CSR_FCSR;
             always_ff @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
+`ifdef RV32I_FORMAL_FS_INIT
+                    fs_r     <= 2'b01;      // formal only: F usable without a CSR write first
+`else
                     fs_r     <= 2'b00;
+`endif
                     frm_r    <= 3'd0;
                     fflags_r <= 5'd0;
                 end else begin

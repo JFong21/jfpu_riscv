@@ -26,6 +26,7 @@
 #   make debug-test           # JTAG debug: stock OpenOCD + GDB debug the core in
 #                              # simulation (tests/debug, docs/debug.md); takes
 #                              # IMEM_SYNC/DMEM_SYNC/PARAMS too. Needs openocd, gdb-multiarch
+#   make debug-ftest          # the same with F_EXT=1 (f0-f31 and fcsr too)
 #   make clean                # remove sim/, waves/ and tests/build
 #
 # Requires: verilator, a C++ compiler (g++/clang++), gtkwave (for `wave`).
@@ -264,6 +265,11 @@ debug-sim:
 
 debug-test: $(FW_BUILD)/gdb_demo.elf $(FW_BUILD)/recurse.hex debug-sim
 	tests/debug/run_gdb_test.sh $(FW_BUILD)/gdb_demo.elf $(DBG_OBJ_DIR)/debug_sim $(FW_BUILD)/recurse.hex
+
+# the same with the F extension: GDB also reads and writes f0-f31 and fcsr
+.PHONY: debug-ftest
+debug-ftest:
+	$(MAKE) debug-test VARIANT=_f PARAMS='-GF_EXT=1 $(PARAMS)'
 
 # ---- the core built for an operating system (docs/mmu.md): caches, MMU (S/U modes, Sv32), A
 # extension, with a 128 MB memory model on the cache port (tb/tb_sys.cpp). sys-test runs
