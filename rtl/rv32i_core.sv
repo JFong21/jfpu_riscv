@@ -105,6 +105,12 @@ module rv32i_core import rv32i_pkg::*; #(
     initial begin
         if (ICACHE_SETS > 0 && !IMEM_SYNC) $fatal(1, "rv32i_core: the instruction cache needs IMEM_SYNC = 1");
         if (DCACHE_SETS > 0 && !DMEM_SYNC) $fatal(1, "rv32i_core: the data cache needs DMEM_SYNC = 1");
+        // with one cache only, the other side's accesses to the cached region would go to the
+        // on-chip memory instead (it decodes only the low address bits) and quietly read or
+        // write the wrong thing: fetching code that loads stored to DDR2, or loading data that
+        // was fetched from there, would see the TCM. No program here wants that
+        if ((ICACHE_SETS > 0) != (DCACHE_SETS > 0))
+            $fatal(1, "rv32i_core: ICACHE_SETS and DCACHE_SETS must both be 0 or both > 0");
     end
 
     logic  [31:0]   imem_addr;
