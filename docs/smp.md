@@ -115,7 +115,8 @@ snoop is tested only in simulation; the formal check below covers the data cache
   line, no lock, read answer to the wrong hart); all are caught.
 - SoC `make smp-test` (fw/smptest.c on two harts in the full SoC model): mhartid, both harts
   running, message passing (data, then a release flag), 2 x 2,000 `amoadd.w`, 2 x 2,000 `lr`/`sc`
-  increments, 2 x 2,000 plain increments under an `amoswap` spinlock, byte stores from both harts
+  increments, `lr`/`sc` on one hart against `amoadd.w` on the other (same word, varying gaps,
+  both ways round: each amo must kill the reservation), 2 x 2,000 plain increments under an `amoswap` spinlock, byte stores from both harts
   into one line, an IPI each way through `msip`, a timer interrupt on each hart, code rewritten
   by one hart and run again by the other, and a 64 KiB checksum split in two:
   325,484 cycles on one hart, 194,298 on two (1.68x).
@@ -128,6 +129,13 @@ snoop is tested only in simulation; the formal check below covers the data cache
 
 - Two harts were built and tested. `rv32i_coh` takes any `HARTS`, but more than two would share
   one memory port and one lock; MESI or a directory is the way past that.
-- Not checked in Vivado. The Wishbone arbiter in front of the harts (SoC `wb_arb`) puts a
-  combinational path from one hart's request to the other's stall.
+- Not checked in Vivado. The Wishbone arbiter in front of the harts (SoC `wb_arb`) passes a
+  token, so a hart's `wb_stall_i` comes from flops and the slave's registered ack, never from the
+  other hart's request in the same cycle.
 - `rv32i_coh` has no snoop filter: every write goes to every other hart.
+- The lock isn't granted while another hart has a write waiting, so a hart storing every cycle
+  (a long `memset`) holds off the other hart's atomics until its stores pause. That ends with the
+  burst (nothing waits on the lock to be able to stop storing), so it is a delay, not a livelock.
+- Formal covers the data caches and `rv32i_coh` with word accesses. The datapath's lock FSM and
+  the `lr` reservation, byte stores and the I-cache snoop are checked in simulation only
+  (smptest `lrsc`, `mix`, `bytes`, `code`).
