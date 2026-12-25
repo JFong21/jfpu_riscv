@@ -41,8 +41,11 @@ MUTANTS = {
         "assign ex_go = ex_v && !mem_stall && !ex_busy;", "pc_i0d0"),
     "ld_held_store": ("rv32i_datapath.sv",
         "MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&", "MemWrite:   id_ex_q.MemWrite && !trap && !bp_rp && !dbg_take && !dbg_mq &&", "pc_i0d0"),
+    # the bubble's load reaches the bus (valid = 0): mem_rd_valid in a pc task. The load-use flag
+    # check (ld_flags) no longer sees it: ex_reads_mem counts only valid loads, because an AMO's
+    # read micro-op is a valid = 0 load that EX waits for itself
     "ld_held_load": ("rv32i_datapath.sv",
-        "id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&", "id_ex_q.MemRead  && !trap && !bp_rp && !dbg_take && !dbg_mq &&", "mem_i0d0"),
+        "id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&", "id_ex_q.MemRead  && !trap && !bp_rp && !dbg_take && !dbg_mq &&", "pc_i0d0"),
     "ld_held_regwrite": ("rv32i_datapath.sv",
         "id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&",
         "id_ex_q.RegWrite && !trap && !ex_busy && !bp_rp && !dbg_take && !dbg_mq &&", "reg_i0d0"),
