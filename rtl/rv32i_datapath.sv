@@ -200,7 +200,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] wb_data;
 
     // F extension state and signals (see "F extension" in EX)
-    logic        fs_off, fp_pend, fp_ill, fpu_busy, fsw_busy, fp_dirty;
+    logic        fs_off, fp_pend, fp_pend_ref, fp_ill, fpu_busy, fsw_busy, fp_dirty;
+    // F's decode bits beside ID/EX (rv32i_pkg id_ex_f_t), and "WB writes f[rd]" beside EX/MEM and
+    // MEM/WB: flops of their own, built only with F_EXT (constant 0 without)
+    id_ex_f_t    idf_d, idf_q;
+    logic        emf_d, emf_q, mwf_d, mwf_q;
     logic [2:0]  frm;
     logic [4:0]  fp_flags_set;
     logic [31:0] fpu_result, frs1, frs2, frs3, st_b;
@@ -487,14 +491,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
         if (!rst_n) xl_d_q <= 1'b0;
         else        xl_d_q <= MMU && satp_mode && dpriv != PRV_M;
 
+    assign idf_d = '{Fpu: Fpu, FpOp: FpOp, FpWr: FpWr, FpLd: FpLd, FpSt: FpSt, FpAny: FpAny, FpDyn: FpDyn};
     assign id_ex_d = '{
-        Fpu:       F_EXT && Fpu,
-        FpOp:      FpOp,
-        FpWr:      F_EXT && FpWr,
-        FpLd:      F_EXT && FpLd,
-        FpSt:      F_EXT && FpSt,
-        FpAny:     F_EXT && FpAny,
-        FpDyn:     F_EXT && FpDyn,
         bp_hit:    if_id_q.bp_hit,
         // a flushed IF/ID decodes as a nop: bp_ok low, so at most bp_rp, and that is gated by valid
         bp_pt:     if_id_q.bp_taken &&  bp_ok,
@@ -560,9 +558,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // load here. Every real load in EX/MEM or MEM/WB has valid high
     logic id_ex_ld;
     // (F: an flw's data goes to the floating-point registers, so it is no load here either)
-    assign id_ex_ld     = id_ex_q.MemRead && !(id_ex_q.Amo && id_ex_q.MemWrite) && !id_ex_q.FpLd;
+    assign id_ex_ld     = id_ex_q.MemRead && !(id_ex_q.Amo && id_ex_q.MemWrite) &&
+                          !(F_EXT && idf_q.FpLd);
     assign ex_reads_mem = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
-                                ex_mem_q.MemRead && ex_mem_q.valid && !ex_mem_q.FpW, ex_mem_q.rd);
+                                ex_mem_q.MemRead && ex_mem_q.valid && !(F_EXT && emf_q), ex_mem_q.rd);
     assign ex_reads_wb  = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
                                 mem_wb_q.RegWrite && mem_wb_q.WBSel == 2'b01 && mem_wb_q.valid,
                                 mem_wb_q.rd);
@@ -574,7 +573,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             if (id_ex_en) begin
                 hit_mem_q <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, id_ex_ld, id_ex_q.rd);
                 hit_wb_q  <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2,
-                                   ex_mem_q.MemRead && ex_mem_q.valid && !ex_mem_q.FpW,
+                                   ex_mem_q.MemRead && ex_mem_q.valid && !(F_EXT && emf_q),
                                    ex_mem_q.rd);
             end else begin
                 hit_mem_q <= 1'b0;
@@ -1289,29 +1288,83 @@ module rv32i_datapath import rv32i_pkg::*; #(
             logic [4:0]  fpu_flags;
             logic [4:0]  rs3;
             logic        fpu_req;
+            // beside ID/EX, EX/MEM and MEM/WB, with the same enables (a flush leaves the payload
+            // alone there too: every use is gated by valid, MemRead or retire)
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    idf_q <= '0;
+                    emf_q <= 1'b0;
+                    mwf_q <= 1'b0;
+                end else begin
+                    if (id_ex_en)   idf_q <= idf_d;
+                    if (!mem_stall) emf_q <= emf_d;
+                    if (!mem_stall) mwf_q <= mwf_d;
+                end
+            end
+            // an F result goes into fregs the cycle after it retires (fw_*), so the 32-way write
+            // decode isn't behind retire, which is behind every hold in EX. Until then the reads
+            // take it from fw_d
+            logic        fw_v;
+            logic [4:0]  fw_rd;
+            logic [31:0] fw_d;
+            always_ff @(posedge clk or negedge rst_n)
+                if (!rst_n) fw_v <= 1'b0;
+                else        fw_v <= retire && idf_q.Fpu && idf_q.FpWr;
+            always_ff @(posedge clk) begin
+                fw_rd <= id_ex_q.rd;
+                fw_d  <= fpu_result;
+            end
+            function automatic logic [31:0] fread(input logic [4:0] r);
+                return (fw_v && fw_rd == r) ? fw_d : fregs[r];
+            endfunction
             assign rs3  = id_ex_q.instr[31:27];
-            assign frs1 = fregs[id_ex_q.rs1];
-            assign frs2 = fregs[id_ex_q.rs2];
-            assign frs3 = fregs[rs3];
-            assign dbg_fpr_rdata = fregs[dbg_reg_addr[4:0]];
+            assign frs1 = fread(id_ex_q.rs1);
+            assign frs2 = fread(id_ex_q.rs2);
+            assign frs3 = fread(rs3);
+            assign dbg_fpr_rdata = fread(dbg_reg_addr[4:0]);
 
             function automatic logic names(input logic [4:0] r);
                 return r == id_ex_q.rs1 || r == id_ex_q.rs2 || r == rs3 || r == id_ex_q.rd;
             endfunction
-            assign fp_pend = (ex_mem_q.FpW && names(ex_mem_q.rd)) ||
-                             (mem_wb_q.FpW && names(mem_wb_q.rd));
-            assign fp_hold = ex_v && (id_ex_q.Fpu || id_ex_q.FpSt) && fp_pend;
-            assign fp_ill  = id_ex_q.FpAny && (fs_off || (id_ex_q.FpDyn && frm > 3'd4));
+            function automatic logic id_names(input logic [4:0] r);     // the same, for ID
+                return r == id_rs1 || r == id_rs2 || r == id_raw[31:27] || r == id_rd;
+            endfunction
+            // fp_pend from flops, worked out a cycle ahead as the instructions move (like
+            // hit_mem_q/hit_wb_q): it gates ex_busy, so a compare in EX would sit in front of
+            // every pipeline enable. pend_mem: the flw is in EX/MEM; pend_wb: in MEM/WB. An flw
+            // in EX counts whether or not it then goes down (a killed one flushes ID anyway)
+            logic pend_mem_q, pend_wb_q;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    pend_mem_q <= 1'b0;
+                    pend_wb_q  <= 1'b0;
+                end else if (!mem_stall) begin
+                    if (id_ex_en) begin
+                        pend_mem_q <= idf_q.FpLd && id_ex_q.valid && id_names(id_ex_q.rd);
+                        pend_wb_q  <= emf_q && id_names(ex_mem_q.rd);
+                    end else begin                      // EX holds: EX/MEM takes a bubble
+                        pend_mem_q <= 1'b0;
+                        pend_wb_q  <= emf_q && names(ex_mem_q.rd);
+                    end
+                end
+            end
+            assign fp_pend = pend_mem_q || pend_wb_q;
+            // the direct compare it must equal while EX holds an F instruction or fsw (checked
+            // by formal, rv32i_isa_formal fp_pend_ok)
+            assign fp_pend_ref = (emf_q && names(ex_mem_q.rd)) ||
+                                 (mwf_q && names(mem_wb_q.rd));
+            assign fp_hold = ex_v && (idf_q.Fpu || idf_q.FpSt) && fp_pend;
+            assign fp_ill  = idf_q.FpAny && (fs_off || (idf_q.FpDyn && frm > 3'd4));
 
             // the dynamic mode is frm (fp_ill has made sure it is 0-4 by the time this starts)
-            assign fpu_req = ex_v && id_ex_q.Fpu && !fp_ill;
+            assign fpu_req = ex_v && idf_q.Fpu && !fp_ill;
             rv32i_fpu u_fpu (
                 .clk      (clk                                          ),
                 .rst_n    (rst_n                                        ),
                 .req      (fpu_req                                      ),
                 .hold     (mem_stall || load_use || fp_pend             ),
                 .advance  (id_ex_en || id_ex_flush                      ),
-                .op       (id_ex_q.FpOp                                 ),
+                .op       (idf_q.FpOp                                 ),
                 .rm       (id_ex_q.funct3 == 3'b111 ? frm : id_ex_q.funct3),
                 .a        (frs1                                         ),
                 .b        (frs2                                         ),
@@ -1321,24 +1374,29 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .result   (fpu_result                                   ),
                 .flags    (fpu_flags                                    )
             );
-            assign fsw_busy     = fp_hold && id_ex_q.FpSt;
-            assign fp_flags_set = (retire && id_ex_q.Fpu) ? fpu_flags : 5'd0;
+            assign fsw_busy     = fp_hold && idf_q.FpSt;
+            assign fp_flags_set = (retire && idf_q.Fpu) ? fpu_flags : 5'd0;
             // FS goes Dirty with anything that writes an F register or raises a flag (fsw,
             // fmv.x.w, fclass and quiet compares change nothing)
-            assign fp_dirty     = retire && (id_ex_q.FpLd ||
-                                             (id_ex_q.Fpu && (id_ex_q.FpWr || fpu_flags != 5'd0)));
-            assign st_b         = id_ex_q.FpSt ? frs2 : op_b;
+            assign fp_dirty     = retire && (idf_q.FpLd ||
+                                             (idf_q.Fpu && (idf_q.FpWr || fpu_flags != 5'd0)));
+            assign st_b         = idf_q.FpSt ? frs2 : op_b;
 
+            // fw (younger than anything in WB) is written last, so it wins a clash
             always_ff @(posedge clk) begin
-                if (mem_wb_q.FpW && !mem_stall)               fregs[mem_wb_q.rd] <= wb_data;
-                if (retire && id_ex_q.Fpu && id_ex_q.FpWr)    fregs[id_ex_q.rd]  <= fpu_result;
+                if (mwf_q && !mem_stall) fregs[mem_wb_q.rd] <= wb_data;
+                if (fw_v)                fregs[fw_rd]       <= fw_d;
             end
         end else begin : g_no_fpu
+            assign idf_q         = '0;
+            assign emf_q         = 1'b0;
+            assign mwf_q         = 1'b0;
             assign frs1          = '0;
             assign frs2          = '0;
             assign frs3          = '0;
             assign dbg_fpr_rdata = '0;
             assign fp_pend       = 1'b0;
+            assign fp_pend_ref   = 1'b0;
             assign fp_hold       = 1'b0;
             assign fp_ill        = 1'b0;
             assign fpu_busy      = 1'b0;
@@ -1441,13 +1499,13 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic        ex_alu;
     logic [31:0] ex_side;
     assign ex_alu = !id_ex_q.Csr && !(M_EXT && id_ex_q.Mdu) && !(NN_EXT && id_ex_q.Nn) && !id_ex_q.WBSel[1] &&
-                    !xmem && !(F_EXT && id_ex_q.Fpu);
+                    !xmem && !(F_EXT && idf_q.Fpu);
     always_comb begin
         if (xmem)                      ex_side = x_res;     // the physical address, or sc's rd
         else if (id_ex_q.Csr)          ex_side = csr_rdata;
         else if (M_EXT && id_ex_q.Mdu) ex_side = mdu_result;
         else if (NN_EXT && id_ex_q.Nn) ex_side = nnu_result;
-        else if (F_EXT && id_ex_q.Fpu) ex_side = fpu_result;
+        else if (F_EXT && idf_q.Fpu) ex_side = fpu_result;
         else if (id_ex_q.WBSel[0])     ex_side = id_ex_q.imm;
         else                           ex_side = id_ex_q.pc_plus_4;
     end
@@ -1461,11 +1519,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // M instruction still waiting for its result, or one waiting on a load: EX/MEM gets a
     // bubble each cycle until then
     logic mr_out;   // the load goes down to MEM
+    assign emf_d  = idf_q.FpLd && mr_out;   // F: an flw going down to MEM
     assign mr_out = (x_mop && x_rmw) ||
                     (id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
                      !xm_busy && !(xmem && xs == X_FIN));
     assign ex_mem_d = '{
-        FpW:        F_EXT && id_ex_q.FpLd && mr_out,
         ex_result:  ex_result,
         store_data: xmem ? x_sd : st_b,
         rd:         id_ex_q.rd,
@@ -1505,15 +1563,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // (F: the debugger's FPR write goes the same way, with FpW instead of RegWrite)
     logic dbg_gpr_w;
     assign dbg_gpr_w = dbg_go && (dbg_is_gpr || dbg_is_fpr) && dbg_reg_wr;
+    assign mwf_d    = dbg_gpr_w ? dbg_is_fpr : emf_q;
     assign mem_wb_d = dbg_gpr_w ? '{
-        FpW:       dbg_is_fpr,
         ex_result: dbg_reg_wdata,
         rd:        dbg_reg_addr[4:0],
         WBSel:     2'b00,
         RegWrite:  dbg_is_gpr,
         valid:     1'b0
     } : '{
-        FpW:       ex_mem_q.FpW,
         ex_result: ex_mem_q.ex_result,
         rd:        ex_mem_q.rd,
         WBSel:     ex_mem_q.WBSel,

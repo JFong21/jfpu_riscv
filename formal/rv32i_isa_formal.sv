@@ -679,6 +679,9 @@ module rv32i_isa_formal #(
                                    (fbusy == 4'hf ? fbusy : fbusy + 4'd1);
     // the hazard unit's load-use flags (computed a cycle ahead) agree with the direct compare
     always @(*) if (rst_n) ld_flags: assert(dut.load_use == dut.load_use_ref);
+    // and so does F's fp_pend, whenever EX holds an F instruction or fsw (all it is used for)
+    always @(*) if (F_EXT && rst_n && dut.id_ex_q.valid && (dut.idf_q.Fpu || dut.idf_q.FpSt))
+        fp_pend_ok: assert(dut.fp_pend == dut.fp_pend_ref);
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
         if (dut.mdu_busy) begin
             mdu_live: assert(mbusy < 4'd5);     // mbusy = busy cycles before this one

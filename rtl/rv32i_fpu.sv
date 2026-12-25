@@ -485,16 +485,31 @@ module rv32i_fpu import rv32i_pkg::*; (
 `endif
 
     // ------------------------------------------------------------ the sequence
+    // the operands are taken every cycle the unit waits, so the last take is the one at start:
+    // their enable needn't wait for hold (mem_stall), which would put that stall in front of
+    // about a hundred flops
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            op_q <= '0;
+            rm_q <= '0;
+            a_q  <= '0;
+            b_q  <= '0;
+            c_q  <= '0;
+            ia_q <= '0;
+        end else if (st == S_IDLE && !done_q) begin
+            op_q <= op;
+            rm_q <= rm;
+            a_q  <= a;
+            b_q  <= b;
+            c_q  <= c;
+            ia_q <= ia;
+        end
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st       <= S_IDLE;
             done_q   <= 1'b0;
-            op_q     <= '0;
-            rm_q     <= '0;
-            a_q      <= '0;
-            b_q      <= '0;
-            c_q      <= '0;
-            ia_q     <= '0;
             result_q <= '0;
             flags_q  <= '0;
             it_cnt   <= '0;
@@ -502,13 +517,7 @@ module rv32i_fpu import rv32i_pkg::*; (
             st     <= S_IDLE;
             done_q <= 1'b0;
         end else if (start) begin
-            st   <= S_UNP;
-            op_q <= op;
-            rm_q <= rm;
-            a_q  <= a;
-            b_q  <= b;
-            c_q  <= c;
-            ia_q <= ia;
+            st <= S_UNP;
         end else begin
             case (st)
                 S_UNP: begin

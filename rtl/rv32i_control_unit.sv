@@ -386,9 +386,10 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 uses_rs1 = 1'b1;
                 uses_rs2 = !amo_lr;
             end
-            // F: flw is a load and fsw a store whose data are floating-point registers
-            OP_LOAD_FP: begin
-                legal    = F_EXT && funct3 == 3'b010;
+            // F: flw is a load and fsw a store whose data are floating-point registers. Without
+            // F_EXT these opcodes decode to nothing at all, exactly as before (formal/equiv.sh)
+            OP_LOAD_FP: if (!F_EXT) legal = 1'b0; else begin
+                legal    = funct3 == 3'b010;
                 ALUSrcB  = 1'b1;
                 MemRead  = 1'b1;
                 WBSel    = 2'b01;
@@ -396,8 +397,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 FpLd     = 1'b1;
                 FpAny    = 1'b1;
             end
-            OP_STORE_FP: begin
-                legal    = F_EXT && funct3 == 3'b010;
+            OP_STORE_FP: if (!F_EXT) legal = 1'b0; else begin
+                legal    = funct3 == 3'b010;
                 ALUSrcB  = 1'b1;
                 imm_fmt  = IMM_S;
                 MemWrite = 1'b1;
@@ -405,8 +406,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 FpSt     = 1'b1;
                 FpAny    = 1'b1;
             end
-            OP_FP: begin
-                legal    = F_EXT && fp_v && (!fp_rm || rm_ok);
+            OP_FP: if (!F_EXT) legal = 1'b0; else begin
+                legal    = fp_v && (!fp_rm || rm_ok);
                 Fpu      = 1'b1;
                 FpOp     = fp_op;
                 FpWr     = !fp_xd;
@@ -415,8 +416,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 FpAny    = 1'b1;
                 FpDyn    = fp_rm && funct3 == 3'b111;
             end
-            OP_FMADD, OP_FMSUB, OP_FNMSUB, OP_FNMADD: begin
-                legal    = F_EXT && instr[26:25] == 2'b00 && rm_ok;
+            OP_FMADD, OP_FMSUB, OP_FNMSUB, OP_FNMADD: if (!F_EXT) legal = 1'b0; else begin
+                legal    = instr[26:25] == 2'b00 && rm_ok;
                 Fpu      = 1'b1;
                 FpOp     = opcode == OP_FMADD ? FPU_MADD : opcode == OP_FMSUB ? FPU_MSUB :
                            opcode == OP_FNMSUB ? FPU_NMSUB : FPU_NMADD;

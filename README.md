@@ -47,6 +47,11 @@ In order, with a small branch predictor.
   accumulator back (raw, or requantized to int8 like the CNN accelerator) and load the next
   value. The SoC's software MNIST CNN runs 18x faster with them. `NN_EXT=0` leaves them out.
   See `docs/nn_extension.md`
+- single-precision floating point, the F extension (`F_EXT`, off by default): `rv32i_fpu`
+  does every F instruction in hardware with full IEEE 754 (five rounding modes, flags,
+  subnormals, fused multiply-add with one rounding), 32 f registers, `fcsr` and `mstatus.FS`
+  for lazy context switching, f registers in the debugger. The SoC's float benchmark runs
+  10.5x faster than soft-float with bit-identical results. See `docs/f_extension.md`
 - supervisor and user modes, Sv32 virtual memory and atomics (`MMU`, `A_EXT`): trap and
   interrupt delegation, the S CSRs, `satp`, 8-entry instruction and data TLBs with megapages and
   a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and
@@ -74,6 +79,7 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `TIMER_DIV` | 1 | mtime counts every `TIMER_DIV` clocks |
 | `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
 | `NN_EXT` | 1 | the neural-network instructions (custom-0, `rv32i_nnu`), `docs/nn_extension.md` |
+| `F_EXT` | 0 | the F extension (single-precision floating point, `rv32i_fpu`), `docs/f_extension.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |

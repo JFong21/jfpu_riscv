@@ -181,6 +181,23 @@ package rv32i_pkg;
         return a == CSR_FFLAGS || a == CSR_FRM || a == CSR_FCSR;
     endfunction
 
+    // F's decode bits ride beside ID/EX in a register of their own (rv32i_datapath idf_q), built
+    // only with F_EXT, so the pipeline structs and the core without F stay exactly as they were.
+    // Fpu: rv32i_fpu runs it (FpOp), and its result goes to the floating-point register rd
+    // (FpWr) or, through RegWrite, to the integer one. FpLd: flw (a load whose data goes to the
+    // floating-point registers at WB). FpSt: fsw (store data from f[rs2]). FpAny: any F
+    // instruction or a CSR instruction on fflags/frm/fcsr: illegal while mstatus.FS is Off.
+    // FpDyn: it rounds with frm (rm field 111), illegal while frm holds 5-7
+    typedef struct packed {
+        logic        Fpu;
+        logic [4:0]  FpOp;
+        logic        FpWr;
+        logic        FpLd;
+        logic        FpSt;
+        logic        FpAny;
+        logic        FpDyn;
+    } id_ex_f_t;
+
     // the CSRs MMU adds
     function automatic logic csr_exists_mmu(input logic [11:0] a);
         case (a)
@@ -223,19 +240,6 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
-        // F extension (docs/f_extension.md), up top so the older fields keep their bit positions.
-        // Fpu: rv32i_fpu runs it (FpOp), and its result goes to the floating-point register rd
-        // (FpWr) or, through RegWrite, to the integer one. FpLd: flw (a load whose data goes to
-        // the floating-point registers at WB). FpSt: fsw (store data from f[rs2]). FpAny: any F
-        // instruction or a CSR instruction on fflags/frm/fcsr: illegal while mstatus.FS is Off.
-        // FpDyn: it rounds with frm (rm field 111), illegal while frm holds 5-7
-        logic        Fpu;
-        logic [4:0]  FpOp;
-        logic        FpWr;
-        logic        FpLd;
-        logic        FpSt;
-        logic        FpAny;
-        logic        FpDyn;
         // MMU / A extension (docs/mmu.md), up top so the older fields keep their bit positions.
         // Amo: lr/sc/amo (instr[31:27] says which). Sret, Sfence (sfence.vma), CsrFl: a CSR
         // instruction whose write changes how fetch translates (satp): it refetches pc + 4
@@ -294,7 +298,6 @@ package rv32i_pkg;
 
     // Branch, Jump, JumpSrc, ALUOp, imm and pc all die at EX
     typedef struct packed {
-        logic        FpW;        // F: WB writes the floating-point register rd (an flw's data)
         logic [31:0] ex_result;
         logic [31:0] store_data;
         logic [4:0]  rd;
@@ -309,7 +312,6 @@ package rv32i_pkg;
 
     // no mem_data - load data reaches WB straight from rv32i_dbus, which owns the read latency
     typedef struct packed {
-        logic        FpW;        // F: write wb_data to the floating-point register rd
         logic [31:0] ex_result;
         logic [4:0]  rd;
         logic [1:0]  WBSel;

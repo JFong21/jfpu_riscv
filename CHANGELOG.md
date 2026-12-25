@@ -5,6 +5,16 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- single-precision floating point (docs/f_extension.md): **new parameter `F_EXT`** (default 0:
+  the core as before, proven by `formal/equiv.sh`). New block `rv32i_fpu` (every F instruction,
+  IEEE 754 with all rounding modes, flags, subnormals and fused multiply-add; multi-cycle in
+  EX), 32 f registers, `fflags`/`frm`/`fcsr`, `mstatus.FS`/`SD`, `misa` F bit, f0-f31 through
+  the debugger (regno 0x1020-0x103f). `sw/crt0.S` turns FS on for firmware built with F. Tests:
+  `tb_rv32i_fpu` against Berkeley SoftFloat + TestFloat (`tools/softfloat.sh`), `make sys-ftest`
+  (riscv-tests `rv32uf` p and v), `tests/asm/fpu.S`, `make debug-ftest`. Formal: `fpu.sby`
+  (the unit against an independent spec), `isa.sby` `f_*` tasks, 9 `f_*` mutants. Not checked
+  in Vivado; the F build's timing estimate is ~13.4 ns against ~9.1 without it
+
 - several harts (docs/smp.md): **new parameters `HARTS`, `HART_ID`** (default 1 / 0: the core as
   before, proven by `formal/equiv.sh`) and **new ports** `irq_timer_i`, `irq_soft_i`, `mtime_i`,
   `lk_req_o`, `lk_gnt_i`, `snp_valid_i`, `snp_line_i` (tie the inputs to 0 with `HARTS = 1`). New
