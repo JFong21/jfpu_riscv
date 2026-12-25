@@ -32,7 +32,7 @@ Every other custom-0 encoding is an illegal instruction, and so is all of custom
 `NN_EXT = 0`. `misa` sets bit 23 (X, non-standard extensions present) with `NN_EXT = 1`, so it
 reads `0x4080_1100`.
 
-`requant(acc, cfg)` is the accelerator's requantizer (JFPU-CNN-SOC `rtl/requant.sv`,
+`requant(acc, cfg)` is the accelerator's requantizer (JFPU-CNN-SOC `rtl/accel/requant.sv`,
 `ml/intmodel.py`): `cfg = m[15:0] | s[20:16] << 16 | relu[24] << 24`, `p = acc * m` (m
 unsigned, 48-bit product), rounded right shift by s (`(p + 2^(s-1)) >>> s`, no rounding for
 s = 0), clamped to [-128, 127] or, with relu, [0, 127], and returned sign-extended. The bits
@@ -128,4 +128,5 @@ of the late ALU result (10.25 ns; the ALU result now has the last 2:1 mux to its
 - formal (`formal/isa.sby`): built with `RV32I_NNU_ALTOPS` (nn.mac adds `rs1 ^ rs2`, nn.rq
   returns `acc ^ cfg`, same timing), the harness keeps its own copy of the four
   accumulators from retired instructions and checks every `nn.acc`/`nn.rq` result against
-  it; `nn_live` bounds the wait. `formal/mutate.py` has 6 Xjfnn mutants.
+  it; `nn_live` bounds the wait. `nn_trap_*` runs that check with interrupts and traps.
+  `formal/mutate.py` has 8 Xjfnn mutants.

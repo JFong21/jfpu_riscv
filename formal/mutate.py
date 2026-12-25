@@ -148,6 +148,14 @@ MUTANTS = {
         "assign ex_busy = mdu_busy || nnu_busy;", "assign ex_busy = mdu_busy;", "alu_i0d0"),
     "nn_wrong_acc": ("rv32i_nnu.sv",
         "acc[i1] <= acc[i1] + dot;", "acc[i0] <= acc[i0] + dot;", "nn_alu_i0d0"),
+    # with interrupts and traps (nn_trap: the alu check with TRAPS=1; regtrap checks only
+    # registers and passed both of these): an nn.mac killed in EX by an interrupt or a trap
+    # still counts, and a read killed after its result was in still sets its accumulator
+    "nn_killed_counts": ("rv32i_datapath.sv",
+        ".commit   (retire && id_ex_q.Nn         ),", ".commit   (ex_go && id_ex_q.Nn          ),",
+        "nn_trap_i0d0"),
+    "nn_killed_sets": ("rv32i_nnu.sv",
+        "else if (commit && !is_mac)", "else if (rd_req && done_q && !hold)", "nn_trap_i0d0"),
     # branch prediction (rv32i_btb, docs/branch_prediction.md): each one sends fetch down the
     # wrong path or lets a replayed instruction act. Only correctness: a predictor that guesses
     # badly but is always checked (no pending-update miss, a wrong counter) is invisible here.
