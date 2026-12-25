@@ -135,6 +135,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // the walker's page-table reads, which rv32i_core puts on the data bus
     output logic         w_req,
     output logic [31:0]  w_addr,
+    output logic         w_slot,        // the EX/MEM register takes no access or fence.i next cycle
     input  logic         w_ack,
     input  logic [31:0]  w_rdata
 );
@@ -707,7 +708,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] d_pa;
     logic [1:0]  d_flt;
 
-    assign xl_d   = MMU && satp_mode && dpriv != PRV_M;
+    // "loads and stores are translated", from a flop: satp.MODE, the mode and MPRV/MPP only
+    // change at a trap, an xRET or a debug resume (all redirect) or a CSR write that refetches
+    // (CsrFl), so nothing reaches EX before the flop has caught up. Keeps the mode's logic off
+    // ex_busy (hold)
+    logic xl_d_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) xl_d_q <= 1'b0;
+        else        xl_d_q <= MMU && satp_mode && dpriv != PRV_M;
+    assign xl_d   = xl_d_q;
     assign x_rmw  = id_ex_q.Amo &&  id_ex_q.MemRead &&  id_ex_q.MemWrite;
     assign x_sc   = id_ex_q.Amo && !id_ex_q.MemRead;
     assign x_lr   = id_ex_q.Amo && !id_ex_q.MemWrite;
@@ -719,12 +728,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // fault (a missing translation is looked for first: it may turn into either)
     assign x_mis  = id_ex_q.funct3[1:0] == 2'b10 ? |va_q[1:0] :
                     id_ex_q.funct3[1:0] == 2'b01 ?  va_q[0]   : 1'b0;
+    // X_CHK's verdict is registered as X_CHK is entered (vd_*, below), so hold doesn't wait
+    // for this logic; x_miss/x_pf/x_af only pick the cause
     assign x_miss = xl_d && !xk_hit_q && dflt_q == 2'd0;
     assign x_pf   = xl_d && (dflt_q == 2'd1 || (xk_hit_q && xk_pf_q && dflt_q == 2'd0));
     assign x_af   = (xl_d && dflt_q == 2'd2) || (id_ex_q.Amo && xk_io_q);
-    assign x_exc  = x_mis || (!x_miss && (x_pf || x_af));
-    assign x_goon = !x_exc && !x_miss && (x_rmw || (x_sc && xk_sc_q));
-    assign chk_busy = (x_miss && !x_mis) || x_goon;
+    logic vd_miss, vd_exc, vd_goon;
+    assign x_exc  = vd_exc;
+    assign x_goon = vd_goon;
+    assign chk_busy = vd_miss || vd_goon;
     assign xm_exc = xmem && xs == X_CHK && x_exc;
     assign xm_code = x_mis ? (id_ex_q.MemWrite ? EXC_SMISALIGN : EXC_LMISALIGN) :
                      x_pf  ? (id_ex_q.MemWrite ? EXC_SPAGE     : EXC_LPAGE)     :
@@ -753,7 +765,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             case (xs)
                 X_ADDR:  if (!load_use) xs <= X_LOOK;
                 X_LOOK:  xs <= X_CHK;
-                X_CHK:   if (x_miss && !x_mis) xs <= X_WALK;
+                X_CHK:   if (vd_miss)          xs <= X_WALK;
                          else if (x_goon)      xs <= X_MOP;
                 X_MOP:   xs <= x_rmw ? X_AMEM : X_FIN;
                 X_AMEM:  xs <= X_AWB;
@@ -776,6 +788,36 @@ module rv32i_datapath import rv32i_pkg::*; #(
             xk_sc_q  <= res_v && res_a == (xl_d ? d_pa[31:2] : va_q[31:2]);
         end
         if (xmem && xs == X_AWB && !mem_stall) amo_old_q <= dmem_rdata;
+    end
+
+    // the verdict X_CHK acts on, from what X_LOOK looked up (or the walk's fault): the same
+    // rules as x_miss/x_pf/x_af above, on the values those flops are about to take. The order
+    // is the spec's: misaligned, then page fault, then access fault (a missing translation is
+    // looked for first: it may turn into either)
+    logic       n_hit, n_pf, n_io, n_sc, n_miss, n_pfa, n_afa, n_exc;
+    logic [1:0] n_flt;
+    always_comb begin
+        if (xs == X_WALK) begin                 // d_done with a fault: no miss, keep the lookup's flags
+            n_flt = d_flt;
+            n_hit = xk_hit_q; n_pf = xk_pf_q; n_io = xk_io_q; n_sc = xk_sc_q;
+        end else begin                          // X_LOOK
+            n_flt = 2'd0;
+            n_hit = !xl_d || d_hit;
+            n_pf  = xl_d && d_pf;
+            n_io  = ((xl_d ? d_pa : va_q) & IO_MASK) == IO_BASE;
+            n_sc  = res_v && res_a == (xl_d ? d_pa[31:2] : va_q[31:2]);
+        end
+        n_miss = xl_d && !n_hit && n_flt == 2'd0;
+        n_pfa  = xl_d && (n_flt == 2'd1 || (n_hit && n_pf && n_flt == 2'd0));
+        n_afa  = (xl_d && n_flt == 2'd2) || (id_ex_q.Amo && n_io);
+        n_exc  = x_mis || (!n_miss && (n_pfa || n_afa));
+    end
+    always_ff @(posedge clk) begin
+        if (xmem && ((xs == X_LOOK && !mem_stall) || (xs == X_WALK && d_done && d_flt != 2'd0))) begin
+            vd_miss <= n_miss && !x_mis;
+            vd_exc  <= n_exc;
+            vd_goon <= !n_exc && !n_miss && (x_rmw || (x_sc && n_sc));
+        end
     end
 
     function automatic logic [31:0] amo_op(input logic [4:0] f, input logic [31:0] m,
@@ -959,7 +1001,16 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic bp_bj, bp_match, ex_fencei;
     // fence.i is a jump to pc + 4 here, but not a jal: bp_ok would never accept it
     assign ex_fencei = FENCEI && id_ex_q.Jump && id_ex_q.instr[6:0] == OP_FENCE;
-    // sfence.vma (MMU) is a jump to pc + 4 the same way
+
+    // the walker's bus slot (rv32i_core): from flops only, so its grant can be a flop too and
+    // the data bus's address mux needs no logic in front of it. EX sends nothing to MEM when it
+    // holds no memory instruction or fence.i, or while its multi-cycle path is still working
+    // (X_ADDR, X_LOOK, X_WALK: MemRead/MemWrite are gated by xm_busy, no micro-op). Conservative:
+    // a bubble ahead of a held instruction doesn't count
+    assign w_slot = !(id_ex_q.MemRead || id_ex_q.MemWrite || ex_fencei) ||
+                    (xmem && (xs == X_ADDR || xs == X_LOOK || xs == X_WALK));
+
+    // sfence.vma (MMU) is a jump to pc + 4 like fence.i
     assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc && !ex_fencei &&
                                          !(MMU && id_ex_q.Sfence));
     assign bp_match = id_ex_q.bp_hit && id_ex_q.bp_ok;
@@ -1107,7 +1158,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .d_req     (d_req              ),
                 .d_done    (d_done             ),
                 .d_flt     (d_flt              ),
-                .flush     (retire && (id_ex_q.Sfence || id_ex_q.CsrFl)),
+                .flush     (retire && (id_ex_q.Sfence ||
+                                           (id_ex_q.CsrFl && id_ex_q.instr[31:20] == CSR_SATP))),
                 .i_clr     (trap               ),
                 .w_req     (w_req              ),
                 .w_addr    (w_addr             ),
@@ -1128,6 +1180,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign d_flt  = 2'd0;
             assign w_req  = 1'b0;
             assign w_addr = '0;
+            assign w_slot = 1'b0;
         end
     endgenerate
 

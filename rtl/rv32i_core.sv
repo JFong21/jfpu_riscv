@@ -172,7 +172,7 @@ module rv32i_core import rv32i_pkg::*; #(
 
     // MMU: the instruction in ID came through translation, from this physical address; the
     // walker's page-table reads
-    logic        if_xl;
+    logic        if_xl, w_slot;
     logic [31:0] if_pa;
     logic        w_req, w_ack;
     logic [31:0] w_addr;
@@ -296,15 +296,26 @@ module rv32i_core import rv32i_pkg::*; #(
     // simply follows it on the bus. The walker goes first: the core is waiting on it
     generate
         if (DEBUG || MMU) begin : g_alt
-            assign sel_w = MMU && w_req;
-            assign go    = (sel_w || (DEBUG && d_mem_req)) && !dp_re && !dp_we && !in_wb && !fence_mem;
+            // The walker's PTE read gets MEM when the MEM stage has no access of its own. Its
+            // grant (go_w) is a flop decided a cycle ahead from flops (the datapath's w_slot), so
+            // the address mux in front of the data cache's lookup, on the bus-stall path, is
+            // selected by a flop. The debugger's request is still granted the cycle it comes
+            // (DEBUG builds), after the walker's.
+            logic go_w, go_d;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n)          go_w <= 1'b0;
+                else if (!mem_stall) go_w <= MMU && w_req && w_slot && !go && !in_wb;
+            end
+            assign go_d  = DEBUG && d_mem_req && !go_w && !dp_re && !dp_we && !in_wb && !fence_mem;
+            assign go    = go_w || go_d;
+            assign sel_w = go_w;
             always_ff @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     in_wb <= 1'b0;
                     own_w <= 1'b0;
                 end else if (!mem_stall) begin
                     in_wb <= go;
-                    own_w <= go && sel_w;
+                    own_w <= go_w;
                 end
             end
             assign d_mem_ack  = in_wb && !own_w && !mem_stall;
@@ -421,6 +432,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .w_req          (w_req       ),
         .w_addr         (w_addr      ),
         .w_ack          (w_ack       ),
+        .w_slot         (w_slot      ),
         .w_rdata        (dmem_rdata  )
     );
 

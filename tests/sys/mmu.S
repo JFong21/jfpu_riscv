@@ -39,6 +39,7 @@
 #define VA_UC   0x40006000      /* ucode, U page, RX             */
 #define VA_IO   0x40007000      /* PA 0x1000_0000, RX            */
 #define VA_XNA  0x40008000      /* ucode, X, A = 0               */
+#define VA_C    0x40009000      /* code_1, later code_2, S RX    */
 #define VA_MIS  0xC0400000      /* megapage with PPN[0] != 0     */
 #define MEGA_OFF 0x40000000     /* VA 0xC000_0000 aliases PA 0x8000_0000 */
 
@@ -177,6 +178,7 @@ _start:
     PTE_SYM l2,    6, ucode,  PTE_V|PTE_R|PTE_X|PTE_U|PTE_A
     PTE_PA  l2,    7, 0x10000000, PTE_V|PTE_R|PTE_X|PTE_A
     PTE_SYM l2,    8, ucode,  PTE_V|PTE_X
+    PTE_SYM l2,    9, code_1, PTE_V|PTE_R|PTE_X|PTE_A
     # root2: same RAM megapage, its own l2 with VA_SW -> data_b
     PTE_PA  root2, 0x200, 0x80000000, RWXAD
     PTE_SYM root2, 0x100, l2b, PTE_V
@@ -488,6 +490,20 @@ _start:
     EXPECT_COUNT 2
     EXPECT_CAUSE 2
 
+    #---- 19: sfence.vma right before code on a remapped page: the instruction after the fence
+    #     comes from the new page (the fetch after a flush can't use the old entry)
+    TEST 19
+    CLEAR
+    li      s1, 0
+    RUN 1, VA_C
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 1
+    PTE_SYM l2, 9, code_2, PTE_V|PTE_R|PTE_X|PTE_A
+    li      s1, 0
+    RUN 1, VA_C
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 2
+
 pass:
     li      t0, 1
     la      t1, tohost
@@ -671,6 +687,18 @@ ucode_wait:
 ucode_sret:
     sret
     csrr    t1, sstatus
+    ecall
+    .balign 4096
+
+#---------------------------------------------------------------- two S code pages (subtest 19)
+code_1:                             # the same sfence at the same offset, then different code
+    sfence.vma
+    li      s1, 1
+    ecall
+    .balign 4096
+code_2:
+    sfence.vma
+    li      s1, 2
     ecall
     .balign 4096
 

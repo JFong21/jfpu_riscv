@@ -14,7 +14,8 @@
 // (cycle, time, instret) below M only where mcounteren (and in U-mode scounteren) let them.
 // sfence.vma runs as a jump to pc + 4, like fence.i, so what was fetched behind it under the
 // old translations is fetched again; rv32i_datapath flushes the TLBs as it retires. A CSR
-// instruction naming satp is marked CsrFl: rv32i_datapath refetches after it too.
+// instruction naming satp, or writing mstatus/sstatus, is marked CsrFl: rv32i_datapath refetches
+// after it too (and flushes the TLBs after satp).
 // priv only changes with a trap or an xret, which flush everything younger, so the level an
 // instruction is decoded with is the level it runs at.
 //
@@ -66,7 +67,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     output logic       Mret,
     output logic       Sret,       // MMU
     output logic       Sfence,     // MMU: sfence.vma (also a jump to pc + 4)
-    output logic       CsrFl,      // MMU: a CSR instruction on satp: refetch after it
+    output logic       CsrFl,      // MMU: a CSR instruction on satp, or writing m/sstatus: refetch after it
     output logic       Amo,        // A_EXT: lr/sc/amo, instr[31:27] says which
     output logic       Ecall,
     output logic       Ebreak,
@@ -266,7 +267,12 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                     legal    = funct3 != 3'b100 && csr_ok &&
                                !(csr_addr[11:10] == 2'b11 && csr_writes);
                     Csr      = 1'b1;
-                    CsrFl    = MMU && csr_addr == CSR_SATP;
+                    // satp (flushes the TLBs too), and writes to mstatus/sstatus: the
+                    // datapath keeps "is a load translated" (MPRV, MPP) in a flop, which the
+                    // refetch gives a cycle to catch up
+                    CsrFl    = MMU && (csr_addr == CSR_SATP ||
+                                       (csr_writes && (csr_addr == CSR_MSTATUS ||
+                                                       csr_addr == CSR_SSTATUS)));
                     RegWrite = 1'b1;
                     uses_rs1 = !funct3[2];          // csrrwi/si/ci take uimm from the rs1 field
                 end

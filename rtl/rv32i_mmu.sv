@@ -34,7 +34,9 @@
 //
 // sfence.vma and satp writes (flush) empty both TLBs and the remembered fetch fault, and a
 // walk running then is finished but thrown away: it may have read entries from before the
-// change. A trap clears the remembered fetch fault too (i_clr).
+// change. A trap clears the remembered fetch fault too (i_clr). Both the flush and the fill
+// happen a cycle late, from flops (fl_q; the PTE registered in pte_q, W_PTE), so the pipeline's
+// hold never reaches the entries' enables; while fl_q is set lookups miss.
 
 module rv32i_mmu import rv32i_pkg::*; #(
     parameter int ITLB = 8,             // entries, at least 1
@@ -120,6 +122,10 @@ module rv32i_mmu import rv32i_pkg::*; #(
 
     // ---------------------------------------------------------------- fetch lookup
     logic        ifault_v, ifault_af;
+    logic        fl_q;                  // a flush retired last cycle: the entries go now
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) fl_q <= 1'b0;
+        else        fl_q <= flush;
     logic [19:0] ifault_vpn;
 
     assign i_xl = satp_mode && priv != PRV_M;
@@ -131,13 +137,13 @@ module rv32i_mmu import rv32i_pkg::*; #(
         // one entry matches at most (a page is only put in after a miss), so an OR picks it
         for (int k = 0; k < ITLB; k++)
             if (match(ient[k], i_va)) begin
-                i_hit = 1'b1;
+                i_hit = !fl_q;
                 sel   = sel | ient[k];
             end
         i_pa = pa_of(sel, i_va);
         i_pf = denied(sel, priv, 1'b1, 1'b0);
     end
-    assign i_wf = ifault_v && ifault_vpn == i_va[31:12];
+    assign i_wf = ifault_v && ifault_vpn == i_va[31:12] && !fl_q;
     assign i_af = ifault_af;
 
     // ---------------------------------------------------------------- data lookup
@@ -147,7 +153,7 @@ module rv32i_mmu import rv32i_pkg::*; #(
         d_hit = 1'b0;
         for (int k = 0; k < DTLB; k++)
             if (match(dent[k], d_va)) begin
-                d_hit = 1'b1;
+                d_hit = !fl_q;
                 sel   = sel | dent[k];
             end
         d_pa = {pa_of(sel, d_va), d_va[11:0]};
@@ -155,7 +161,7 @@ module rv32i_mmu import rv32i_pkg::*; #(
     end
 
     // ---------------------------------------------------------------- walker
-    typedef enum logic [1:0] {W_IDLE, W_RD, W_COOL} ws_t;
+    typedef enum logic [1:0] {W_IDLE, W_RD, W_PTE, W_COOL} ws_t;
     ws_t         ws;
     logic        is_d, lvl, kill;
     logic [31:0] va;
@@ -173,8 +179,9 @@ module rv32i_mmu import rv32i_pkg::*; #(
 
     // the entry just read
     logic        pv, pr, pw, px;
-    logic [31:0] pte;
-    assign pte = w_rdata;
+    logic [31:0] pte;                   // registered as it arrives: the fill and its enables come
+    logic [31:0] pte_q;                 // from flops, off the bus-stall path (w_ack)
+    assign pte = pte_q;
     assign pv  = pte[0];
     assign pr  = pte[1];
     assign pw  = pte[2];
@@ -203,7 +210,7 @@ module rv32i_mmu import rv32i_pkg::*; #(
                     is_d <= d_req;
                     va   <= d_req ? d_va : i_req_va;
                     lvl  <= 1'b1;
-                    kill <= flush;          // satp written on this very edge: the root is stale
+                    kill <= flush || fl_q;  // satp written on this very edge: the root is stale
                     flt  <= 2'd0;
                     a    <= {satp_ppn[19:0], (d_req ? d_va[31:22] : i_req_va[31:22]), 2'b00};
                     if (satp_ppn[21:20] != 2'b00) begin
@@ -219,6 +226,10 @@ module rv32i_mmu import rv32i_pkg::*; #(
                         ws <= W_RD;
                 end
                 W_RD: if (w_ack) begin
+                    pte_q <= w_rdata;
+                    ws    <= W_PTE;
+                end
+                W_PTE: begin
                     logic [1:0] f;
                     logic       leaf;
                     leaf = pr || px;
@@ -230,10 +241,11 @@ module rv32i_mmu import rv32i_pkg::*; #(
                     if (f == 2'd0 && !leaf) begin
                         a   <= {pte[29:10], va[21:12], 2'b00};
                         lvl <= 1'b0;
+                        ws  <= W_RD;
                     end else begin
                         flt <= f;
                         ws  <= W_COOL;
-                        if (!kill && !flush) begin
+                        if (!kill) begin
                             if (f != 2'd0) begin
                                 if (!is_d) begin
                                     ifault_v   <= 1'b1;
@@ -256,12 +268,14 @@ module rv32i_mmu import rv32i_pkg::*; #(
                 default: ws <= W_IDLE;
             endcase
 
-            if (flush) begin
+            // the flush lands a cycle after the retire (fl_q), so the retire's hold-dependent
+            // timing doesn't reach every entry's enable; lookups are masked meanwhile
+            if (fl_q) begin
                 for (int k = 0; k < ITLB; k++) ient[k].v <= 1'b0;
                 for (int k = 0; k < DTLB; k++) dent[k].v <= 1'b0;
                 if (ws != W_IDLE) kill <= 1'b1;
             end
-            if (flush || i_clr) ifault_v <= 1'b0;
+            if (fl_q || i_clr) ifault_v <= 1'b0;
         end
     end
 
