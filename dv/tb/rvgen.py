@@ -997,9 +997,9 @@ class Gen:
     def hazard(self, p=None, c=None, d=None):
         if p is None and c is None and d is None:
             # walk the producer x consumer x distance cross in order, from a different place
-            # in each program, so every one of its 210 cells comes up across a regression
+            # in each program, so every one of its 288 cells comes up across a regression
             # rather than by luck
-            k = (self.seed * 37 + self.hz_next) % len(HAZARD_CROSS)
+            k = (self.seed * 35 + self.hz_next) % len(HAZARD_CROSS)
             self.hz_next += 1
             p, c, d = HAZARD_CROSS[k]
         p = p or self.r.choice(PRODUCERS)
@@ -1030,9 +1030,9 @@ class Gen:
                 if self.r.random() < 0.3:
                     self.emit(nn_mac(k, self.src(avoid=(r,)), self.src(avoid=(r,))))
             if need == "any" and self.r.random() < 0.4:
-                c = self.reg(avoid=(r,))
-                self.li(c, self.r.getrandbits(25))
-                self.emit(nn_rq(r, k, c, self.src(avoid=(r,))))
+                cfg = self.reg(avoid=(r,))
+                self.li(cfg, self.r.getrandbits(25))
+                self.emit(nn_rq(r, k, cfg, self.src(avoid=(r,))))
             else:
                 self.emit(nn_acc(r, k, "x0"))
         elif p == "mdu":

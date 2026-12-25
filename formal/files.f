@@ -16,5 +16,6 @@ rv32i_branch_unit.sv
 rv32i_forwarding_unit.sv
 rv32i_hazard_unit.sv
 rv32i_mdu.sv
+rv32i_nnu.sv
 rv32i_btb.sv
 rv32i_datapath.sv

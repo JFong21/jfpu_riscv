@@ -31,8 +31,8 @@
 //     nn.acc  S    r_acc <- acc[aa]; result next cycle           (busy 1 cycle + the drain)
 //     nn.rq   S    r_acc, cfg, nv <- acc[aa], rs1, rs2
 //             S+1  prod  <- r_acc * m        (a 32x16 multiply, 2 DSP48)
-//             S+2  sh    <- (prod + round) >>> s
-//             S+3  result <- clamp(sh)                            (busy 4 cycles + the drain)
+//             S+2  sh1   <- prod >>> (s - 1)          (prod for s = 0)
+//             S+3  result <- clamp((sh1 + 1) >>> 1)  (busy 4 cycles + the drain)
 // The accumulator write (acc[aa] = rs1 or rs2) waits for the instruction to retire, so if
 // an interrupt takes it after the result is in, nothing has changed and it simply runs again
 // after mret. The new value is latched at the start, like rv32i_mdu's operands.
@@ -105,7 +105,7 @@ module rv32i_nnu (
     logic [31:0] cfg_in, nv_in;
     logic [2:0]  rv;                   // nn.rq stages S+1..S+3 hold a valid value
     logic [31:0] r_acc, cfg_q, nv_q, result_q;
-    logic signed [48:0] prod, sh;
+    logic signed [48:0] prod, sh1, sh;
 
     assign rd_req  = req && !is_mac;
     assign drained = !v0 && !v1;
@@ -121,15 +121,18 @@ module rv32i_nnu (
     // requant: m = cfg[15:0] unsigned, s = cfg[20:16], relu = cfg[24]
     logic [4:0]  s_q;
     logic        relu_q;
-    logic signed [48:0] rnd;
+    logic [4:0]  sm1;
     assign s_q    = cfg_q[20:16];
     assign relu_q = cfg_q[24];
-    assign rnd    = (s_q == 5'd0) ? 49'sd0 : (49'sd1 <<< (s_q - 5'd1));
+    assign sm1    = (s_q == 5'd0) ? 5'd0 : s_q - 5'd1;
 
+    // (p + 2^(s-1)) >>> s == ((p >>> (s-1)) + 1) >>> 1 for s > 0, so the barrel shift and the
+    // rounding add go in different cycles (one stage doing both was the core's worst path)
     always_ff @(posedge clk) begin
         prod <= $signed(r_acc) * $signed({1'b0, cfg_q[15:0]});
-        sh   <= (prod + rnd) >>> s_q;
+        sh1  <= prod >>> sm1;
     end
+    assign sh = (s_q == 5'd0) ? sh1 : (sh1 + 49'sd1) >>> 1;
 
     logic [7:0] clamp;
     always_comb begin
