@@ -145,15 +145,20 @@ another stage in the unit and that core path looked at in Vivado; not done.
   cheap stand-in (`RV32I_FPU_ALTOPS`), every F instruction's result goes to the right register
   file, its flags reach `fflags`, FS is Dirty exactly when it should be, `flw`/`fsw` addresses
   and data, and a watched f register (like the x one) is never read stale or overwritten by a
-  killed instruction: `fp_pend`, held operands, interrupts and bus waits included.
+  killed instruction: `fp_pend`, held operands, interrupts and bus waits included. The trap
+  tasks (`f_trap_*`, any instruction word, free interrupts) add F to the trap spec: it
+  shadows `mstatus.FS`, `frm` and `fflags` from the retired instructions, so an F instruction
+  or an `fflags`/`frm`/`fcsr` access while FS is Off, and dynamic rounding while `frm` holds
+  5-7, must trap as illegal with the instruction in `mtval`, nothing else F does may trap, and
+  CSR reads of `mstatus` (FS, SD) and the three F CSRs return the shadow's values.
 - **Equivalence** (`formal/equiv.sh`): `F_EXT = 0` builds the same logic as before the
   extension: 14,219 points proven, none unproven, for the default core, and 20,339 for a
   caches + MMU + A + debug build.
-- **Mutants** (`formal/mutate.py`, `f_*`): 8 hand-made bugs (hazard flag, the write bypass,
-  `fsw` data, FS Dirty on `flw`; sign injection, rounding stickies, NV for inf x 0) each fail
-  the task named for them. The illegal-instruction traps F adds (FS Off, dynamic rounding
-  with `frm` 5-7) are not in the formal trap spec; `tests/asm/fpu.S` checks them (an `frm`
-  check moved from 4 to 5 fails its subtest 34).
+- **Mutants** (`formal/mutate.py`, `f_*`): 10 hand-made bugs (hazard flag, the write bypass,
+  `fsw` data, FS Dirty on `flw`, the FS Off trap dropped, the `frm` check moved from 4 to 5;
+  sign injection, rounding stickies, NV for inf x 0) each fail the task named for them.
+  `tests/asm/fpu.S` checks the two traps in simulation too (its subtest 34 catches the `frm`
+  one).
 
 ## Not done
 

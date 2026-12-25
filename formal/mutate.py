@@ -276,8 +276,9 @@ MUTANTS = {
     "f_no_bypass": ("rv32i_datapath.sv", "return (fw_v && fw_rd == r) ? fw_d : fregs[r];", "return fregs[r];", "f_reg_i0d0"),
     "f_fsw_int": ("rv32i_datapath.sv", "assign st_b         = idf_q.FpSt ? frs2 : op_b;", "assign st_b         = op_b;", "f_reg_i0d0"),
     "f_flw_clean": ("rv32i_datapath.sv", "assign fp_dirty     = retire && (idf_q.FpLd ||", "assign fp_dirty     = retire && (1'b0 ||", "f_insn_i0d0"),
-    # (the reserved-frm trap and the FS Off trap aren't in the trap spec: tests/asm/fpu.S checks
-    # them, and catches frm > 5 in place of frm > 4 at subtest 34)
+    # the two illegal cases F adds, against the trap spec's shadow of mstatus.FS and frm
+    "f_frm5": ("rv32i_datapath.sv", "(idf_q.FpDyn && frm > 3'd4)", "(idf_q.FpDyn && frm > 3'd5)", "f_trap_i0d0"),
+    "f_fs_off": ("rv32i_datapath.sv", "assign fp_ill  = idf_q.FpAny && (fs_off ||", "assign fp_ill  = idf_q.FpAny && (1'b0 ||", "f_trap_i0d0"),
     "f_sgnjx": ("rv32i_fpu.sv", "sp_r = {a_q[31] ^ b_q[31], a_q[30:0]}; end", "sp_r = {a_q[31] ^ !b_q[31], a_q[30:0]}; end", "fpu_exact"),
     "f_cvtw_sticky": ("rv32i_fpu.sv", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, cs_q);", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, 1'b0);", "fpu_cvtw"),
     "f_fma_infzero": ("rv32i_fpu.sv", "sp_f[4] = any_snan || inf_zero;", "sp_f[4] = any_snan;", "fpu_spfma"),

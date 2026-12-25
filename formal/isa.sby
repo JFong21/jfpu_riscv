@@ -90,6 +90,8 @@ f_reg_i1d0 bmc reg abc i1d0
 f_reg_i1d1 bmc reg abc i1d1
 f_pc_i0d0 bmc pc i0d0
 f_pc_i1d1 bmc pc i1d1
+f_trap_i0d0 bmc ftrap abc i0d0
+f_trap_i1d1 bmc ftrap abc i1d1
 f_regtrap_i0d0 bmc reg regtrap abc i0d0
 f_regtrap_i1d1 bmc reg regtrap abc i1d1
 f_stall_reg_i1d1 bmc reg abc stall i1d1
@@ -109,6 +111,9 @@ cover: depth 16
 ctrap: mode cover
 ctrap: depth 16
 trap: depth 16
+# F trap tasks: depth 12 reaches an FS write or frm write followed by a trapping F
+# instruction in WB (c_fs_off/c_frm_bad in fcovertrap); ABC takes ~8 min there, hours at 16
+ftrap: depth 12
 stall: depth 12
 dbg: depth 14
 cdbg: mode cover
@@ -204,6 +209,8 @@ f_reg_i1d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D
 f_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0
 f_pc_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1
 f_pc_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1
+f_trap_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
+f_trap_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=1 -G CHK_REG=0 -G CHK_PC=0 -G TRAPS=1
 f_regtrap_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
 f_regtrap_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_TRAP=0 -G CHK_REG=1 -G CHK_PC=0 -G TRAPS=1
 f_stall_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G STALLS=1

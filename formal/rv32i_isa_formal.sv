@@ -716,11 +716,28 @@ module rv32i_isa_formal #(
     assign wb_mret   = wb_insn == 32'h30200073;
     assign wb_ecall  = wb_insn == 32'h00000073;
     assign wb_ebreak = wb_insn == 32'h00100073;
-    assign wb_legal  = legal(wb_insn) || legal_sys(wb_insn);
+    // F (F_EXT): mstatus.FS, frm and fflags are shadowed too, so the trap spec knows the two
+    // illegal cases F adds: every F instruction and every fflags/frm/fcsr access while FS is
+    // Off, and an instruction that rounds dynamically (rm 111) while frm holds 5-7
+    logic [1:0]  sh_fs;
+    logic [2:0]  sh_frm;
+    logic [4:0]  sh_ffl;
+    logic        wb_fcsr, wb_fdyn, wb_fill;
+    assign wb_fcsr = F_EXT && is_csr(wb_insn) && wb_csr inside {12'h001, 12'h002, 12'h003};
+    assign wb_fdyn = wb_insn[14:12] == 3'b111 &&
+                     (is_fma(wb_insn) || (is_opfp(wb_insn) &&
+                      wb_insn[31:25] inside {7'b0000000, 7'b0000100, 7'b0001000, 7'b0001100,
+                                             7'b0101100, 7'b1100000, 7'b1101000}));
+    assign wb_fill = F_EXT && ((is_f(wb_insn) && legal_f(wb_insn)) || wb_fcsr) &&
+                     (sh_fs == 2'b00 || (wb_fdyn && sh_frm > 3'd4));
+    assign wb_legal  = (legal(wb_insn) || legal_sys(wb_insn) || wb_fcsr) && !wb_fill;
     always @(*) begin
         shadowed = 1'b1;
         case (wb_csr)
-            12'h300: csr_old = {19'd0, 2'b11, 3'd0, sh_mpie, 3'd0, sh_mie_bit, 3'd0};
+            12'h300: csr_old = {sh_fs == 2'b11, 16'd0, sh_fs, 2'b11, 3'd0, sh_mpie, 3'd0, sh_mie_bit, 3'd0};
+            12'h001: begin csr_old = {27'd0, sh_ffl};         shadowed = F_EXT; end
+            12'h002: begin csr_old = {29'd0, sh_frm};         shadowed = F_EXT; end
+            12'h003: begin csr_old = {24'd0, sh_frm, sh_ffl}; shadowed = F_EXT; end
             12'h304: csr_old = {20'd0, sh_mie[2], 3'd0, sh_mie[1], 3'd0, sh_mie[0], 3'd0};
             12'h305: csr_old = sh_mtvec;
             12'h340: csr_old = sh_mscratch;
@@ -736,6 +753,26 @@ module rv32i_isa_formal #(
         endcase
     end
 
+    always @(posedge clk) begin
+        if (!rst_n) begin
+`ifdef RV32I_FORMAL_FS_INIT
+            sh_fs <= F_EXT ? 2'b01 : 2'b00;
+`else
+            sh_fs <= 2'b00;
+`endif
+            sh_frm <= 3'd0; sh_ffl <= 5'd0;
+        end else if (rvfi_valid) begin
+            sh_ffl <= sh_ffl | wb_fl;
+            if (wb_fd) sh_fs <= 2'b11;
+            if (wb_fcsr && csr_writes(wb_insn)) begin
+                sh_fs <= 2'b11;
+                if (wb_csr != 12'h002) sh_ffl <= csr_new[4:0];
+                if (wb_csr == 12'h002) sh_frm <= csr_new[2:0];
+                if (wb_csr == 12'h003) sh_frm <= csr_new[7:5];
+            end
+            if (F_EXT && wb_is_csr && csr_writes(wb_insn) && wb_csr == 12'h300) sh_fs <= csr_new[14:13];
+        end
+    end
     always @(posedge clk) begin
         if (!rst_n) begin
             sh_mie_bit <= 1'b0; sh_mpie <= 1'b0; sh_mie <= 3'd0;
@@ -836,7 +873,13 @@ module rv32i_isa_formal #(
             c_f_ires:   cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_a == 2'b01
                               && fp_int_rd(mem_insn));
             c_f_flags:  cover(rst_n && sh_ff == 5'h1f);
-            if (TRAPS) c_irq_fpu: cover(rst_n && dut.irq_take && dut.idf_q.Fpu);
+            if (TRAPS) begin
+                c_irq_fpu:  cover(rst_n && dut.irq_take && dut.idf_q.Fpu);
+                // the two illegal cases F adds (the f_trap tasks aren't vacuous): an F
+                // instruction while FS is Off, and dynamic rounding with frm 5-7 (FS on)
+                c_fs_off:   cover(wb_trap_v && !wb_irq && wb_fill && sh_fs == 2'b00 && is_f(wb_insn));
+                c_frm_bad:  cover(wb_trap_v && !wb_irq && wb_fill && sh_fs != 2'b00);
+            end
         end
         if (DEBUG) begin
             // a halt, then a retirement after the resume (the debug tasks aren't vacuous), and
