@@ -52,6 +52,10 @@ In order, with a small branch predictor.
   a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and
   the AMOs. Enough for a Unix-like kernel: the SoC boots xv6 on it. riscv-tests (including the
   `v` environment, user mode under paging) pass with `make sys-test`. See `docs/mmu.md`
+- several harts (`HARTS`, `HART_ID`): coherent write-through data caches with snoop
+  invalidation through `rv32i_coh`, a bus lock for `lr`/`sc` and the AMOs, fences, and a shared
+  CLINT (`rv32i_clint`) for per-hart timers and inter-processor interrupts. The SoC boots xv6 on
+  two harts. See `docs/smp.md`
 
 ## Using it
 
@@ -76,6 +80,7 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |
 | `A_EXT` | 0 | the A extension (`lr.w`, `sc.w`, AMOs), `docs/mmu.md` |
 | `ITLB_ENTRIES` / `DTLB_ENTRIES` | 8 / 8 | TLB entries with `MMU=1` |
+| `HARTS` / `HART_ID` | 1 / 0 | harts sharing memory, and which one this is (`mhartid`). `HARTS > 1` needs the data cache, `DC_WB = 0`, `TIMER_EN = 0`, and `rv32i_coh` + `rv32i_clint` outside, `docs/smp.md` |
 | `DC_WB` | 1 | data cache write-back + allocate (1) or write-through + no-allocate (0) |
 | `CACHE_BASE` / `CACHE_MASK` / `CACHE_ABITS` | `0x8000_0000` / `0xF800_0000` / 27 | the cached region, `(addr & CACHE_MASK) == CACHE_BASE` (the IO window wins), and the memory's address bits |
 

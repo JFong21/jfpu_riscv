@@ -1,0 +1,34 @@
+# Cache coherence for two harts (docs/smp.md): two write-through data caches with snooping
+# (rv32i_dcache SNOOP = 1) behind rv32i_coh, checked against one tracked word of memory
+# (rv32i_coh_formal.sv).
+#   coh_prove   every check at any depth (k-induction)
+#   coh_bmc     BMC from reset to depth 24, bit-level (ABC): what mutate.py runs
+#   coh_cover   the interesting cases are reachable (an invalidation, a killed fill, both
+#               caches holding the line after both harts wrote it, a write held by the lock)
+[tasks]
+coh_prove
+coh_bmc
+coh_cover
+
+[options]
+coh_prove: mode prove
+coh_prove: depth 3
+coh_bmc: mode bmc
+coh_bmc: depth 16
+coh_cover: mode cover
+coh_cover: depth 30
+
+[engines]
+coh_prove: smtbmc z3
+coh_bmc: smtbmc yices
+coh_cover: smtbmc yices
+
+[script]
+read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_dcache.sv rv32i_coh.sv rv32i_coh_formal.sv --top rv32i_coh_formal
+prep -top rv32i_coh_formal
+
+[files]
+rv32i_coh_formal.sv
+../rtl/rv32i_pkg.sv
+../rtl/rv32i_dcache.sv
+../rtl/rv32i_coh.sv

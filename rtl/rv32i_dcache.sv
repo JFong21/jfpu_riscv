@@ -34,11 +34,21 @@
 // MEM, and this waits until the access in WB, if any, has finished (S_DONE is finished too: the
 // pipeline stays held by the fence.i, so waiting there for it to move would deadlock; found by
 // the random tests).
+//
+// Snooping (SNOOP, rv32i_core HARTS > 1, docs/smp.md): the caches of several harts are kept
+// coherent by write-through plus invalidation. rv32i_coh tells every other hart's cache about each
+// write it takes for memory (snp_v, snp_line: the line address), one cycle later. If this cache
+// holds that line it drops it (a second, snoop-only read of the tag RAM). A line being filled
+// while such a write goes by may hold data from before the write, so it is filled, the access
+// that missed uses it, but it is not marked valid (fkill). wt_idle says no store of this hart is
+// on its way to memory (none waiting in WB, the write buffer empty): fences and atomics wait for
+// it. With SNOOP = 0 none of this is built.
 
 module rv32i_dcache import rv32i_pkg::*; #(
     parameter int SETS = 64,            // lines, a power of two, at least 2
     parameter bit WB   = 1'b1,          // 1 write-back + allocate, 0 write-through + no-allocate
-    parameter int ABITS = 27            // address bits that name the memory (rv32i_icache)
+    parameter int ABITS = 27,           // address bits that name the memory (rv32i_icache)
+    parameter bit SNOOP = 1'b0          // invalidate lines other harts write (needs WB = 0)
 )(
     input  logic          clk,
     input  logic          rst_n,
@@ -58,6 +68,11 @@ module rv32i_dcache import rv32i_pkg::*; #(
 
     input  logic          sync_req,
     output logic          sync_done,
+
+    // snooping (SNOOP): another hart wrote this line; this hart has no store on its way
+    input  logic          snp_v,
+    input  logic [27:0]   snp_line,
+    output logic          wt_idle,
 
     // memory port
     output logic          c_valid,
@@ -143,6 +158,29 @@ module rv32i_dcache import rv32i_pkg::*; #(
     logic [15:0]  wbuf_be;
     assign push = !WB && wb_v && wb_we && !pushed_q && !wbuf_v;
 
+    // ---- snooping (SNOOP, see the header)
+    logic [IDX-1:0]  s_idx;
+    logic [TAGW-1:0] s_tag;
+    logic            snp_hit, snp_fill, fkill;
+    assign s_idx    = snp_line[IDX-1:0];
+    assign s_tag    = snp_line[ABITS-5:IDX];
+    assign snp_hit  = SNOOP && snp_v && valid[s_idx] && tag_ram[s_idx] == s_tag;
+    // the line a fill is fetching was written by another hart while the fill ran
+    assign snp_fill = SNOOP && snp_v && snp_line[ABITS-5:0] == wb_addr[ABITS-1:4] &&
+                      (st == S_RD || st == S_RWAIT || st == S_FILL);
+    generate
+        if (SNOOP) begin : g_fkill
+            logic fk_q;
+            always_ff @(posedge clk or negedge rst_n)
+                if (!rst_n)              fk_q <= 1'b0;
+                else if (st == S_IDLE)   fk_q <= 1'b0;
+                else if (snp_fill)       fk_q <= 1'b1;
+            assign fkill = fk_q;
+        end else begin : g_no_fkill
+            assign fkill = 1'b0;
+        end
+    endgenerate
+
     // ---- the fill/clean engine
     logic [2:0]   k;                    // word counter: reads go out at 0..3, land at 1..4
     logic [IDX-1:0] c_idx;              // the set being cleaned
@@ -212,6 +250,9 @@ module rv32i_dcache import rv32i_pkg::*; #(
             else if (wbuf_v && c_ready)              wbuf_v <= 1'b0;
 
             if (WB && st_hit_wr) dirty[w_idx] <= 1'b1;
+            // another hart wrote a line held here: drop it (a fill ending this same cycle is
+            // decided below, after this, with snp_fill)
+            if (SNOOP && snp_hit) valid[s_idx] <= 1'b0;
 
             case (st)
                 S_IDLE: begin
@@ -236,7 +277,7 @@ module rv32i_dcache import rv32i_pkg::*; #(
                 S_FILL: begin
                     k <= k + 3'd1;
                     if (k == 3'd3) begin
-                        valid[w_idx] <= 1'b1;
+                        valid[w_idx] <= !(SNOOP && (fkill || snp_fill));
                         dirty[w_idx] <= WB && wb_we;
                         st <= S_DONE;
                     end
@@ -284,6 +325,7 @@ module rv32i_dcache import rv32i_pkg::*; #(
     end
 
     assign sync_done = st == S_SDONE && !wbuf_v;
+    assign wt_idle   = !wbuf_v && !(wb_v && wb_we && !pushed_q);
 
     // ---- memory port: the write buffer first, then the engine
     always_comb begin

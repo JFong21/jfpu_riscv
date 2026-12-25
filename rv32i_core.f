@@ -29,4 +29,6 @@ rtl/rv32i_dbus.sv
 rtl/rv32i_timer.sv
 rtl/rv32i_dtm.sv
 rtl/rv32i_dm.sv
+rtl/rv32i_coh.sv
+rtl/rv32i_clint.sv
 rtl/rv32i_core.sv

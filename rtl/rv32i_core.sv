@@ -48,6 +48,15 @@
 // leaves free, so it sees the data cache. A_EXT adds lr/sc/amo (word forms); an lr, sc or amo
 // to the IO window is an access fault. With MMU = A_EXT = 0 the core is the one it was before.
 
+// several harts (HARTS > 1, docs/smp.md): this core is hart HART_ID of HARTS, sharing memory with
+// the others through rv32i_coh. Its data cache is write-through (DC_WB = 0), and rv32i_coh tells
+// it about every line another hart writes (snp_valid_i, snp_line_i), which both caches and the lr
+// reservation drop. An amo or sc holds the bus lock (lk_req_o/lk_gnt_i) from before it checks the
+// reservation until its store has been taken for memory, so nothing another hart writes can come
+// in between. The timer is shared too: rv32i_clint, outside, drives irq_timer_i, irq_soft_i and
+// mtime_i (TIMER_EN must be 0), so one hart's msip write interrupts another. With HARTS = 1 the
+// new ports are ignored and the core is the one it was before.
+
 module rv32i_core import rv32i_pkg::*; #(
     parameter              IMEM_HEXFILE = "tests/hand_asm/program1.hex",
     parameter              DMEM_HEXFILE = "",
@@ -74,7 +83,9 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter bit          MMU          = 1'b0,           // S and U modes, Sv32 (docs/mmu.md)
     parameter bit          A_EXT        = 1'b0,           // A extension: lr/sc/amo (word forms)
     parameter int          ITLB_ENTRIES = 8,              // instruction TLB, fully associative
-    parameter int          DTLB_ENTRIES = 8               // data TLB
+    parameter int          DTLB_ENTRIES = 8,              // data TLB
+    parameter int          HART_ID      = 0,              // mhartid
+    parameter int          HARTS        = 1               // > 1: coherent caches, bus lock, outside CLINT
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -111,10 +122,20 @@ module rv32i_core import rv32i_pkg::*; #(
     input  logic         m_rvalid,
     input  logic [127:0] m_rdata,
     // one pulse per event: {dcache write-back, dcache miss, dcache access, icache miss, icache access}
-    output logic [4:0]   cache_ev
+    output logic [4:0]   cache_ev,
+
+    // several harts (HARTS > 1, docs/smp.md). Tie the inputs low when HARTS = 1
+    input  logic         irq_timer_i,   // from rv32i_clint: this hart's timer, software interrupt
+    input  logic         irq_soft_i,
+    input  logic [63:0]  mtime_i,
+    output logic         lk_req_o,      // rv32i_coh: the bus lock
+    input  logic         lk_gnt_i,
+    input  logic         snp_valid_i,   // rv32i_coh: another hart wrote this line (byte address >> 4)
+    input  logic [27:0]  snp_line_i
 );
 
     localparam bit CACHED = ICACHE_SETS > 0 || DCACHE_SETS > 0;
+    localparam bit COH    = HARTS > 1;
 
     initial begin
         if (ICACHE_SETS > 0 && !IMEM_SYNC) $fatal(1, "rv32i_core: the instruction cache needs IMEM_SYNC = 1");
@@ -129,6 +150,9 @@ module rv32i_core import rv32i_pkg::*; #(
         // inside the 4 KiB page offset (16-byte lines: at most 256 of them)
         if (MMU && (ICACHE_SETS == 0 || ICACHE_SETS > 256))
             $fatal(1, "rv32i_core: MMU needs the caches, with ICACHE_SETS <= 256");
+        // several harts share memory through the caches: write-through, snooped (docs/smp.md)
+        if (COH && (DCACHE_SETS == 0 || DC_WB || TIMER_EN))
+            $fatal(1, "rv32i_core: HARTS > 1 needs the caches, DC_WB = 0 and TIMER_EN = 0 (rv32i_clint)");
     end
 
     logic  [31:0]   imem_addr;
@@ -184,6 +208,7 @@ module rv32i_core import rv32i_pkg::*; #(
     logic [31:0] w_addr;
 
     logic         ram_re, ram_we;
+    logic         dp_lk_req, dp_lk_st, snp_v, wt_idle;
     logic  [31:0] ram_rdata;
 
     logic         tmr_sel, irq_timer, irq_soft;
@@ -205,6 +230,12 @@ module rv32i_core import rv32i_pkg::*; #(
                 .irq_timer (irq_timer ),
                 .irq_soft  (irq_soft  )
             );
+        end else if (COH) begin : g_clint
+            // the shared timer outside (rv32i_clint), reached over Wishbone like any device
+            assign tmr_rdata = '0;
+            assign mtime     = mtime_i;
+            assign irq_timer = irq_timer_i;
+            assign irq_soft  = irq_soft_i;
         end else begin : g_no_timer
             assign tmr_rdata = '0;
             assign mtime     = '0;
@@ -368,7 +399,7 @@ module rv32i_core import rv32i_pkg::*; #(
                  .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE),
                  .DCACHE_SETS(DCACHE_SETS), .DC_WB(DC_WB),
                  .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
-                 .CACHE_ABITS(CACHE_ABITS)) u_dbus (
+                 .CACHE_ABITS(CACHE_ABITS), .SNOOP(COH)) u_dbus (
         .clk        (clk       ),
         .rst_n      (rst_n     ),
         .addr       (dmem_addr ),
@@ -406,7 +437,10 @@ module rv32i_core import rv32i_pkg::*; #(
         .dc_wbe     (dc_wbe    ),
         .dc_rvalid  (dc_rvalid ),
         .dc_rdata   (m_rdata   ),
-        .dc_ev      (cache_ev[4:2])
+        .dc_ev      (cache_ev[4:2]),
+        .snp_v      (snp_v      ),
+        .snp_line   (snp_line_i ),
+        .wt_idle    (wt_idle    )
     );
 
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
@@ -414,7 +448,8 @@ module rv32i_core import rv32i_pkg::*; #(
                      .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED), .MMU(MMU), .A_EXT(A_EXT),
                      .ITLB_ENTRIES(ITLB_ENTRIES), .DTLB_ENTRIES(DTLB_ENTRIES),
                      .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
-                     .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK)) dp (
+                     .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
+                     .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),
@@ -452,8 +487,22 @@ module rv32i_core import rv32i_pkg::*; #(
         .w_addr         (w_addr      ),
         .w_ack          (w_ack       ),
         .w_slot         (w_slot      ),
-        .w_rdata        (dmem_rdata  )
+        .w_rdata        (dmem_rdata  ),
+        .lk_req         (dp_lk_req   ),
+        .lk_gnt         (lk_gnt_i    ),
+        .lk_st          (dp_lk_st    ),
+        .lk_wdone       (dc_valid && dc_we && dc_ready),
+        .snp_v          (snp_v       ),
+        .snp_line       (snp_line_i  ),
+        .wt_idle        (wt_idle     )
     );
+
+    // ---- several harts (docs/smp.md): the datapath keeps the lock after the locked amo's or
+    // sc's store has gone down the pipe until the data cache's write of it is taken for memory.
+    // The write buffer was empty when the lock was taken and nothing stores in between, so that
+    // is the first write the data cache sends after it
+    assign lk_req_o = COH && dp_lk_req;
+    assign snp_v    = COH && snp_valid_i;
 
     // ---- caches (docs/caches.md)
     // instruction fetch: the cache answers for the cached region, the instruction memory for
@@ -470,7 +519,7 @@ module rv32i_core import rv32i_pkg::*; #(
             logic ic_sel;
             assign ic_sel = ic_sel_q || if_xl;
 
-            rv32i_icache #(.SETS(ICACHE_SETS), .ABITS(CACHE_ABITS)) u_icache (
+            rv32i_icache #(.SETS(ICACHE_SETS), .ABITS(CACHE_ABITS), .SNOOP(COH)) u_icache (
                 .clk       (clk         ),
                 .rst_n     (rst_n       ),
                 .addr      (imem_addr   ),
@@ -483,6 +532,8 @@ module rv32i_core import rv32i_pkg::*; #(
                 .busy      (            ),
                 .inv_req   (ic_inv_req  ),
                 .inv_done  (ic_inv_done ),
+                .snp_v     (snp_v       ),
+                .snp_line  (snp_line_i  ),
                 .m_valid   (ic_valid    ),
                 .m_ready   (ic_ready    ),
                 .m_addr    (ic_addr     ),

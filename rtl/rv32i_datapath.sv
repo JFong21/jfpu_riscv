@@ -63,6 +63,18 @@
 // it is dropped and fetched again; it never goes in the branch predictor. Fence marks it in
 // EX/MEM, where rv32i_core holds the pipeline (mem_stall) while it cleans the data cache and
 // invalidates the instruction cache, before the jump's target is fetched
+//
+// several harts (COH, rv32i_core HARTS > 1, docs/smp.md): the data caches are write-through and
+// rv32i_coh invalidates lines other harts write, so plain loads and stores need nothing more.
+// An amo or sc first takes the bus lock (lk_req/lk_gnt: while one hart holds it no other hart's
+// write reaches memory), and waits in X_LOOK until it has held it two cycles (so every write
+// taken before the lock has been snooped) and none of its own stores is still on the way
+// (wt_idle, and none in MEM). Only then does X_LOOK check the reservation, and an amo read and
+// write, or an sc's store, happen with nobody else writing; the lock is let go once that store is
+// taken for memory (rv32i_core, lk_st) or the instruction leaves EX without storing. lr waits for
+// its own stores the same way, without the lock. fence waits in EX for its stores too (a
+// load hit could otherwise pass a store still in the write buffer). A write by another hart to
+// the reserved line (snp_v, snp_line) drops the reservation.
 
 module rv32i_datapath import rv32i_pkg::*; #(
     parameter IMEM_SYNC = 0,
@@ -82,7 +94,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     parameter logic [31:0] IO_BASE    = 32'h1000_0000,
     parameter logic [31:0] IO_MASK    = 32'hF000_0000,
     parameter logic [31:0] CACHE_BASE = 32'h8000_0000,
-    parameter logic [31:0] CACHE_MASK = 32'hF800_0000
+    parameter logic [31:0] CACHE_MASK = 32'hF800_0000,
+    parameter int HART_ID   = 0,    // mhartid
+    parameter bit COH       = 1'b0, // several harts: bus lock for atomics, snooped reservation
+    parameter int SNP_ABITS = 27    // COH: address bits of a snooped line (rv32i_core CACHE_ABITS)
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -137,7 +152,16 @@ module rv32i_datapath import rv32i_pkg::*; #(
     output logic [31:0]  w_addr,
     output logic         w_slot,        // the EX/MEM register takes no access or fence.i next cycle
     input  logic         w_ack,
-    input  logic [31:0]  w_rdata
+    input  logic [31:0]  w_rdata,
+
+    // several harts (COH): the bus lock, the snooped writes, this hart's stores all gone
+    output logic         lk_req,
+    input  logic         lk_gnt,
+    output logic         lk_st,         // pulse: the locked amo's or sc's store goes to MEM
+    input  logic         lk_wdone,      // the data cache's write is taken for memory
+    input  logic         snp_v,
+    input  logic [27:0]  snp_line,
+    input  logic         wt_idle
 );
 
     if_id_t  if_id_d,  if_id_q;
@@ -726,6 +750,55 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign x_rmw  = id_ex_q.Amo &&  id_ex_q.MemRead &&  id_ex_q.MemWrite;
     assign x_sc   = id_ex_q.Amo && !id_ex_q.MemRead;
     assign x_lr   = id_ex_q.Amo && !id_ex_q.MemWrite;
+
+    // several harts (COH, see the header): an amo or sc holds in X_LOOK (its address and rs2
+    // already latched, so its operands no longer matter) until it has had the bus
+    // lock for two cycles and this hart's stores are all gone; an lr only for the stores
+    // The lock, from this hart's side (lk_s):
+    //   L_IDLE  not asking. An amo or sc in EX asks from the next cycle on
+    //   L_REQ   asking; X_LOOK goes on once lk_gnt has been seen two cycles in a row (and the
+    //           stores are gone). Back to idle if the instruction is dropped first
+    //   L_HOLD  it went on with the lock: until its store goes down the pipe (lk_st), or it
+    //           leaves EX without one (an sc that fails, an exception, a store to the on-chip
+    //           memory)
+    //   L_PEND  its store is on its way: until the data cache's write of it is taken (lk_wdone)
+    // and then always one cycle idle: the lock goes back to rv32i_coh after every atomic, so a
+    // hart spinning on amoswap can't keep it, and a new grant is seen fresh
+    typedef enum logic [1:0] {L_IDLE, L_REQ, L_HOLD, L_PEND} lk_t;
+    lk_t  lk_s;
+    logic x_hold, dr_ok, lk_gnt_q, x_atom;
+    assign x_atom = xmem && (x_rmw || x_sc);
+    generate
+        if (COH) begin : g_lk
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    lk_gnt_q <= 1'b0;
+                    lk_s     <= L_IDLE;
+                end else begin
+                    lk_gnt_q <= lk_gnt;
+                    case (lk_s)
+                        L_IDLE: if (x_atom) lk_s <= L_REQ;
+                        L_REQ:  if (x_adv || !x_atom)                        lk_s <= L_IDLE;
+                                else if (xs == X_LOOK && !x_hold && !mem_stall) lk_s <= L_HOLD;
+                        L_HOLD: if (lk_st)                                   lk_s <= L_PEND;
+                                else if (x_adv || !x_atom)                   lk_s <= L_IDLE;
+                        L_PEND: if (lk_wdone)                                lk_s <= L_IDLE;
+                        default: lk_s <= L_IDLE;
+                    endcase
+                end
+            end
+            assign dr_ok  = wt_idle && !ex_mem_q.MemWrite;
+            assign x_hold = ((x_rmw || x_sc) && !(lk_s == L_REQ && lk_gnt && lk_gnt_q && dr_ok)) ||
+                            (x_lr && !dr_ok);
+            assign lk_req = lk_s != L_IDLE;
+        end else begin : g_no_lk
+            assign lk_s     = L_IDLE;
+            assign lk_gnt_q = 1'b0;
+            assign dr_ok    = 1'b1;
+            assign x_hold   = 1'b0;
+            assign lk_req   = 1'b0;
+        end
+    endgenerate
     // a replay (bp_rp) is killed before it does anything: it never starts. xm_q is
     // (MemRead || MemWrite) && (xl_d || Amo) for the instruction in ID/EX, worked out in ID and
     // loaded, held and flushed with ID/EX (its MemRead/MemWrite clear on a flush), so EX's busy
@@ -792,7 +865,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         end else if (!mem_stall) begin
             case (xs)
                 X_ADDR:  if (!load_use) xs <= X_LOOK;
-                X_LOOK:  begin xs <= X_CHK; xb_q <= vd_busy_n; end
+                X_LOOK:  if (!x_hold) begin xs <= X_CHK; xb_q <= vd_busy_n; end
                 X_CHK:   if (vd_miss)          xs <= X_WALK;
                          else if (x_goon)      xs <= X_MOP;
                 X_MOP:   begin xs <= x_rmw ? X_AMEM : X_FIN; xb_q <= x_rmw; end
@@ -808,7 +881,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             va_q <= alu_result;
             sd_q <= op_b;
         end
-        if (xmem && xs == X_LOOK && !mem_stall) begin
+        if (xmem && xs == X_LOOK && !x_hold && !mem_stall) begin
             xk_hit_q <= !xl_d || d_hit;
             xk_pf_q  <= xl_d && d_pf;
             xk_pa_q  <= xl_d ? d_pa : va_q;
@@ -842,7 +915,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     end
     assign vd_busy_n = (n_miss && !x_mis) || (!n_exc && !n_miss && (x_rmw || (x_sc && n_sc)));
     always_ff @(posedge clk) begin
-        if (xmem && ((xs == X_LOOK && !mem_stall) || (xs == X_WALK && d_done && d_flt != 2'd0))) begin
+        if (xmem && ((xs == X_LOOK && !x_hold && !mem_stall) || (xs == X_WALK && d_done && d_flt != 2'd0))) begin
             vd_miss <= n_miss && !x_mis;
             vd_exc  <= n_exc;
             vd_goon <= !n_exc && !n_miss && (x_rmw || (x_sc && n_sc));
@@ -1050,7 +1123,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
                       redirect_taken  ? (id_ex_q.bp_ctr == 2'b11 ? 2'b11 : id_ex_q.bp_ctr + 2'b01) :
                                         (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
-    rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG), .MMU(MMU), .A_EXT(A_EXT)) u_csr (
+    rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG), .MMU(MMU), .A_EXT(A_EXT),
+                .HART_ID(HART_ID)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
         .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp),
@@ -1154,7 +1228,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign nnu_result = '0;
         end
     endgenerate
-    assign ex_busy = mdu_busy || nnu_busy || xm_busy;
+    // COH: fence waits in EX until this hart's stores have gone to memory
+    logic fn_busy;
+    assign fn_busy = COH && ex_v && id_ex_q.instr[6:0] == OP_FENCE && id_ex_q.funct3 == 3'b000 &&
+                     !dr_ok;
+    assign ex_busy = mdu_busy || nnu_busy || xm_busy || fn_busy;
+    // (only a store to the cached region goes through the data cache: one to the on-chip memory
+    // lets the lock go as it retires)
+    assign lk_st   = COH && retire && xmem && xs == X_FIN &&
+                     (xk_pa_q & CACHE_MASK) == CACHE_BASE && (xk_pa_q & IO_MASK) != IO_BASE;
 
     // ---- MMU (rv32i_mmu): the TLBs and the walker. sfence.vma and satp writes empty the TLBs
     // as they retire; a trap forgets a remembered fetch fault. The lr reservation goes with any
@@ -1221,6 +1303,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)                                 res_v <= 1'b0;
         else if (trap || mret_take || sret_take)    res_v <= 1'b0;
+        // COH: another hart wrote the reserved line (this wins over an lr retiring now: its load
+        // is still to come, and a write to a line it then hits was already snooped)
+        else if (COH && snp_v && snp_line[SNP_ABITS-5:0] == res_a[SNP_ABITS-3:2]) res_v <= 1'b0;
         else if (retire && xmem && x_lr)            res_v <= 1'b1;
         else if (retire && xmem && x_sc)            res_v <= 1'b0;
     end

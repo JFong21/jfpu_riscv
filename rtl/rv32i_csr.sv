@@ -19,7 +19,7 @@
 //   mtvec     BASE (31:2), MODE bit 0: 0 direct, 1 vectored (interrupts go to BASE + 4*cause)
 //   mscratch, mepc (bits 1:0 read 0), mcause (bit 31 + a 4-bit code), mtval
 //   mcycle/minstret (+h), and the read-only cycle/time/instret (+h) user shadows
-//   mvendorid, marchid, mimpid, mhartid, mconfigptr, mstatush read 0
+//   mvendorid, marchid, mimpid, mconfigptr, mstatush read 0; mhartid reads HART_ID
 //
 // MMU adds S and U modes and Sv32 (docs/mmu.md). The privilege level (priv) is a flop here;
 // a trap goes to M unless it comes from below M and medeleg/mideleg hand it to S. Added:
@@ -55,7 +55,8 @@ module rv32i_csr import rv32i_pkg::*; #(
     parameter bit NN_EXT = 1'b1,
     parameter bit DEBUG = 1'b0,
     parameter bit MMU = 1'b0,
-    parameter bit A_EXT = 1'b0
+    parameter bit A_EXT = 1'b0,
+    parameter int HART_ID = 0       // mhartid (rv32i_core HARTS > 1)
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -254,6 +255,7 @@ module rv32i_csr import rv32i_pkg::*; #(
             CSR_MINSTRETH, CSR_INSTRETH: csr_rdata = minstret[63:32];
             CSR_TIME:      csr_rdata = mtime[31:0];
             CSR_TIMEH:     csr_rdata = mtime[63:32];
+            CSR_MHARTID:   csr_rdata = 32'(HART_ID);
             default:       csr_rdata = MMU ? mmu_rdata(csr_addr) : 32'd0;  // the read-zero ones
         endcase
     end
@@ -558,6 +560,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_MINSTRETH, CSR_INSTRETH: dbg_csr_rdata = minstret[63:32];
                     CSR_TIME:      dbg_csr_rdata = mtime[31:0];
                     CSR_TIMEH:     dbg_csr_rdata = mtime[63:32];
+                    CSR_MHARTID:   dbg_csr_rdata = 32'(HART_ID);
                     CSR_DCSR:      dbg_csr_rdata = {4'd4, 12'd0, ebreakm_r, 6'd0, cause_r, 3'd0,
                                                     step_r, prv_r};
                     CSR_DPC:       dbg_csr_rdata = {dpc_r, 2'b00};
