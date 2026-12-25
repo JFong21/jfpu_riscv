@@ -31,10 +31,17 @@
 // the time of its fill or invalid. Stores never come here: code that changes code (a loader,
 // GDB's software breakpoints) needs fence.i, which rv32i_core turns into a data cache clean
 // followed by this invalidate.
+//
+// Snooping (SNOOP, rv32i_core HARTS > 1, docs/smp.md): a write another hart sends to memory
+// (snp_v, snp_line from rv32i_coh) drops the line here too if it is held, so code one hart writes
+// (exec, a loader) is never fetched stale by another; the writing hart itself still needs fence.i.
+// A fill running while such a write goes by is finished but not marked valid (fkill): its data
+// may be from before the write.
 
 module rv32i_icache #(
     parameter int SETS  = 64,           // lines, a power of two, at least 2
-    parameter int ABITS = 27            // address bits that name the memory: the tag is the rest
+    parameter int ABITS = 27,           // address bits that name the memory: the tag is the rest
+    parameter bit SNOOP = 1'b0          // drop lines other harts write
 )(
     input  logic          clk,
     input  logic          rst_n,
@@ -56,6 +63,9 @@ module rv32i_icache #(
 
     input  logic          inv_req,
     output logic          inv_done,
+
+    input  logic          snp_v,        // SNOOP: another hart wrote this line
+    input  logic [27:0]   snp_line,
 
     // memory port: 128-bit line reads (rv32i_core arbitrates it with the data cache)
     output logic          m_valid,
@@ -95,6 +105,26 @@ module rv32i_icache #(
     typedef enum logic [2:0] {S_IDLE, S_REQ, S_WAIT, S_FILL, S_COOL} st_t;
     st_t            st;
     logic [ABITS-5:0] f_line;
+
+    // ---- snooping (SNOOP, see the header)
+    logic [IDX-1:0]  s_idx;
+    logic            snp_hit, snp_fill, fkill;
+    assign s_idx    = snp_line[IDX-1:0];
+    assign snp_hit  = SNOOP && snp_v && valid[s_idx] && tag_ram[s_idx] == snp_line[ABITS-5:IDX];
+    assign snp_fill = SNOOP && snp_v && snp_line[ABITS-5:0] == f_line &&
+                      (st == S_REQ || st == S_WAIT || st == S_FILL);
+    generate
+        if (SNOOP) begin : g_fkill
+            logic fk_q;
+            always_ff @(posedge clk or negedge rst_n)
+                if (!rst_n)                          fk_q <= 1'b0;
+                else if (st == S_IDLE || st == S_COOL) fk_q <= 1'b0;
+                else if (snp_fill)                   fk_q <= 1'b1;
+            assign fkill = fk_q;
+        end else begin : g_no_fkill
+            assign fkill = 1'b0;
+        end
+    endgenerate
     logic [127:0]   lbuf;
     logic [1:0]     k;
     logic           wr_en;
@@ -124,6 +154,9 @@ module rv32i_icache #(
             k     <= 2'd0;
             valid <= '0;
         end else begin
+            // a line another hart wrote goes (the cases below come after, and win: an
+            // invalidate clears it anyway, and a fill of this very line checks snp_fill)
+            if (SNOOP && snp_hit) valid[s_idx] <= 1'b0;
             case (st)
                 S_IDLE, S_COOL: begin
                     st <= S_IDLE;
@@ -140,7 +173,7 @@ module rv32i_icache #(
                 S_FILL: begin
                     k <= k + 2'd1;
                     if (k == 2'd3) begin
-                        valid[f_line[IDX-1:0]] <= 1'b1;
+                        valid[f_line[IDX-1:0]] <= !(SNOOP && (fkill || snp_fill));
                         st <= S_COOL;
                     end
                 end

@@ -261,6 +261,16 @@ MUTANTS = {
     "mmu_ifault_kind": ("rv32i_mmu.sv", "ifault_af  <= f == 2'd2;", "ifault_af  <= f == 2'd1;", "mmu_bmc"),
     "mmu_done_for_fetch": ("rv32i_mmu.sv", "assign d_done = ws == W_COOL && is_d;", "assign d_done = ws == W_COOL;", "mmu_bmc"),
     "mmu_fetch_first": ("rv32i_mmu.sv", "                    is_d <= d_req;", "                    is_d <= d_req && !i_req;", "mmu_bmc"),
+    # coherence for several harts (rv32i_dcache SNOOP, rv32i_coh), against coh.sby's coh_bmc
+    "coh_no_inval": ("rv32i_dcache.sv", "if (SNOOP && snp_hit) valid[s_idx] <= 1'b0;", "if (1'b0) valid[s_idx] <= 1'b0;", "coh_bmc"),
+    "coh_no_fkill": ("rv32i_dcache.sv", "valid[w_idx] <= !(SNOOP && (fkill || snp_fill));", "valid[w_idx] <= 1'b1;", "coh_bmc"),
+    "coh_fkill_late": ("rv32i_dcache.sv", "valid[w_idx] <= !(SNOOP && (fkill || snp_fill));", "valid[w_idx] <= !(SNOOP && fkill);", "coh_bmc"),
+    "coh_fill_rwait": ("rv32i_dcache.sv", "(st == S_RD || st == S_RWAIT || st == S_FILL);", "(st == S_RD || st == S_FILL);", "coh_bmc"),
+    "coh_rd_no_drain": ("rv32i_dcache.sv", "S_RD:  if (c_ready && !wbuf_v) st <= S_RWAIT;", "S_RD:  if (c_ready) st <= S_RWAIT;", "coh_bmc"),
+    "coh_snoop_self": ("rv32i_coh.sv", "snp_valid[h] <= take && m_we && pick != HW'(h);", "snp_valid[h] <= take && m_we && pick == HW'(h);", "coh_bmc"),
+    "coh_snoop_line": ("rv32i_coh.sv", "if (take && m_we) snp_line[h] <= m_addr;", "if (take && m_we) snp_line[h] <= c_addr[h];", "coh_bmc"),
+    "coh_no_lock": ("rv32i_coh.sv", "(c_we[h] ? (!lk_v || lk_own == HW'(h)) : !rq_full)", "(c_we[h] ? 1'b1 : !rq_full)", "coh_bmc"),
+    "coh_route": ("rv32i_coh.sv", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_rd] == HW'(h);", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_wr] == HW'(h);", "coh_bmc"),
 }
 
 
@@ -269,13 +279,14 @@ def run(name):
     tmp = tempfile.mkdtemp(prefix=f"mut_{name}_")
     shutil.copytree(os.path.join(ROOT, "rtl"), os.path.join(tmp, "rtl"))
     os.mkdir(os.path.join(tmp, "formal"))
-    for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv"):
+    for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
+              "coh.sby", "rv32i_coh_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    sby = "mmu.sby" if task.startswith("mmu_") else "isa.sby"
+    sby = "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else "isa.sby"
     r = subprocess.run(["sby", "-f", sby, task], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)

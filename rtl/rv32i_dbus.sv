@@ -36,7 +36,8 @@ module rv32i_dbus import rv32i_pkg::*; #(
     parameter bit          DC_WB      = 1'b1,
     parameter logic [31:0] CACHE_BASE = 32'h8000_0000,
     parameter logic [31:0] CACHE_MASK = 32'hF800_0000,
-    parameter int          CACHE_ABITS = 27
+    parameter int          CACHE_ABITS = 27,
+    parameter bit          SNOOP      = 1'b0        // several harts: rv32i_dcache snooping
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -90,7 +91,11 @@ module rv32i_dbus import rv32i_pkg::*; #(
     output logic [15:0] dc_wbe,
     input  logic        dc_rvalid,
     input  logic [127:0] dc_rdata,
-    output logic [2:0]  dc_ev           // performance events: {write-back, miss, access}
+    output logic [2:0]  dc_ev,          // performance events: {write-back, miss, access}
+    // several harts (SNOOP): another hart's write, and none of this hart's stores on the way
+    input  logic        snp_v,
+    input  logic [27:0] snp_line,
+    output logic        wt_idle
 );
 
     logic is_io, is_tmr, io_req, is_c, c_req;
@@ -187,7 +192,8 @@ module rv32i_dbus import rv32i_pkg::*; #(
 
     generate
         if (DCACHE_SETS > 0) begin : g_dcache
-            rv32i_dcache #(.SETS(DCACHE_SETS), .WB(DC_WB), .ABITS(CACHE_ABITS)) u_dcache (
+            rv32i_dcache #(.SETS(DCACHE_SETS), .WB(DC_WB), .ABITS(CACHE_ABITS),
+                           .SNOOP(SNOOP)) u_dcache (
                 .clk       (clk),
                 .rst_n     (rst_n),
                 .m_req     (c_req),
@@ -201,6 +207,9 @@ module rv32i_dbus import rv32i_pkg::*; #(
                 .wait_o    (dc_wait),
                 .sync_req  (dc_sync_req),
                 .sync_done (dc_sync_done),
+                .snp_v     (snp_v),
+                .snp_line  (snp_line),
+                .wt_idle   (wt_idle),
                 .c_valid   (dc_valid),
                 .c_ready   (dc_ready),
                 .c_we      (dc_we),
@@ -223,6 +232,7 @@ module rv32i_dbus import rv32i_pkg::*; #(
             assign dc_wdata     = '0;
             assign dc_wbe       = '0;
             assign dc_ev        = '0;
+            assign wt_idle      = 1'b1;
         end
     endgenerate
 

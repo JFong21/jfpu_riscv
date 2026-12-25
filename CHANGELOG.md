@@ -5,6 +5,16 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- several harts (docs/smp.md): **new parameters `HARTS`, `HART_ID`** (default 1 / 0: the core as
+  before, proven by `formal/equiv.sh`) and **new ports** `irq_timer_i`, `irq_soft_i`, `mtime_i`,
+  `lk_req_o`, `lk_gnt_i`, `snp_valid_i`, `snp_line_i` (tie the inputs to 0 with `HARTS = 1`). New
+  blocks `rv32i_coh` (coherent interconnect: round-robin, in-order reads, snoop broadcast, bus
+  lock) and `rv32i_clint` (multi-hart CLINT). Data and instruction caches take snoops (`SNOOP`)
+  with a fill kill; amo/sc hold the bus lock; `fence` and `lr` wait for the write buffer;
+  snoops clear the reservation; `mhartid` reads `HART_ID`. `formal/coh.sby` proves the data
+  caches coherent (k-induction) and `mutate.py` gains 9 `coh_*` mutants. `formal/equiv.sh` ties
+  off ports the older commit lacks. Not checked in Vivado
+
 - supervisor mode, Sv32 virtual memory and the A extension (docs/mmu.md): **new parameters
   `MMU`, `A_EXT`** (default 0: the core as before) and `ITLB_ENTRIES`/`DTLB_ENTRIES` (8). S and
   U modes, `medeleg`/`mideleg`, the S CSRs, `satp`, `sret`, `sfence.vma`, mstatus

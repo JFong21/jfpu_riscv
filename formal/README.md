@@ -80,6 +80,28 @@ within 2 cycles, narrower than a D-cache miss to DDR2; the proofs pass without i
 
     sby -f mmu.sby mmu_prove      # also mmu_small, mmu_bmc, mmu_cover
 
+## Coherent caches (HARTS > 1): `coh.sby`
+
+`rv32i_coh_formal.sv` puts two snooping write-through data caches (`rv32i_dcache` with 2 sets,
+`SNOOP=1`) behind `rv32i_coh` and a memory model, and lets each hart load and store words
+anywhere in a 128-byte space. It picks one word (any word) and keeps what memory holds there.
+
+| check | property |
+|---|---|
+| `coh_c0`, `coh_c1` | a valid line holding the word has memory's value, or this hart's own store not yet taken; outside the one-cycle snoop window and a fill on that set |
+| `fill_c0`, `fill_c1` | a load that missed returns memory's value (or its own pending store) |
+| `lock` | while one hart holds the bus lock, no other hart's write is taken |
+| `route` | each read answer goes to the hart that asked (reads answered in order) |
+| `snoop` | every write taken is snooped to the other hart, the next cycle, with its line, and never to the writer |
+
+`inv_*` make it inductive: `coh_prove` holds at any depth (k-induction, depth 3, z3, about
+1.5 min). `coh_bmc` is BMC to depth 16 with yices (about 5 min; ABC refuses the x bits), and is
+what the 9 `coh_*` mutants in `mutate.py` run. `coh_cover` reaches an invalidate, a fill kill,
+the line valid in both caches, and the lock held. The I-cache snoop and the datapath's side (lock
+FSM, fences, reservation) are tested in the SoC (`make smp-test`, `make xv6-smp-test`).
+
+    sby -f coh.sby coh_prove      # also coh_bmc, coh_cover
+
 ## Default core unchanged: `equiv.sh`
 
 `formal/equiv.sh <commit> [-G ...]` is a Yosys equivalence check (equiv_simple + equiv_induct)
@@ -88,7 +110,9 @@ memories cut to 16 words so they can be matched too). Used when a change is mean
 only: the MMU timing work (docs/mmu.md, Cost) left the default core (14,107 points), a
 DEBUG + caches build (18,469) and an `A_EXT=1` build without the MMU (14,361, where the new `xm_q` /
 `xb_q` flops are live) proven identical to master. Compare against `origin/master` if your local
-`master` may be stale.
+`master` may be stale. Ports the working tree has and the older commit lacks are cut off (inputs
+tied to 0): the several-harts work left the default core (14,145 points) and a caches + MMU + A +
+DEBUG build (20,179) identical to master that way.
 
 ## Running
 
