@@ -176,6 +176,19 @@ TEST_BEGIN
         NN_ACC(t0, 0, x0)
         CHECK(32, t0, 240)
 
+        // ---- an operand forwarded into nn.acc/nn.rq while it waits for macs to land: it has
+        // to be taken as EX gets it, not after the wait (the producer has left by then)
+        li      t0, 0x7f7f7f7f          // lui + addi: the addi forwards
+        NN_MAC(2, a0, a1)
+        NN_ACC(x0, 2, t0)
+        NN_ACC(t1, 2, x0)
+        CHECK(33, t1, 0x7f7f7f7f)
+        li      t2, 0x12345678
+        NN_MAC(2, a0, a1)
+        NN_RQ(x0, 2, t1, t2)            // rs2 forwarded from the addi two ahead
+        NN_ACC(t1, 2, x0)
+        CHECK(34, t1, 0x12345678)
+
         // ---- reserved encodings trap and leave the accumulators alone
         li      t0, 9
         NN_ACC(x0, 0, t0)

@@ -5,8 +5,10 @@
 //           in EX: it must leave no trace). Sometimes several cycles of hold first (a bus wait
 //           or load-use), during which a and b are junk: only the committing cycle's operands
 //           count. Never busy.
-//   nn.acc, nn.rq  req until busy drops (hold sometimes delays the start); a and b go junk
-//           after the start, as the forwarding mux moves on while MEM and WB drain; the result
+//   nn.acc, nn.rq  req until busy drops (hold sometimes delays the start); a and b are right
+//           only in the first cycle that isn't held and go junk after it, even while the unit
+//           still waits for older macs to land, as the forwarding mux moves on while MEM and
+//           WB drain (an earlier version took them at the start, after the drain); the result
 //           must match the reference and the latency must be the drain plus 1 (acc) or 4 (rq);
 //           then committed (accumulator rewritten) or killed (accumulator untouched, as when an
 //           interrupt takes it once the result is in).
@@ -114,16 +116,13 @@ static void rd_op(bool rq) {
     dut->req = 1; dut->op = rq ? 2 : 1; dut->idx = idx; dut->advance = 0; dut->commit = 0;
     dut->a = a; dut->b = b;
     int busy = 0;
-    bool started = false;
     for (int c = 0; ; c++) {
         dut->hold = c < pre;
+        if (c > pre) { dut->a = rng(); dut->b = rng(); }    // the forwarding mux moves on
         dut->eval();
         if (!dut->busy) break;
-        // after the start the operands go junk; before it they must stay (the start takes them)
-        bool starts = !dut->hold && !inflight && !started;
         busy++;
         step();
-        if (starts) { started = true; dut->a = rng(); dut->b = rng(); }
         if (busy > 50) break;
     }
     check(busy == lat, rq ? "rq latency" : "acc latency", busy, lat);

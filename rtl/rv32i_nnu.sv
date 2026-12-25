@@ -25,7 +25,9 @@
 //     C+2  p_q[0..3]           <- the four 8x8 signed products (v1)
 //     C+3  acc[i1]             <- acc[i1] + p0 + p1 + p2 + p3
 // nn.acc and nn.rq read an accumulator, so they wait in EX (busy, like an M instruction)
-// until that pipeline is empty, then:
+// until that pipeline is empty. Their operands are taken in their first cycle in EX that
+// isn't held (got_q), while the forwarding mux still has them: by the time the drain is
+// over, the producers have left MEM and WB and the mux has moved on to stale values. Then:
 //     nn.acc  S    r_acc <- acc[aa]; result next cycle           (busy 1 cycle + the drain)
 //     nn.rq   S    r_acc, cfg, nv <- acc[aa], rs1, rs2
 //             S+1  prod  <- r_acc * m        (a 32x16 multiply, 2 DSP48)
@@ -99,7 +101,8 @@ module rv32i_nnu (
 `endif
 
     // ------------------------------------------------------------- nn.acc / nn.rq
-    logic        rd_req, run_q, done_q, start, drained;
+    logic        rd_req, run_q, done_q, start, drained, got_q, take;
+    logic [31:0] cfg_in, nv_in;
     logic [2:0]  rv;                   // nn.rq stages S+1..S+3 hold a valid value
     logic [31:0] r_acc, cfg_q, nv_q, result_q;
     logic signed [48:0] prod, sh;
@@ -107,7 +110,12 @@ module rv32i_nnu (
     assign rd_req  = req && !is_mac;
     assign drained = !v0 && !v1;
     assign busy    = rd_req && !done_q;
-    assign start   = rd_req && !run_q && !done_q && !hold && drained;
+    // operands: from the forwarding mux in the first cycle that isn't held, then from got_q's
+    // copy. take: that first cycle
+    assign take    = rd_req && !got_q && !run_q && !done_q && !hold;
+    assign cfg_in  = got_q ? cfg_q : a;
+    assign nv_in   = got_q ? nv_q : (op == NN_ACC ? a : b);
+    assign start   = rd_req && !run_q && !done_q && drained && (got_q || take);
     assign result  = result_q;
 
     // requant: m = cfg[15:0] unsigned, s = cfg[20:16], relu = cfg[24]
@@ -141,6 +149,7 @@ module rv32i_nnu (
             done_q   <= 1'b0;
             rv       <= '0;
             r_acc    <= '0;
+            got_q    <= 1'b0;
             cfg_q    <= '0;
             nv_q     <= '0;
             result_q <= '0;
@@ -158,11 +167,13 @@ module rv32i_nnu (
                 // the instruction left EX (or was killed there): ready for the next one
                 run_q  <= 1'b0;
                 done_q <= 1'b0;
+                got_q  <= 1'b0;
                 rv     <= '0;
             end else if (start) begin
                 r_acc  <= acc[idx];
-                cfg_q  <= a;
-                nv_q   <= op == NN_ACC ? a : b;
+                cfg_q  <= cfg_in;
+                nv_q   <= nv_in;
+                got_q  <= 1'b1;
                 if (op == NN_ACC) begin
                     result_q <= acc[idx];
                     done_q   <= 1'b1;
@@ -170,6 +181,10 @@ module rv32i_nnu (
                     run_q <= 1'b1;
                     rv    <= 3'b001;
                 end
+            end else if (take) begin
+                cfg_q  <= a;
+                nv_q   <= op == NN_ACC ? a : b;
+                got_q  <= 1'b1;
             end else if (run_q) begin
                 rv <= {rv[1:0], 1'b0};
                 if (rv[2]) begin

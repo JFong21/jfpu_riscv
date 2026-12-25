@@ -265,6 +265,25 @@ module rv32i_tb_top #(
             m_left   <= m_ret;
         end
 
+    // Xjfnn (rv32i_nnu). n_rd: the nn instruction in EX is nn.acc or nn.rq (waits in EX)
+    wire        n_busy   = u_core.dp.nnu_busy;
+    wire        n_start  = u_core.dp.g_nnu.u_nnu.start;
+    wire        n_run    = u_core.dp.g_nnu.u_nnu.run_q;
+    wire        n_done   = u_core.dp.g_nnu.u_nnu.done_q;
+    wire        n_inflt  = u_core.dp.g_nnu.u_nnu.v0 || u_core.dp.g_nnu.u_nnu.v1;
+    wire        n_req    = ex_v && u_core.dp.id_ex_q.Nn;
+    wire        n_mac    = n_req && u_core.dp.id_ex_q.funct3 == 3'b000;
+    wire        n_rd     = n_req && u_core.dp.id_ex_q.funct3 != 3'b000;
+    wire        n_ret    = u_core.dp.retire && u_core.dp.id_ex_q.Nn;
+    logic       ex_mem_n, mem_wb_n;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            ex_mem_n <= 1'b0; mem_wb_n <= 1'b0;
+        end else if (!stall) begin
+            ex_mem_n <= n_ret && u_core.dp.id_ex_q.funct3 != 3'b000;
+            mem_wb_n <= ex_mem_n;
+        end
+
     // branch prediction (rv32i_btb): bp_go, the instruction in EX commits this cycle
     wire        bp_go    = u_core.dp.ex_go;
     wire        bp_pt    = u_core.dp.bp_pt;
@@ -279,7 +298,21 @@ module rv32i_tb_top #(
 
     wire [51:0] ev_pipe;
     assign cov_ev = {
-        15'd0,
+        1'd0,
+        n_busy && (u_core.dp.retire || exc || irq),                  // nn:busy_retire (illegal)
+        n_ret && u_core.dp.id_ex_q.funct3 == 3'b010,                 // nn:rq_done
+        n_ret && u_core.dp.id_ex_q.funct3 == 3'b001,                 // nn:acc_done
+        !stall && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && mem_wb_n, // nn:result_fwd:wb
+        !stall && (ex_a && fa == 2'b01 || ex_b && fb == 2'b01) && ex_mem_n, // nn:result_fwd:mem
+        irq && n_rd,                                                 // nn:irq_takes_rd
+        n_busy && u_core.dp.irq_pending,                             // nn:irq_waits
+        n_start && (fa != 2'b00 || fb != 2'b00),                     // nn:start_fwd
+        n_rd && !n_run && !n_done && !n_inflt && (stall || lu),      // nn:start_held
+        n_rd && !n_done && n_inflt,                                  // nn:drain_wait
+        irq && n_mac,                                                // nn:irq_kills_mac
+        n_mac && (stall || lu),                                      // nn:mac_held
+        n_ret && n_mac && (fa != 2'b00 || fb != 2'b00),              // nn:mac_fwd
+        n_ret && n_mac && u_core.dp.g_nnu.u_nnu.v0,                  // nn:mac_back_to_back
         // a stale entry or a replay: impossible with a fixed program (illegal bins)
         bp_go && u_core.dp.retire && bp_hit && !u_core.dp.id_ex_q.bp_ok,  // bp:stale
         u_core.dp.replay_take,                                       // bp:replay
