@@ -81,9 +81,13 @@ entry's bits and the current mode, SUM and MXR, so changing those needs no flush
 
 **Flushes.** `sfence.vma` decodes as a jump to pc+4: it retires in EX, empties both TLBs, and
 the redirect throws away anything fetched behind it with the old mappings. A `satp` write
-does the same (it also kills a walk already started from the old root). Neither flushes the
-instruction cache: it's tagged with physical addresses, so a new mapping can't make it return
-the wrong bytes. Code written as data still needs `fence.i`, as before.
+does the same (it also kills a walk already started from the old root). So does a debugger's
+`satp` write while the hart is halted (`DEBUG=1`), so the hart resumes on the new page table
+(`make sys-dbg-test`).
+Neither flushes the instruction cache: it's tagged with physical addresses, so a new mapping
+can't make it return the wrong bytes. Code written as data still needs `fence.i`, as before.
+The TLBs empty a cycle after the flush retires (`fl_q`), and lookups miss in that cycle; a walk
+running when it lands is marked killed and fills nothing.
 
 **Reservations.** `lr.w` sets `res_v` and the word's physical address. `sc.w` succeeds when it
 matches (and clears it either way). Any trap, `mret` or `sret` clears it, which the spec allows
@@ -123,32 +127,72 @@ and which makes a context switch safe without the kernel doing anything.
   cleared by `sret` (26), MPRV seen by the very next load (27), `sc` after `sc` (28), a pointer
   PTE at level 0 and a leaf past 4 GiB (29), no S fetch from a U page even with SUM (30), and
   `cycle`/`time`/`instret` from U against `mcounteren`/`scounteren` (31)
+- `make sys-dbg-test`: the same model with `DEBUG=1`, and `tb_sys`'s own JTAG debugger (a
+  store to `DBGREQ` asks it to halt the hart, write `satp` with an abstract command and resume).
+  `tests/sys/debug/dbgsatp.S` fills both TLBs under one page table, has the debugger switch to
+  another that maps the same pages elsewhere, and checks the next load and call see the new
+  pages with no `sfence.vma`. With the debugger's flush taken out of the RTL it fails
 - `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 28
   hand-made RTL bugs (the list is in the script, each with the subtest that catches it) and
   checks that `mmu.S` fails with fixed and with random memory timing. The first 19 subtests
   caught 10 of them (the original testing); the review's mutants that got past them are what
   subtests 20-31 are for. Not in the list because no program can tell: the DTLB's mask during
-  the late flush (a load reaches EX at least 3 cycles after the fence retires), the walker's
-  kill at the start of a walk while a flush retires (the kill in the cycle after covers the
-  same walks), and forgetting the fetch fault on a trap (software must `sfence.vma` after
+  the late flush (a load reaches EX at least 3 cycles after the fence retires; the formal
+  proof covers it), the walker's kill at the start of a walk while a flush retires (removed
+  since: the kill in the cycle after covers the same walks), and forgetting the fetch fault on a trap (software must `sfence.vma` after
   making a page valid anyway)
-- `tb/tb_sys.cpp +rvtrace` prints every retirement (`R pc instr pN`) and trap
-- the default core (`MMU=0`) still passes `make test`, the dv regressions and formal; the formal
-  harness doesn't cover `MMU=1` (it runs the datapath without the MMU)
+- `tb/tb_sys.cpp +rvtrace` prints every retirement (`R pc instr pN`) and trap. Every cycle it
+  also checks that the flop forms of two EX decisions made for timing (`xm_q`/`xmem`, `xb_q`/
+  `xm_busy`, see Cost) agree with the direct forms (`xmem_ref`, `xm_busy_ref`)
+- formal (`formal/mmu.sby`, `formal/README.md`): `rv32i_mmu` against the spec's Sv32 walk of
+  one free page through a free page table, proved at any depth (k-induction): TLB hits give the
+  spec's physical page and permission verdict (privilege level, SUM, MXR, A, D), data walks
+  report the spec's fault, a remembered fetch fault is a real one, and after a flush nothing
+  from the old table answers, including a walk that was running when it came. 21 hand-made
+  RTL bugs in `formal/mutate.py` (`mmu_*`) are each caught. It covers the MMU block; how the
+  datapath uses it is what `mmu.S` and riscv-tests check
+- the default core (`MMU=0`) still passes `make test`, the dv regressions and formal; the ISA
+  formal harness (`isa.sby`) runs the datapath without the MMU
 
 ## Cost
 
 From the open-source flow (Yosys `synth_xilinx` + JFPU-CNN-SOC's `study/timing/depth.py`, which
-tracks Vivado post-synthesis within a few percent), `rv32i_core` with 256+256-set caches,
-`IMEM_SYNC=DMEM_SYNC=1`. Not checked in Vivado.
+tracks Vivado post-synthesis within a few percent; `study/timing/core/run_core_os.sh` there),
+`rv32i_core` with 256+256-set caches, `IMEM_SYNC=DMEM_SYNC=1`. **Estimates: not checked in
+Vivado.** The same logic moves by about 0.5 ns between synthesis runs (ABC), so each figure is
+the spread of a few runs.
 
-| | LUT | FF | longest path (est.) |
-|---|---|---|---|
-| `MMU=0 A_EXT=0` | ~7.6k | ~3.8k | ~9.7 ns |
-| `MMU=1 A_EXT=1` | ~9.2k | ~5.1k | ~12.5 ns (12.3-12.7 across runs) |
+| | LUT | FF | longest path (est.) | nextpnr-xilinx (2 seeds, pessimistic) |
+|---|---|---|---|---|
+| `MMU=0 A_EXT=0` | ~7.5k | ~4.2k | 9.7-10.3 ns | 54-55 MHz |
+| `MMU=1 A_EXT=1`, as first merged | ~8.9k | ~5.5k | 12.3-12.7 ns | 50-51 MHz |
+| `MMU=1 A_EXT=1`, now | ~9.4k | ~5.5k | 9.9-10.1 ns | 56 MHz |
 
-The default build is unchanged. The MMU build's first version was ~13.4 ns: the walker's bus
-request, the TLB flush and the translated access's verdict all fed `hold`, which enables nearly
-every pipeline register. Each now comes from a flop (`go_w`, `fl_q`, `vd_*`, `xl_d_q`, the
-registered `CsrFl` decode). What's left is the D-cache miss and the walker grant reaching the
-pipeline enables through a deeper chain of stall terms: a follow-up (about 80 MHz as it is).
+(LUT and FF counts include the timing wrapper's flops. nextpnr-xilinx reads 30-45% slow against
+Vivado and moves about 10% between seeds; it only says the MMU build no longer lags the default.)
+
+The MMU build's worst path is now the
+same one the default core has: an operand forwarded into EX, the jump target adder, the
+misaligned-target trap, and the commit enables. Five changes got it there, none costing a
+cycle (`make sys-test`, riscv-tests and `tests/sys/mmu.S` with the MMU on, finish in the same
+number of cycles as before, and `tb_sys` checks the two new flops against the logic they replace
+every cycle; xv6 still reaches its shell prompt at about cycle 45.4 million, a figure that moves by
+a few hundred cycles from run to run with the host's terminal timing), and none changing the default core, which `formal/equiv.sh` proves
+logically identical to the one before them (also with caches and debug, and with `A_EXT=1` alone,
+where the new EX flops are in use):
+
+1. The page-table walker's data bus slot (`go_w`) selected the address that the data bus then
+   decoded into timer / IO / cached, so the grant flop sat in front of a 16-bit compare on the
+   way to the bus stall, and from there to nearly every pipeline enable. The walker's slave
+   is now decoded a cycle ahead into a flop (`w_dec_q`, `rv32i_core`), and `rv32i_dbus` takes
+   the decoded slave (`alt_dec`) instead of an address. 14.5 -> 13.2 ns before scaling.
+2. `xmem` (this load or store takes EX's multi-cycle path) was worked out in EX from the
+   instruction's bits and the translation mode; it is now a flop loaded with ID/EX (`xm_q`).
+3. EX's busy signal for that path came from its state and verdict flops through two levels of
+   logic; it is now a flop of its own (`xb_q`), set with each state change. 13.2 -> 12.4.
+4. The walker took `flush` (the retiring sfence/satp write, late) into its kill flag when a walk
+   started. That was redundant: the flush lands a cycle later (`fl_q`) and kills any walk
+   then running. Only `fl_q` is used now.
+5. The trap vector added the vectored interrupt offset after the S-or-M choice, which waits for
+   the exception cause (`medeleg`). Both bases get their offset first now, and the choice is
+   the last mux. 12.4 -> 11.7 (all before scaling).

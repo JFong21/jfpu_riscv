@@ -265,5 +265,18 @@ sys-sim:
 sys-test: sys-sim
 	tests/sys/riscv_tests.sh $(SYS_OBJ_DIR)/sys_sim $(SYS_ARGS)
 
+# the same core with DEBUG=1, and tb_sys's own JTAG debugger: tests/sys/debug/*.S (a debugger's
+# satp write flushes the TLBs)
+.PHONY: sys-dbg-test
+sys-dbg-test:
+	$(MAKE) sys-sim VARIANT=_dbg SYS_PARAMS='-GDEBUG=1 $(SYS_PARAMS)'
+	@mkdir -p tests/build/rvtests
+	@fail=0; for src in tests/sys/debug/*.S; do \
+		t=tests/build/rvtests/sys-dbg-$$(basename $$src .S); \
+		riscv64-unknown-elf-gcc -march=rv32ima_zicsr_zifencei -mabi=ilp32 -static -nostdlib \
+			-nostartfiles -Wl,--no-warn-rwx-segments -Ttests/sys/link.ld $$src -o $$t || fail=1; \
+		$(SIM_DIR)/sys_obj_dbg/sys_sim +quiet $(SYS_ARGS) $$t || fail=1; \
+	done; exit $$fail
+
 clean:
 	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)

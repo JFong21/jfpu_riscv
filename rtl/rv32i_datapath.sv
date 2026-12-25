@@ -421,6 +421,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
         end
     end
 
+    // "loads and stores are translated", from a flop: satp.MODE, the mode and MPRV/MPP only
+    // change at a trap, an xRET or a debug resume (all redirect) or a CSR write that refetches
+    // (CsrFl), so nothing reaches EX before the flop has caught up. Keeps the mode's logic off
+    // ex_busy (hold). Nothing reaches ID before it has caught up either, so ID uses it to mark
+    // the multi-cycle loads and stores (xm_q, see "translated loads and stores") as they go
+    // into ID/EX
+    logic xl_d_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) xl_d_q <= 1'b0;
+        else        xl_d_q <= MMU && satp_mode && dpriv != PRV_M;
+
     assign id_ex_d = '{
         bp_hit:    if_id_q.bp_hit,
         // a flushed IF/ID decodes as a nop: bp_ok low, so at most bp_rp, and that is gated by valid
@@ -563,12 +574,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign upd1  = load_use && wb_wr && (mem_wb_q.rd == id_ex_q.rs1);
     assign upd2  = load_use && wb_wr && (mem_wb_q.rd == id_ex_q.rs2);
 
+    // while halted: bubbles, so EX stays quiet. A missed fetch goes in as a bubble too
+    logic id_ex_bub;
+    assign id_ex_bub = id_ex_flush || dbg_mq || (id_kill && id_ex_en);
+
     rv32i_pipe_id_ex  u_pipe_id_ex (
         .clk     (clk        ),
         .rst_n   (rst_n      ),
         .en      (id_ex_en   ),
-        // while halted: bubbles, so EX stays quiet. A missed fetch goes in as a bubble too
-        .flush   (id_ex_flush || dbg_mq || (id_kill && id_ex_en)),
+        .flush   (id_ex_bub  ),
         .d       (id_ex_d    ),
         .upd1    (upd1       ),
         .upd2    (upd2       ),
@@ -708,21 +722,25 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] d_pa;
     logic [1:0]  d_flt;
 
-    // "loads and stores are translated", from a flop: satp.MODE, the mode and MPRV/MPP only
-    // change at a trap, an xRET or a debug resume (all redirect) or a CSR write that refetches
-    // (CsrFl), so nothing reaches EX before the flop has caught up. Keeps the mode's logic off
-    // ex_busy (hold)
-    logic xl_d_q;
-    always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) xl_d_q <= 1'b0;
-        else        xl_d_q <= MMU && satp_mode && dpriv != PRV_M;
     assign xl_d   = xl_d_q;
     assign x_rmw  = id_ex_q.Amo &&  id_ex_q.MemRead &&  id_ex_q.MemWrite;
     assign x_sc   = id_ex_q.Amo && !id_ex_q.MemRead;
     assign x_lr   = id_ex_q.Amo && !id_ex_q.MemWrite;
-    // a replay (bp_rp) is killed before it does anything: it never starts
-    assign xmem   = (MMU || A_EXT) && ex_v && (id_ex_q.MemRead || id_ex_q.MemWrite) &&
-                    (xl_d || id_ex_q.Amo) && !bp_rp;
+    // a replay (bp_rp) is killed before it does anything: it never starts. xm_q is
+    // (MemRead || MemWrite) && (xl_d || Amo) for the instruction in ID/EX, worked out in ID and
+    // loaded, held and flushed with ID/EX (its MemRead/MemWrite clear on a flush), so EX's busy
+    // and commit logic start from a flop (xmem_ref: the direct form, for the testbench)
+    logic xm_q, xmem_ref;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) xm_q <= 1'b0;
+        else begin
+            if (id_ex_en)  xm_q <= (MMU || A_EXT) && (MemRead || MemWrite) && (xl_d_q || Amo);
+            if (id_ex_bub) xm_q <= 1'b0;
+        end
+    end
+    assign xmem   = (MMU || A_EXT) && ex_v && xm_q && !bp_rp;
+    assign xmem_ref = (MMU || A_EXT) && ex_v && (id_ex_q.MemRead || id_ex_q.MemWrite) &&
+                      (xl_d || id_ex_q.Amo) && !bp_rp;
 
     // X_CHK, all from flops. The order is the spec's: misaligned, then page fault, then access
     // fault (a missing translation is looked for first: it may turn into either)
@@ -742,34 +760,44 @@ module rv32i_datapath import rv32i_pkg::*; #(
                      x_pf  ? (id_ex_q.MemWrite ? EXC_SPAGE     : EXC_LPAGE)     :
                              (id_ex_q.MemWrite ? EXC_SACCESS   : EXC_LACCESS);
 
-    assign xm_busy  = xmem && (xs == X_CHK ? chk_busy : xs != X_FIN);
+    // busy is a flop too (xb_q, below): xs is X_CHK with chk_busy, or not X_FIN. It feeds
+    // ex_busy, and from there every commit decision and pipeline enable (xm_busy_ref: the
+    // direct form, for the testbench)
+    logic xb_q, xm_busy_ref;
+    assign xm_busy  = xmem && xb_q;
+    assign xm_busy_ref = xmem && (xs == X_CHK ? chk_busy : xs != X_FIN);
     assign amo_lock = xmem && (xs == X_MOP || xs == X_AMEM || xs == X_AWB || xs == X_FIN);
     assign x_mop    = xmem && xs == X_MOP;
     assign d_req    = xmem && xs == X_WALK;
     assign x_adv    = id_ex_en || id_ex_flush;  // EX takes something new
 
+    // what chk_busy will be once X_CHK is entered: the vd_* values about to be registered
+    logic vd_busy_n;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             xs     <= X_ADDR;
+            xb_q   <= 1'b1;
             dflt_q <= 2'd0;
         end else if (x_adv || !xmem) begin
             xs     <= X_ADDR;
+            xb_q   <= 1'b1;
             dflt_q <= 2'd0;
         end else if (xs == X_WALK) begin
             // d_done is a one-cycle pulse: taken even while the bus holds the pipeline
             if (d_done) begin
                 dflt_q <= d_flt;
                 xs     <= d_flt == 2'd0 ? X_LOOK : X_CHK;
+                xb_q   <= d_flt == 2'd0 ? 1'b1   : vd_busy_n;
             end
         end else if (!mem_stall) begin
             case (xs)
                 X_ADDR:  if (!load_use) xs <= X_LOOK;
-                X_LOOK:  xs <= X_CHK;
+                X_LOOK:  begin xs <= X_CHK; xb_q <= vd_busy_n; end
                 X_CHK:   if (vd_miss)          xs <= X_WALK;
                          else if (x_goon)      xs <= X_MOP;
-                X_MOP:   xs <= x_rmw ? X_AMEM : X_FIN;
+                X_MOP:   begin xs <= x_rmw ? X_AMEM : X_FIN; xb_q <= x_rmw; end
                 X_AMEM:  xs <= X_AWB;
-                X_AWB:   xs <= X_FIN;
+                X_AWB:   begin xs <= X_FIN; xb_q <= 1'b0; end
                 default: ;
             endcase
         end
@@ -812,6 +840,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         n_afa  = (xl_d && n_flt == 2'd2) || (id_ex_q.Amo && n_io);
         n_exc  = x_mis || (!n_miss && (n_pfa || n_afa));
     end
+    assign vd_busy_n = (n_miss && !x_mis) || (!n_exc && !n_miss && (x_rmw || (x_sc && n_sc)));
     always_ff @(posedge clk) begin
         if (xmem && ((xs == X_LOOK && !mem_stall) || (xs == X_WALK && d_done && d_flt != 2'd0))) begin
             vd_miss <= n_miss && !x_mis;
@@ -1158,8 +1187,13 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .d_req     (d_req              ),
                 .d_done    (d_done             ),
                 .d_flt     (d_flt              ),
-                .flush     (retire && (id_ex_q.Sfence ||
-                                           (id_ex_q.CsrFl && id_ex_q.instr[31:20] == CSR_SATP))),
+                // a debugger writing satp while the hart is halted flushes too: the hart
+                // resumes on the new page table (the walker, if still busy with a fetch, has
+                // its walk thrown away by the flush like any other)
+                .flush     ((retire && (id_ex_q.Sfence ||
+                                            (id_ex_q.CsrFl && id_ex_q.instr[31:20] == CSR_SATP))) ||
+                            (DEBUG && dbg_go && dbg_reg_wr && dbg_is_csr && !dbg_csr_err &&
+                             dbg_reg_addr[11:0] == CSR_SATP)),
                 .i_clr     (trap               ),
                 .w_req     (w_req              ),
                 .w_addr    (w_addr             ),

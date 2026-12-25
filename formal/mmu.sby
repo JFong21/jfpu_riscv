@@ -1,0 +1,39 @@
+# rv32i_mmu (Sv32 TLBs, page-table walker, permission faults, late flush) against the spec's
+# translation of one free page through a free page table (rv32i_mmu_formal.sv).
+#   mmu_prove   every check at any depth (k-induction on the invariants), 8-entry TLBs
+#   mmu_small   the same with 2-entry TLBs (replacement wraps round)
+#   mmu_bmc     BMC from reset to depth 16, 2-entry TLBs, bit-level (ABC): what mutate.py
+#               runs, since it finds a broken RTL's failure in a few minutes
+#   mmu_cover   each kind of answer is reachable (mega/4K hit, store denied, fetch hit in U,
+#               walk page/access fault, remembered fetch fault, refill after a flush that came
+#               mid-walk, a hit after more fills than the TLB has entries)
+[tasks]
+mmu_prove prove
+mmu_small prove
+mmu_bmc
+mmu_cover
+
+[options]
+prove: mode prove
+prove: depth 1
+mmu_bmc: mode bmc
+mmu_bmc: depth 16
+mmu_cover: mode cover
+mmu_cover: depth 30
+
+[engines]
+prove: smtbmc z3
+mmu_bmc: abc bmc3
+mmu_cover: smtbmc yices
+
+[script]
+mmu_prove: read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_mmu.sv rv32i_mmu_formal.sv --top rv32i_mmu_formal
+mmu_small: read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_mmu.sv rv32i_mmu_formal.sv --top rv32i_mmu_formal -G ITLB=2 -G DTLB=2
+mmu_bmc: read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_mmu.sv rv32i_mmu_formal.sv --top rv32i_mmu_formal -G ITLB=2 -G DTLB=2
+mmu_cover: read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_mmu.sv rv32i_mmu_formal.sv --top rv32i_mmu_formal -G ITLB=2 -G DTLB=2
+prep -top rv32i_mmu_formal
+
+[files]
+rv32i_mmu_formal.sv
+../rtl/rv32i_pkg.sv
+../rtl/rv32i_mmu.sv
