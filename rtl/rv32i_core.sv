@@ -38,6 +38,16 @@
 // software breakpoints) is what gets fetched. cache_ev pulses once per cache event, for
 // performance counters outside
 
+// MMU (docs/mmu.md): S and U privilege modes and Sv32 virtual memory (rv32i_mmu: instruction and
+// data TLBs and a hardware page-table walker), for an operating system with processes. It needs
+// both caches (so IMEM_SYNC = DMEM_SYNC = 1), and an instruction cache of at most 4 KiB: the
+// cache is indexed with the virtual address and tagged with the physical one, which only works
+// while the index stays inside the page offset. Translated code must run from the cached region
+// (anything else is an instruction access fault); translated loads and stores may go anywhere.
+// The walker reads page tables through the data bus, like the debugger, in cycles the MEM stage
+// leaves free, so it sees the data cache. A_EXT adds lr/sc/amo (word forms); an lr, sc or amo
+// to the IO window is an access fault. With MMU = A_EXT = 0 the core is the one it was before.
+
 module rv32i_core import rv32i_pkg::*; #(
     parameter              IMEM_HEXFILE = "tests/hand_asm/program1.hex",
     parameter              DMEM_HEXFILE = "",
@@ -60,7 +70,11 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter bit          DC_WB        = 1'b1,           // data cache: write-back (1) or -through (0)
     parameter logic [31:0] CACHE_BASE   = 32'h8000_0000,  // the cached region
     parameter logic [31:0] CACHE_MASK   = 32'hF800_0000,
-    parameter int          CACHE_ABITS  = 27              // cached memory size: 2^27 = 128 MB
+    parameter int          CACHE_ABITS  = 27,             // cached memory size: 2^27 = 128 MB
+    parameter bit          MMU          = 1'b0,           // S and U modes, Sv32 (docs/mmu.md)
+    parameter bit          A_EXT        = 1'b0,           // A extension: lr/sc/amo (word forms)
+    parameter int          ITLB_ENTRIES = 8,              // instruction TLB, fully associative
+    parameter int          DTLB_ENTRIES = 8               // data TLB
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -111,6 +125,10 @@ module rv32i_core import rv32i_pkg::*; #(
         // was fetched from there, would see the TCM. No program here wants that
         if ((ICACHE_SETS > 0) != (DCACHE_SETS > 0))
             $fatal(1, "rv32i_core: ICACHE_SETS and DCACHE_SETS must both be 0 or both > 0");
+        // the instruction cache is virtually indexed, physically tagged: the index has to stay
+        // inside the 4 KiB page offset (16-byte lines: at most 256 of them)
+        if (MMU && (ICACHE_SETS == 0 || ICACHE_SETS > 256))
+            $fatal(1, "rv32i_core: MMU needs the caches, with ICACHE_SETS <= 256");
     end
 
     logic  [31:0]   imem_addr;
@@ -133,7 +151,8 @@ module rv32i_core import rv32i_pkg::*; #(
     logic  [15:0]   d_reg_addr;
     logic  [31:0]   d_reg_wdata, d_reg_rdata;
     logic           d_mem_req, d_mem_wr, d_mem_ack;
-    logic           dbus_alt;          // the data bus is the debugger's this cycle
+    logic           dbus_alt;          // the data bus is the debugger's or the walker's this cycle
+    logic           go, in_wb, sel_w, own_w;   // see "the data bus's other users"
     logic  [1:0]    d_mem_size;
     logic  [31:0]   d_mem_addr, d_mem_wdata;
     logic  [31:0]   imem_wr_addr, imem_wr_data;
@@ -150,6 +169,13 @@ module rv32i_core import rv32i_pkg::*; #(
     logic        ic_valid, ic_ready, ic_rvalid;
     logic [27:0] ic_addr;
     logic        dp_resume_req;
+
+    // MMU: the instruction in ID came through translation, from this physical address; the
+    // walker's page-table reads
+    logic        if_xl;
+    logic [31:0] if_pa;
+    logic        w_req, w_ack;
+    logic [31:0] w_addr;
 
     logic         ram_re, ram_we;
     logic  [31:0] ram_rdata;
@@ -231,25 +257,7 @@ module rv32i_core import rv32i_pkg::*; #(
                 .mem_rdata (dmem_rdata)
             );
 
-            // a debugger access goes out in a cycle the MEM stage has no access of its own
-            // (and none of the debugger's is still finishing), and comes back a cycle later,
-            // in WB, like a load. While a slave keeps it waiting the pipeline holds as usual.
-            // The MEM stage's next access simply follows it on the bus
-            logic go, in_wb;
-            assign go = d_mem_req && !dp_re && !dp_we && !in_wb && !fence_mem;
-            always_ff @(posedge clk or negedge rst_n) begin
-                if (!rst_n)                 in_wb <= 1'b0;
-                else if (!mem_stall)        in_wb <= go;
-            end
-            assign d_mem_ack  = in_wb && !mem_stall;
-            assign dbus_alt   = go;
-
-            assign dmem_addr  = go ? d_mem_addr  : dp_addr;
-            assign dmem_wdata = go ? d_mem_wdata : dp_wdata;
-            assign dmem_re    = dp_re || (go && !d_mem_wr);
-            assign dmem_we    = dp_we || (go &&  d_mem_wr);
-            // reads zero-extend (lbu/lhu/lw), writes are sb/sh/sw
-            assign funct3     = go ? {!d_mem_wr && d_mem_size != 2'd2, d_mem_size} : dp_funct3;
+            // its memory accesses share the data bus with the walker: see "the data bus's other users"
 
             // ... and a write to RAM goes to the instruction memory too, once
             // (only inside the instruction memory: with DMEM_WORDS > IMEM_WORDS a write past
@@ -258,7 +266,7 @@ module rv32i_core import rv32i_pkg::*; #(
             assign to_ram       = (d_mem_addr & IO_MASK) != IO_BASE &&
                                   d_mem_addr[31:2] < 30'(IMEM_WORDS);
             assign imem_wr_addr = d_mem_addr;
-            assign imem_wr_be   = (go && d_mem_wr && to_ram && !mem_stall) ?
+            assign imem_wr_be   = (go && !sel_w && d_mem_wr && to_ram && !mem_stall) ?
                                   store_lanes({1'b0, d_mem_size}, d_mem_addr[1:0]) : 4'b0000;
             assign imem_wr_data = store_align({1'b0, d_mem_size}, d_mem_addr[1:0], d_mem_wdata);
         end else begin : g_no_debug
@@ -270,17 +278,59 @@ module rv32i_core import rv32i_pkg::*; #(
             assign d_reg_wr     = 1'b0;
             assign d_reg_addr   = '0;
             assign d_reg_wdata  = '0;
-            assign d_mem_ack    = 1'b0;
-            assign dbus_alt     = 1'b0;
+            assign d_mem_req    = 1'b0;
+            assign d_mem_wr     = 1'b0;
+            assign d_mem_size   = 2'd0;
             assign d_mem_addr   = '0;
-            assign dmem_addr    = dp_addr;
-            assign dmem_wdata   = dp_wdata;
-            assign dmem_re      = dp_re;
-            assign dmem_we      = dp_we;
-            assign funct3       = dp_funct3;
+            assign d_mem_wdata  = '0;
             assign imem_wr_addr = '0;
             assign imem_wr_be   = 4'b0000;
             assign imem_wr_data = '0;
+        end
+    endgenerate
+
+    // ---- the data bus's other users: the debugger's memory accesses (DEBUG) and the walker's
+    // page-table reads (MMU). One goes out in a cycle the MEM stage has no access of its own (and
+    // none of theirs is still finishing), and comes back a cycle later, in WB, like a load.
+    // While a slave keeps it waiting the pipeline holds as usual. The MEM stage's next access
+    // simply follows it on the bus. The walker goes first: the core is waiting on it
+    generate
+        if (DEBUG || MMU) begin : g_alt
+            assign sel_w = MMU && w_req;
+            assign go    = (sel_w || (DEBUG && d_mem_req)) && !dp_re && !dp_we && !in_wb && !fence_mem;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    in_wb <= 1'b0;
+                    own_w <= 1'b0;
+                end else if (!mem_stall) begin
+                    in_wb <= go;
+                    own_w <= go && sel_w;
+                end
+            end
+            assign d_mem_ack  = in_wb && !own_w && !mem_stall;
+            assign w_ack      = in_wb &&  own_w && !mem_stall;
+            assign dbus_alt   = go;
+
+            assign dmem_addr  = go ? (sel_w ? w_addr : d_mem_addr) : dp_addr;
+            assign dmem_wdata = go ? d_mem_wdata : dp_wdata;
+            assign dmem_re    = dp_re || (go && (sel_w || !d_mem_wr));
+            assign dmem_we    = dp_we || (go && !sel_w && d_mem_wr);
+            // the walker's reads are lw; the debugger's zero-extend (lbu/lhu/lw), writes are sb/sh/sw
+            assign funct3     = !go ? dp_funct3 : sel_w ? 3'b010 :
+                                {!d_mem_wr && d_mem_size != 2'd2, d_mem_size};
+        end else begin : g_no_alt
+            assign sel_w      = 1'b0;
+            assign go         = 1'b0;
+            assign in_wb      = 1'b0;
+            assign own_w      = 1'b0;
+            assign d_mem_ack  = 1'b0;
+            assign w_ack      = 1'b0;
+            assign dbus_alt   = 1'b0;
+            assign dmem_addr  = dp_addr;
+            assign dmem_wdata = dp_wdata;
+            assign dmem_re    = dp_re;
+            assign dmem_we    = dp_we;
+            assign funct3     = dp_funct3;
         end
     endgenerate
 
@@ -300,7 +350,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .stall      (mem_stall ),
         .dec_addr   (dp_addr   ),
         .alt        (dbus_alt  ),
-        .alt_addr   (d_mem_addr),
+        .alt_addr   (sel_w ? w_addr : d_mem_addr),
         .tmr_sel    (tmr_sel   ),
         .tmr_rdata  (tmr_rdata ),
         .ram_re     (ram_re    ),
@@ -331,7 +381,10 @@ module rv32i_core import rv32i_pkg::*; #(
 
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
                      .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
-                     .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED)) dp (
+                     .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED), .MMU(MMU), .A_EXT(A_EXT),
+                     .ITLB_ENTRIES(ITLB_ENTRIES), .DTLB_ENTRIES(DTLB_ENTRIES),
+                     .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
+                     .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),
@@ -362,7 +415,13 @@ module rv32i_core import rv32i_pkg::*; #(
         .if_fill_req    (if_fill_req ),
         .if_fill_addr   (if_fill_addr),
         .if_issue       (if_issue    ),
-        .fence_mem      (fence_mem   )
+        .fence_mem      (fence_mem   ),
+        .if_xl          (if_xl       ),
+        .if_pa          (if_pa       ),
+        .w_req          (w_req       ),
+        .w_addr         (w_addr      ),
+        .w_ack          (w_ack       ),
+        .w_rdata        (dmem_rdata  )
     );
 
     // ---- caches (docs/caches.md)
@@ -375,10 +434,17 @@ module rv32i_core import rv32i_pkg::*; #(
             always_ff @(posedge clk) ic_sel_q <= (imem_addr & CACHE_MASK) == CACHE_BASE &&
                                                  (imem_addr & IO_MASK) != IO_BASE;
 
+            // a translated fetch (if_xl, MMU) always comes from the cache, and its tag is
+            // checked against the physical address the instruction TLB gave in ID
+            logic ic_sel;
+            assign ic_sel = ic_sel_q || if_xl;
+
             rv32i_icache #(.SETS(ICACHE_SETS), .ABITS(CACHE_ABITS)) u_icache (
                 .clk       (clk         ),
                 .rst_n     (rst_n       ),
                 .addr      (imem_addr   ),
+                .ptag_en   (if_xl       ),
+                .ptag      (if_pa       ),
                 .rdata     (ic_rdata    ),
                 .hit       (ic_hit      ),
                 .fill_req  (if_fill_req ),
@@ -393,10 +459,10 @@ module rv32i_core import rv32i_pkg::*; #(
                 .m_rdata   (m_rdata     ),
                 .ev_miss   (cache_ev[1] )
             );
-            assign imem_rdata  = ic_sel_q ? ic_rdata : tcm_rdata;
-            assign if_miss     = ic_sel_q && !ic_hit;
+            assign imem_rdata  = ic_sel ? ic_rdata : tcm_rdata;
+            assign if_miss     = ic_sel && !ic_hit;
             // an instruction from the cached region moving on from ID
-            assign cache_ev[0] = ic_sel_q && if_issue;
+            assign cache_ev[0] = ic_sel && if_issue;
         end else begin : g_no_icache
             assign imem_rdata  = tcm_rdata;
             assign if_miss     = 1'b0;

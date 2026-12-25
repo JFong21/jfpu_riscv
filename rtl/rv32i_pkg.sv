@@ -28,12 +28,22 @@ package rv32i_pkg;
     localparam logic [6:0] OP_FENCE  = 7'b0001111;
     localparam logic [6:0] OP_SYSTEM = 7'b1110011;
     localparam logic [6:0] OP_CUSTOM0 = 7'b0001011;  // Xjfnn (rv32i_nnu), with NN_EXT
+    localparam logic [6:0] OP_AMO    = 7'b0101111;  // A extension: lr/sc/amo*.w, with A_EXT
 
     // SYSTEM whole-word encodings, rv32i_control_unit
     localparam logic [31:0] INSN_ECALL  = 32'h0000_0073;
     localparam logic [31:0] INSN_EBREAK = 32'h0010_0073;
     localparam logic [31:0] INSN_MRET   = 32'h3020_0073;
     localparam logic [31:0] INSN_WFI    = 32'h1050_0073;   // legal, runs as a nop
+    localparam logic [31:0] INSN_SRET   = 32'h1020_0073;   // MMU (S-mode) only
+    // sfence.vma rs1, rs2: funct7 0001001, rd 0, funct3 0. MMU only
+    localparam logic [31:0] SFENCE_MASK = 32'hFE00_7FFF;
+    localparam logic [31:0] SFENCE_BITS = 32'h1200_0073;
+
+    // privilege levels (MMU adds S and U; without it the core is always in M)
+    localparam logic [1:0] PRV_U = 2'd0;
+    localparam logic [1:0] PRV_S = 2'd1;
+    localparam logic [1:0] PRV_M = 2'd3;
 
     // mcause exception codes this core raises (interrupt codes are the mip bit numbers)
     localparam logic [3:0] EXC_IMISALIGN = 4'd0;  // jump or taken branch to a target with bit 1 set
@@ -41,7 +51,19 @@ package rv32i_pkg;
     localparam logic [3:0] EXC_EBREAK  = 4'd3;
     localparam logic [3:0] EXC_LMISALIGN = 4'd4;  // lh/lhu/lw at an address it doesn't divide
     localparam logic [3:0] EXC_SMISALIGN = 4'd6;  // sh/sw likewise
-    localparam logic [3:0] EXC_ECALL   = 4'd11;   // ecall from M-mode
+    localparam logic [3:0] EXC_ECALL   = 4'd11;   // ecall from M-mode (8 + the privilege level)
+    // MMU (docs/mmu.md): access faults, page faults, ecall from U/S
+    localparam logic [3:0] EXC_IACCESS = 4'd1;    // a translated fetch from outside the cached region
+    localparam logic [3:0] EXC_LACCESS = 4'd5;    // load / lr: a page-table entry past 4 GB, lr to IO
+    localparam logic [3:0] EXC_SACCESS = 4'd7;    // store / sc / amo: likewise, sc or amo to IO
+    localparam logic [3:0] EXC_ECALL_U = 4'd8;
+    localparam logic [3:0] EXC_ECALL_S = 4'd9;
+    localparam logic [3:0] EXC_IPAGE   = 4'd12;
+    localparam logic [3:0] EXC_LPAGE   = 4'd13;
+    localparam logic [3:0] EXC_SPAGE   = 4'd15;
+    localparam logic [3:0] IRQ_SSI     = 4'd1;
+    localparam logic [3:0] IRQ_STI     = 4'd5;
+    localparam logic [3:0] IRQ_SEI     = 4'd9;
     localparam logic [3:0] IRQ_MSI     = 4'd3;
     localparam logic [3:0] IRQ_MTI     = 4'd7;
     localparam logic [3:0] IRQ_MEI     = 4'd11;
@@ -74,6 +96,22 @@ package rv32i_pkg;
     localparam logic [11:0] CSR_MHARTID    = 12'hF14;
     localparam logic [11:0] CSR_MCONFIGPTR = 12'hF15;
 
+    // MMU (S and U modes, Sv32): supervisor CSRs, delegation, counter enables, and the PMP
+    // CSRs, which exist and read zero (no PMP entries; the spec's way of having none)
+    localparam logic [11:0] CSR_SSTATUS    = 12'h100;
+    localparam logic [11:0] CSR_SIE        = 12'h104;
+    localparam logic [11:0] CSR_STVEC      = 12'h105;
+    localparam logic [11:0] CSR_SCOUNTEREN = 12'h106;
+    localparam logic [11:0] CSR_SSCRATCH   = 12'h140;
+    localparam logic [11:0] CSR_SEPC       = 12'h141;
+    localparam logic [11:0] CSR_SCAUSE     = 12'h142;
+    localparam logic [11:0] CSR_STVAL      = 12'h143;
+    localparam logic [11:0] CSR_SIP        = 12'h144;
+    localparam logic [11:0] CSR_SATP       = 12'h180;
+    localparam logic [11:0] CSR_MEDELEG    = 12'h302;
+    localparam logic [11:0] CSR_MIDELEG    = 12'h303;
+    localparam logic [11:0] CSR_MCOUNTEREN = 12'h306;
+
     // ---- debug (docs/debug.md): the CSRs only the debugger reaches, through the debug module's
     // abstract commands. An instruction that names one is illegal, as the spec says for dcsr
     // and dpc outside Debug Mode (this core never runs code in Debug Mode)
@@ -100,6 +138,15 @@ package rv32i_pkg;
         endcase
     endfunction
 
+    // the CSRs MMU adds
+    function automatic logic csr_exists_mmu(input logic [11:0] a);
+        case (a)
+            CSR_SSTATUS, CSR_SIE, CSR_STVEC, CSR_SCOUNTEREN, CSR_SSCRATCH, CSR_SEPC, CSR_SCAUSE,
+            CSR_STVAL, CSR_SIP, CSR_SATP, CSR_MEDELEG, CSR_MIDELEG, CSR_MCOUNTEREN: return 1'b1;
+            default: return a[11:4] == 8'h3A || (a >= 12'h3B0 && a <= 12'h3EF);  // pmpcfg, pmpaddr
+        endcase
+    endfunction
+
     // imm_fmt, rv32i_control_unit to rv32i_imm_gen
     localparam logic [2:0] IMM_I = 3'b000;
     localparam logic [2:0] IMM_S = 3'b001;
@@ -107,8 +154,19 @@ package rv32i_pkg;
     localparam logic [2:0] IMM_U = 3'b011;
     localparam logic [2:0] IMM_J = 3'b100;
     localparam logic [2:0] IMM_4 = 3'b101;   // the constant 4: fence.i jumps to pc + 4
+    localparam logic [2:0] IMM_Z = 3'b110;   // zero: lr/sc/amo address rs1 alone
 
     typedef struct packed {
+        // MMU (docs/mmu.md): what IF's instruction TLB lookup found for this pc, up top so the
+        // older fields keep their bit positions. xl: the fetch is translated (S or U mode with
+        // satp on). it_hit: the TLB holds the page; it_pf: ... but this mode may not execute
+        // it; it_wf: the page-table walk for this page found no translation; it_pa: the
+        // physical page. All flops in ID; rv32i_datapath works out the rest there
+        logic        xl;
+        logic        it_hit;
+        logic        it_pf;
+        logic        it_wf;
+        logic [19:0] it_pa;
         // branch prediction (rv32i_btb): what IF's lookup found for this pc. bp_taken means
         // fetch went on at pc + bp_off*4 instead of pc + 4
         logic        bp_hit;
@@ -122,6 +180,13 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
+        // MMU / A extension (docs/mmu.md), up top so the older fields keep their bit positions.
+        // Amo: lr/sc/amo (instr[31:27] says which). Sret, Sfence (sfence.vma), CsrFl: a CSR
+        // instruction whose write changes how fetch translates (satp): it refetches pc + 4
+        logic        Amo;
+        logic        Sret;
+        logic        Sfence;
+        logic        CsrFl;
         // branch prediction (rv32i_btb, rv32i_datapath "branch prediction"), worked out in ID.
         // bp_ok: a branch or jal whose offset is the one the table holds, so a predicted target
         // is its real target. bp_pt: predicted taken and bp_ok. bp_rp: predicted taken, not

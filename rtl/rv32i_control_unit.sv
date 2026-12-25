@@ -7,6 +7,21 @@
 // funct3 000 nn.mac (rd must be x0), 001 nn.acc (rs2 must be x0), 010 nn.rq. Anything else
 // in custom-0 stays illegal, and with NN_EXT=0 all of it is.
 //
+// MMU=1 adds S and U modes (docs/mmu.md): sret, sfence.vma, the supervisor CSRs, and the
+// privilege rules for all of them, from the current privilege level (priv) and mstatus TVM,
+// TW, TSR. A CSR is legal only at or above the level in its address bits 9:8; satp and
+// sfence.vma trap in S-mode with TVM; sret with TSR; wfi below M with TW; the user counters
+// (cycle, time, instret) below M only where mcounteren (and in U-mode scounteren) let them.
+// sfence.vma runs as a jump to pc + 4, like fence.i, so what was fetched behind it under the
+// old translations is fetched again; rv32i_datapath flushes the TLBs as it retires. A CSR
+// instruction naming satp is marked CsrFl: rv32i_datapath refetches after it too.
+// priv only changes with a trap or an xret, which flush everything younger, so the level an
+// instruction is decoded with is the level it runs at.
+//
+// A_EXT=1 adds the A extension's word forms: lr.w, sc.w, amoswap/add/xor/and/or/min/max/minu/
+// maxu.w (aq/rl are accepted and mean nothing on one in-order hart). They address rs1 alone
+// (IMM_Z) and rv32i_datapath runs them over several cycles in EX (docs/mmu.md, "atomics").
+//
 // also the illegal-instruction check: anything that isn't an rv32i(m) + Zicsr encoding this core
 // runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
 // rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
@@ -15,12 +30,21 @@
 module rv32i_control_unit import rv32i_pkg::*; #(
     parameter bit M_EXT  = 1'b1,
     parameter bit NN_EXT = 1'b1,
-    parameter bit FENCEI = 1'b0    // fence.i is legal (rv32i_core with caches)
+    parameter bit FENCEI = 1'b0,   // fence.i is legal (rv32i_core with caches)
+    parameter bit MMU    = 1'b0,   // S and U modes, Sv32
+    parameter bit A_EXT  = 1'b0    // lr/sc/amo
 )(
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
     input  logic [6:0] funct7,
     input  logic [31:0] instr,     // the whole word, for SYSTEM and the CSR address
+    // MMU: the current privilege level and the mstatus bits that trap things below M, all
+    // flops (rv32i_csr). cnt_en: cycle, time, instret readable at this level (bits 0-2)
+    input  logic [1:0] priv,
+    input  logic       tvm,
+    input  logic       tw,
+    input  logic       tsr,
+    input  logic [2:0] cnt_en,
 
     output logic [3:0] ALUOp,
     output logic       ALUSrcA,
@@ -40,6 +64,10 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     output logic       Nn,         // an Xjfnn op (rv32i_nnu), funct3 says which
     output logic       Csr,        // csrrw/csrrs/csrrc and their immediate forms
     output logic       Mret,
+    output logic       Sret,       // MMU
+    output logic       Sfence,     // MMU: sfence.vma (also a jump to pc + 4)
+    output logic       CsrFl,      // MMU: a CSR instruction on satp: refetch after it
+    output logic       Amo,        // A_EXT: lr/sc/amo, instr[31:27] says which
     output logic       Ecall,
     output logic       Ebreak,
     output logic       Illegal
@@ -52,6 +80,22 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     logic [11:0] csr_addr;
     assign csr_addr   = instr[31:20];
     assign csr_writes = (funct3[1:0] == 2'b01) || (instr[19:15] != 5'd0);
+
+    // MMU privilege rules (see the header). With MMU = 0 priv is always M and these all pass
+    logic       is_m, csr_ok, cnt_ok;
+    assign is_m   = !MMU || priv == PRV_M;
+    assign cnt_ok = !(csr_addr[11:8] == 4'hC && csr_addr[6:2] == 5'd0 && csr_addr[1:0] != 2'b11) ||
+                    cnt_en[csr_addr[1:0]];
+    assign csr_ok = (csr_exists(csr_addr) || (MMU && csr_exists_mmu(csr_addr))) &&
+                    (is_m || priv >= csr_addr[9:8]) &&
+                    !(MMU && csr_addr == CSR_SATP && priv == PRV_S && tvm) && (is_m || cnt_ok);
+
+    // the A extension's word encodings (funct3 010), by funct5
+    logic amo_lr, amo_sc, amo_rmw;
+    assign amo_lr  = instr[31:27] == 5'b00010 && instr[24:20] == 5'd0;
+    assign amo_sc  = instr[31:27] == 5'b00011;
+    assign amo_rmw = instr[31:27] inside {5'b00001, 5'b00000, 5'b00100, 5'b01100, 5'b01000,
+                                          5'b10000, 5'b10100, 5'b11000, 5'b11100};
 
 
     always_comb begin
@@ -72,6 +116,10 @@ module rv32i_control_unit import rv32i_pkg::*; #(
         Nn       = 1'b0;
         Csr      = 1'b0;
         Mret     = 1'b0;
+        Sret     = 1'b0;
+        Sfence   = 1'b0;
+        CsrFl    = 1'b0;
+        Amo      = 1'b0;
         Ecall    = 1'b0;
         Ebreak   = 1'b0;
         legal    = 1'b1;
@@ -199,16 +247,26 @@ module rv32i_control_unit import rv32i_pkg::*; #(
 
             OP_SYSTEM: begin
                 if (funct3 == 3'b000) begin
-                    // wfi is a legal nop: the spec lets it return at once
+                    // wfi is a legal nop: the spec lets it return at once (below M, with TW
+                    // set, it traps instead: a time limit of zero)
                     Ecall  = instr == INSN_ECALL;
                     Ebreak = instr == INSN_EBREAK;
-                    Mret   = instr == INSN_MRET;
-                    legal  = Ecall || Ebreak || Mret || instr == INSN_WFI;
+                    Mret   = instr == INSN_MRET && is_m;
+                    Sret   = MMU && instr == INSN_SRET && (is_m || (priv == PRV_S && !tsr));
+                    Sfence = MMU && (instr & SFENCE_MASK) == SFENCE_BITS &&
+                             (is_m || (priv == PRV_S && !tvm));
+                    legal  = Ecall || Ebreak || Mret || Sret || Sfence ||
+                             (instr == INSN_WFI && (is_m || !tw));
+                    if (Sfence) begin
+                        imm_fmt = IMM_4;
+                        Jump    = 1'b1;
+                    end
                 end else begin
                     // funct3 100 is not a CSR op. The top two address bits 11 mean read-only
-                    legal    = funct3 != 3'b100 && csr_exists(csr_addr) &&
+                    legal    = funct3 != 3'b100 && csr_ok &&
                                !(csr_addr[11:10] == 2'b11 && csr_writes);
                     Csr      = 1'b1;
+                    CsrFl    = MMU && csr_addr == CSR_SATP;
                     RegWrite = 1'b1;
                     uses_rs1 = !funct3[2];          // csrrwi/si/ci take uimm from the rs1 field
                 end
@@ -226,6 +284,20 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 uses_rs2 = funct3 != 3'b001;
             end
 
+            // A extension: an address in rs1 alone (IMM_Z), word size (funct3 010). lr loads,
+            // sc stores and writes rd (0 if it stored), amo* load into rd and store
+            OP_AMO: begin
+                legal    = A_EXT && funct3 == 3'b010 && (amo_lr || amo_sc || amo_rmw);
+                Amo      = 1'b1;
+                ALUSrcB  = 1'b1;
+                imm_fmt  = IMM_Z;
+                RegWrite = 1'b1;
+                MemRead  = !amo_sc;
+                MemWrite = !amo_lr;
+                WBSel    = amo_sc ? 2'b00 : 2'b01;
+                uses_rs1 = 1'b1;
+                uses_rs2 = !amo_lr;
+            end
             default: legal = 1'b0;
         endcase
 
@@ -242,6 +314,11 @@ module rv32i_control_unit import rv32i_pkg::*; #(
             Mdu      = 1'b0;
             Nn       = 1'b0;
             Csr      = 1'b0;
+            CsrFl    = 1'b0;
+            Amo      = 1'b0;
+            Sfence   = 1'b0;
+            Sret     = 1'b0;
+            Mret     = 1'b0;
         end
     end
 

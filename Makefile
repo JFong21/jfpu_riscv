@@ -35,7 +35,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache rv32i_mmu
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
@@ -244,6 +244,26 @@ debug-sim:
 
 debug-test: $(FW_BUILD)/gdb_demo.elf $(FW_BUILD)/recurse.hex debug-sim
 	tests/debug/run_gdb_test.sh $(FW_BUILD)/gdb_demo.elf $(DBG_OBJ_DIR)/debug_sim $(FW_BUILD)/recurse.hex
+
+# ---- the core built for an operating system (docs/mmu.md): caches, MMU (S/U modes, Sv32), A
+# extension, with a 128 MB memory model on the cache port (tb/tb_sys.cpp). sys-test runs
+# riscv-tests (fetched at a fixed commit by tests/sys/riscv_tests.sh) and the directed tests in
+# tests/sys. SYS_PARAMS adds -G overrides, SYS_ARGS plusargs (+rand for random memory timing)
+SYS_OBJ_DIR := $(SIM_DIR)/sys_obj$(VARIANT)
+SYS_GFLAGS  := -GIMEM_SYNC=1 -GDMEM_SYNC=1 -GICACHE_SETS=256 -GDCACHE_SETS=256 -GMMU=1 -GA_EXT=1
+SYS_PARAMS  ?=
+SYS_ARGS    ?=
+
+.PHONY: sys-sim sys-test
+sys-sim:
+	@mkdir -p $(SIM_DIR)
+	verilator --cc --exe --build -j 0 -O2 --trace --public-flat-rw -Wno-fatal -Wno-lint -Wno-style \
+		--top-module rv32i_core -Mdir $(SYS_OBJ_DIR) +define+RV_TRACE $(SYS_GFLAGS) $(SYS_PARAMS) \
+		$(FW_RTL) $(abspath $(TB_DIR)/tb_sys.cpp) -o sys_sim > $(SYS_OBJ_DIR).log 2>&1 \
+		|| { tail -30 $(SYS_OBJ_DIR).log; false; }
+
+sys-test: sys-sim
+	tests/sys/riscv_tests.sh $(SYS_OBJ_DIR)/sys_sim $(SYS_ARGS)
 
 clean:
 	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)

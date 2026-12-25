@@ -21,6 +21,25 @@
 //   mcycle/minstret (+h), and the read-only cycle/time/instret (+h) user shadows
 //   mvendorid, marchid, mimpid, mhartid, mconfigptr, mstatush read 0
 //
+// MMU adds S and U modes and Sv32 (docs/mmu.md). The privilege level (priv) is a flop here;
+// a trap goes to M unless it comes from below M and medeleg/mideleg hand it to S. Added:
+//   mstatus   SIE (1), SPIE (5), SPP (8), MPP (12:11) is 11, 01 or 00 (10 written keeps the old
+//             value), MPRV (17), SUM (18), MXR (19), TVM (20), TW (21), TSR (22)
+//   sstatus   S-mode's view: SIE, SPIE, SPP, SUM, MXR
+//   medeleg   exceptions 0-9, 12, 13, 15 delegable (11, ecall from M, never is)
+//   mideleg   SSI (1), STI (5), SEI (9)
+//   mie/mip   SSIE/SSIP (1), STIE/STIP (5), SEIE/SEIP (9). M-mode writes SSIP, STIP, SEIP
+//             (software makes those; there is no supervisor interrupt line), S-mode SSIP
+//   sie/sip   mie/mip through mideleg
+//   stvec, sscratch, sepc, scause, stval   like their M twins
+//   satp      MODE (31) and PPN (21:0); ASID reads 0 (none)
+//   mcounteren, scounteren   CY, TM, IR (bits 0-2): may S, U read cycle, time, instret
+//   pmpcfg0-15, pmpaddr0-63  exist and read 0: no PMP entries (the spec's way of having none)
+// Interrupts: an M-level one (not delegated) is taken below M, or in M with MIE; a delegated
+// one below S, or in S with SIE, never in M. M-level ones first, then each level in the
+// spec's order: external, software, timer.
+// With MMU = 0 none of it is built: priv is M for good, and everything reads as before.
+//
 // DEBUG adds what the debugger needs (docs/debug.md), reached only through the dbg_csr_* port
 // (the debug module's abstract commands, while the core is halted):
 //   dcsr      ebreakm (15), cause (8:6), step (2); prv reads 3, xdebugver 4. stepie, stopcount
@@ -34,7 +53,9 @@
 module rv32i_csr import rv32i_pkg::*; #(
     parameter bit M_EXT = 1'b1,
     parameter bit NN_EXT = 1'b1,
-    parameter bit DEBUG = 1'b0
+    parameter bit DEBUG = 1'b0,
+    parameter bit MMU = 1'b0,
+    parameter bit A_EXT = 1'b0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -53,7 +74,9 @@ module rv32i_csr import rv32i_pkg::*; #(
     input  logic [3:0]  trap_code,
     input  logic [31:0] trap_pc,
     input  logic [31:0] trap_tval,
+    input  logic [3:0]  exc_code,      // the exception EX would take, for trap_vector (MMU)
     input  logic        mret,
+    input  logic        sret,          // MMU
     input  logic        retire,        // an instruction leaves EX for MEM: minstret counts it
 
     input  logic        irq_soft,
@@ -65,6 +88,20 @@ module rv32i_csr import rv32i_pkg::*; #(
     output logic [3:0]  irq_code,
     output logic [31:0] trap_vector,   // where a trap taken this cycle goes
     output logic [31:0] mepc_o,        // where mret goes
+    output logic [31:0] sepc_o,        // where sret goes (MMU)
+
+    // MMU: the state the rest of the core translates and decodes with. All flops
+    output logic [1:0]  priv,          // the current privilege level
+    output logic [1:0]  dpriv,         // the level loads and stores run at (mstatus.MPRV)
+    output logic        satp_mode,     // Sv32 on
+    output logic [21:0] satp_ppn,
+    output logic        st_sum,
+    output logic        st_mxr,
+    output logic        st_tvm,
+    output logic        st_tw,
+    output logic        st_tsr,
+    output logic [2:0]  cnt_en,        // cycle, time, instret readable at this level
+    input  logic        dbg_resume,    // the debugger resumes: priv goes back to dcsr.prv
 
     // debug (DEBUG). dbg_enter: the instruction in EX (trap_pc) is halted instead of run
     input  logic        dbg_mode,      // halted, or on the way there: trap_vector is dpc
@@ -87,7 +124,11 @@ module rv32i_csr import rv32i_pkg::*; #(
 
     // MXL=1 (32-bit), I, M with M_EXT, X (a non-standard extension, Xjfnn) with NN_EXT
     localparam logic [31:0] MISA = 32'h4000_0100 | (M_EXT ? 32'h0000_1000 : 32'h0) |
-                                   (NN_EXT ? 32'h0080_0000 : 32'h0);
+                                   (NN_EXT ? 32'h0080_0000 : 32'h0) |
+                                   (MMU ? 32'h0014_0000 : 32'h0) |       // S, U
+                                   (A_EXT ? 32'h0000_0001 : 32'h0);
+    localparam logic [15:0] MEDELEG_W = 16'hB3FF;     // the exceptions S-mode may be handed
+    localparam logic [11:0] MIDELEG_W = 12'h222;      // SSI, STI, SEI
 
     logic        mstatus_mie, mstatus_mpie;
     logic        mie_msie, mie_mtie, mie_meie;
@@ -99,30 +140,96 @@ module rv32i_csr import rv32i_pkg::*; #(
     logic [3:0]  mcause_code;
     logic [63:0] mcycle, minstret;
 
-    logic [31:0] mstatus_r, mie_r, mip_r;
-    assign mstatus_r = {19'd0, 2'b11, 3'd0, mstatus_mpie, 3'd0, mstatus_mie, 3'd0};
-    assign mie_r     = {20'd0, mie_meie, 3'd0, mie_mtie, 3'd0, mie_msie, 3'd0};
-    assign mip_r     = {20'd0, irq_ext,  3'd0, irq_timer, 3'd0, irq_soft, 3'd0};
+    // MMU state (tied off without it, so the reads and the interrupt logic below come out as
+    // they were for an M-only core)
+    logic [1:0]  priv_r, mpp_r;
+    logic        st_sie, st_spie, st_spp, st_mprv;
+    logic        mie_ssie, mie_stie, mie_seie, ssip_r, stip_r, seip_r;
+    logic [15:0] medeleg;
+    logic [11:0] mideleg;
+    logic [29:0] stvec_base, sepc;
+    logic        stvec_vec, scause_irq;
+    logic [3:0]  scause_code;
+    logic [31:0] sscratch, stval;
+    logic [2:0]  mcen, scen;
+    logic [1:0]  dbg_prv;           // dcsr.prv (DEBUG): the level the core halted in
+
+    logic [31:0] mstatus_r, mie_r, mip_r, sstatus_r;
+    assign mstatus_r = {9'd0, st_tsr, st_tw, st_tvm, st_mxr, st_sum, st_mprv, 4'd0, mpp_r, 2'd0,
+                        st_spp, mstatus_mpie, 1'b0, st_spie, 1'b0, mstatus_mie, 1'b0, st_sie, 1'b0};
+    assign sstatus_r = {12'd0, st_mxr, st_sum, 9'd0, st_spp, 2'd0, st_spie, 3'd0, st_sie, 1'b0};
+    assign mie_r     = {20'd0, mie_meie, 1'b0, mie_seie, 1'b0, mie_mtie, 1'b0, mie_stie, 1'b0,
+                        mie_msie, 1'b0, mie_ssie, 1'b0};
+    assign mip_r     = {20'd0, irq_ext,  1'b0, seip_r, 1'b0, irq_timer, 1'b0, stip_r, 1'b0,
+                        irq_soft, 1'b0, ssip_r, 1'b0};
+
+    assign priv      = priv_r;
+    assign dpriv     = (st_mprv && priv_r == PRV_M) ? mpp_r : priv_r;
+    assign cnt_en    = priv_r == PRV_M ? 3'b111 : priv_r == PRV_S ? mcen : (mcen & scen);
 
     // ---------------------------------------------------------------- interrupts
-    // fixed priority, the spec's order: external, software, timer
-    logic msi, mti, mei;
-    assign msi = irq_soft  && mie_msie;
-    assign mti = irq_timer && mie_mtie;
-    assign mei = irq_ext   && mie_meie;
+    // fixed priority, the spec's order: external, software, timer; M-level ones before
+    // delegated ones (see the header). Without MMU only the M bits exist and m_en is MIE
+    logic [11:0] pend, m_pend, s_pend;
+    logic        m_en, s_en, m_any;
+    logic [3:0]  m_code, s_code;
+    assign pend   = mie_r[11:0] & mip_r[11:0];
+    assign m_en   = priv_r != PRV_M || mstatus_mie;
+    assign s_en   = priv_r == PRV_U || (priv_r == PRV_S && st_sie);
+    assign m_pend = pend & ~mideleg & {12{m_en}};
+    assign s_pend = pend &  mideleg & {12{s_en}};
+    assign m_any  = |m_pend;
+
+    function automatic logic [3:0] pick(input logic [11:0] p);
+        return p[IRQ_MEI] ? IRQ_MEI : p[IRQ_MSI] ? IRQ_MSI : p[IRQ_MTI] ? IRQ_MTI :
+               p[IRQ_SEI] ? IRQ_SEI : p[IRQ_SSI] ? IRQ_SSI : IRQ_STI;
+    endfunction
+    assign m_code = pick(m_pend);
+    assign s_code = pick(s_pend);
 
     // dcsr.step (stepie = 0): no interrupts while the debugger single-steps
     logic step_r;
-    assign irq_pending = mstatus_mie && (msi || mti || mei) && !(DEBUG && step_r);
-    assign irq_code    = mei ? IRQ_MEI : msi ? IRQ_MSI : IRQ_MTI;
+    assign irq_pending = (m_any || |s_pend) && !(DEBUG && step_r);
+    assign irq_code    = m_any ? m_code : s_code;
 
-    // an exception, or an interrupt in direct mode, goes to BASE. irq_pending decides which
-    // kind a trap is (rv32i_datapath gives an interrupt priority), so this needs no trap input
-    logic [29:0] dpc_r;
+    // where a trap goes: S-mode if it comes from below M and is delegated. irq_pending decides
+    // which kind a trap is (rv32i_datapath gives an interrupt priority), so the vector needs no
+    // trap input; for an exception it does need the code
+    logic        irq_to_s, exc_to_s, to_s, t_s;
+    assign irq_to_s = MMU && !m_any;
+    assign exc_to_s = MMU && priv_r != PRV_M && medeleg[exc_code];
+    assign to_s     = irq_pending ? irq_to_s : exc_to_s;
+    assign t_s      = trap_irq ? irq_to_s : (MMU && priv_r != PRV_M && medeleg[trap_code]);
+
+    // an exception, or an interrupt in direct mode, goes to BASE
+    logic [29:0] dpc_r, v_base;
+    logic        v_vec;
+    assign v_base      = to_s ? stvec_base : mtvec_base;
+    assign v_vec       = to_s ? stvec_vec  : mtvec_vec;
     assign trap_vector = (DEBUG && dbg_mode) ? {dpc_r, 2'b00} :
-                         {mtvec_base + ((irq_pending && mtvec_vec) ? {26'd0, irq_code} : 30'd0),
-                          2'b00};
+                         {v_base + ((irq_pending && v_vec) ? {26'd0, irq_code} : 30'd0), 2'b00};
     assign mepc_o      = {mepc, 2'b00};
+    assign sepc_o      = {sepc, 2'b00};
+
+    // the CSRs MMU adds (the PMP ones read 0)
+    function automatic logic [31:0] mmu_rdata(input logic [11:0] a);
+        case (a)
+            CSR_SSTATUS:    return sstatus_r;
+            CSR_SIE:        return mie_r & {20'd0, mideleg};
+            CSR_STVEC:      return {stvec_base, 1'b0, stvec_vec};
+            CSR_SCOUNTEREN: return {29'd0, scen};
+            CSR_SSCRATCH:   return sscratch;
+            CSR_SEPC:       return {sepc, 2'b00};
+            CSR_SCAUSE:     return {scause_irq, 27'd0, scause_code};
+            CSR_STVAL:      return stval;
+            CSR_SIP:        return mip_r & {20'd0, mideleg};
+            CSR_SATP:       return {satp_mode, 9'd0, satp_ppn};
+            CSR_MEDELEG:    return {16'd0, medeleg};
+            CSR_MIDELEG:    return {20'd0, mideleg};
+            CSR_MCOUNTEREN: return {29'd0, mcen};
+            default:        return 32'd0;
+        endcase
+    endfunction
 
     // ---------------------------------------------------------------- read
     always_comb begin
@@ -142,9 +249,10 @@ module rv32i_csr import rv32i_pkg::*; #(
             CSR_MINSTRETH, CSR_INSTRETH: csr_rdata = minstret[63:32];
             CSR_TIME:      csr_rdata = mtime[31:0];
             CSR_TIMEH:     csr_rdata = mtime[63:32];
-            default:       csr_rdata = 32'd0;               // the read-zero ones
+            default:       csr_rdata = MMU ? mmu_rdata(csr_addr) : 32'd0;  // the read-zero ones
         endcase
     end
+
 
     // ---------------------------------------------------------------- write
     // csrrs/csrrc with x0 (or uimm 0) only read; csrrw always writes
@@ -183,6 +291,22 @@ module rv32i_csr import rv32i_pkg::*; #(
     assign w_mcycleh   = wr_a && wa == CSR_MCYCLEH;
     assign w_minstret  = wr_a && wa == CSR_MINSTRET;
     assign w_minstreth = wr_a && wa == CSR_MINSTRETH;
+    logic w_sstatus, w_sie, w_stvec, w_scen, w_sscratch, w_sepc, w_scause, w_stval, w_sip;
+    logic w_satp, w_medeleg, w_mideleg, w_mcen, w_mip;
+    assign w_sstatus   = MMU && wr_a && wa == CSR_SSTATUS;
+    assign w_sie       = MMU && wr_a && wa == CSR_SIE;
+    assign w_stvec     = MMU && wr_a && wa == CSR_STVEC;
+    assign w_scen      = MMU && wr_a && wa == CSR_SCOUNTEREN;
+    assign w_sscratch  = MMU && wr_a && wa == CSR_SSCRATCH;
+    assign w_sepc      = MMU && wr_a && wa == CSR_SEPC;
+    assign w_scause    = MMU && wr_a && wa == CSR_SCAUSE;
+    assign w_stval     = MMU && wr_a && wa == CSR_STVAL;
+    assign w_sip       = MMU && wr_a && wa == CSR_SIP;
+    assign w_satp      = MMU && wr_a && wa == CSR_SATP;
+    assign w_medeleg   = MMU && wr_a && wa == CSR_MEDELEG;
+    assign w_mideleg   = MMU && wr_a && wa == CSR_MIDELEG;
+    assign w_mcen      = MMU && wr_a && wa == CSR_MCOUNTEREN;
+    assign w_mip       = MMU && wr_a && wa == CSR_MIP;      // M-mode's SSIP, STIP, SEIP
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -202,7 +326,7 @@ module rv32i_csr import rv32i_pkg::*; #(
             minstret     <= '0;
         end else begin
             // a trap and a CSR write never land together: the trap kills the CSR instruction
-            if (trap) begin
+            if (trap && !t_s) begin
                 mstatus_mpie <= mstatus_mie;
                 mstatus_mie  <= 1'b0;
                 mepc         <= trap_pc[31:2];
@@ -246,6 +370,159 @@ module rv32i_csr import rv32i_pkg::*; #(
         end
     end
 
+    // ---------------------------------------------------------------- MMU state
+    // trap and xret effects on the M fields are in the block above; these are the rest
+    generate
+        if (MMU) begin : g_smode
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    priv_r      <= PRV_M;
+                    mpp_r       <= PRV_M;
+                    st_sie      <= 1'b0;
+                    st_spie     <= 1'b0;
+                    st_spp      <= 1'b0;
+                    st_mprv     <= 1'b0;
+                    st_sum      <= 1'b0;
+                    st_mxr      <= 1'b0;
+                    st_tvm      <= 1'b0;
+                    st_tw       <= 1'b0;
+                    st_tsr      <= 1'b0;
+                    mie_ssie    <= 1'b0;
+                    mie_stie    <= 1'b0;
+                    mie_seie    <= 1'b0;
+                    ssip_r      <= 1'b0;
+                    stip_r      <= 1'b0;
+                    seip_r      <= 1'b0;
+                    medeleg     <= '0;
+                    mideleg     <= '0;
+                    stvec_base  <= '0;
+                    stvec_vec   <= 1'b0;
+                    sscratch    <= '0;
+                    sepc        <= '0;
+                    scause_irq  <= 1'b0;
+                    scause_code <= '0;
+                    stval       <= '0;
+                    satp_mode   <= 1'b0;
+                    satp_ppn    <= '0;
+                    mcen        <= '0;
+                    scen        <= '0;
+                end else begin
+                    if (trap && t_s) begin
+                        st_spie     <= st_sie;
+                        st_sie      <= 1'b0;
+                        st_spp      <= priv_r[0];
+                        priv_r      <= PRV_S;
+                        sepc        <= trap_pc[31:2];
+                        scause_irq  <= trap_irq;
+                        scause_code <= trap_code;
+                        stval       <= trap_tval;
+                    end else if (trap) begin
+                        mpp_r       <= priv_r;
+                        priv_r      <= PRV_M;
+                    end else if (mret) begin
+                        priv_r      <= mpp_r;
+                        mpp_r       <= PRV_U;
+                        if (mpp_r != PRV_M) st_mprv <= 1'b0;
+                    end else if (sret) begin
+                        priv_r      <= {1'b0, st_spp};
+                        st_sie      <= st_spie;
+                        st_spie     <= 1'b1;
+                        st_spp      <= 1'b0;
+                        st_mprv     <= 1'b0;
+                    end else if (DEBUG && dbg_resume) begin
+                        priv_r      <= dbg_prv;
+                    end
+
+                    if (w_mstatus) begin
+                        st_sie  <= wd[1];
+                        st_spie <= wd[5];
+                        st_spp  <= wd[8];
+                        if (wd[12:11] != 2'b10) mpp_r <= wd[12:11];
+                        st_mprv <= wd[17];
+                        st_sum  <= wd[18];
+                        st_mxr  <= wd[19];
+                        st_tvm  <= wd[20];
+                        st_tw   <= wd[21];
+                        st_tsr  <= wd[22];
+                    end
+                    if (w_sstatus) begin
+                        st_sie  <= wd[1];
+                        st_spie <= wd[5];
+                        st_spp  <= wd[8];
+                        st_sum  <= wd[18];
+                        st_mxr  <= wd[19];
+                    end
+                    if (w_mie) begin
+                        mie_ssie <= wd[1];
+                        mie_stie <= wd[5];
+                        mie_seie <= wd[9];
+                    end
+                    if (w_sie) begin
+                        if (mideleg[1]) mie_ssie <= wd[1];
+                        if (mideleg[5]) mie_stie <= wd[5];
+                        if (mideleg[9]) mie_seie <= wd[9];
+                    end
+                    if (w_mip) begin
+                        ssip_r <= wd[1];
+                        stip_r <= wd[5];
+                        seip_r <= wd[9];
+                    end
+                    if (w_sip && mideleg[1]) ssip_r <= wd[1];
+                    if (w_medeleg) medeleg <= wd[15:0] & MEDELEG_W;
+                    if (w_mideleg) mideleg <= wd[11:0] & MIDELEG_W;
+                    if (w_stvec) begin
+                        stvec_base <= wd[31:2];
+                        stvec_vec  <= wd[0];
+                    end
+                    if (w_sscratch) sscratch <= wd;
+                    if (w_sepc)     sepc     <= wd[31:2];
+                    if (w_scause) begin
+                        scause_irq  <= wd[31];
+                        scause_code <= wd[3:0];
+                    end
+                    if (w_stval)    stval    <= wd;
+                    if (w_satp) begin
+                        satp_mode <= wd[31];
+                        satp_ppn  <= wd[21:0];
+                    end
+                    if (w_mcen)     mcen     <= wd[2:0];
+                    if (w_scen)     scen     <= wd[2:0];
+                end
+            end
+        end else begin : g_no_smode
+            assign priv_r      = PRV_M;
+            assign mpp_r       = PRV_M;
+            assign st_sie      = 1'b0;
+            assign st_spie     = 1'b0;
+            assign st_spp      = 1'b0;
+            assign st_mprv     = 1'b0;
+            assign st_sum      = 1'b0;
+            assign st_mxr      = 1'b0;
+            assign st_tvm      = 1'b0;
+            assign st_tw       = 1'b0;
+            assign st_tsr      = 1'b0;
+            assign mie_ssie    = 1'b0;
+            assign mie_stie    = 1'b0;
+            assign mie_seie    = 1'b0;
+            assign ssip_r      = 1'b0;
+            assign stip_r      = 1'b0;
+            assign seip_r      = 1'b0;
+            assign medeleg     = '0;
+            assign mideleg     = '0;
+            assign stvec_base  = '0;
+            assign stvec_vec   = 1'b0;
+            assign sscratch    = '0;
+            assign sepc        = '0;
+            assign scause_irq  = 1'b0;
+            assign scause_code = '0;
+            assign stval       = '0;
+            assign satp_mode   = 1'b0;
+            assign satp_ppn    = '0;
+            assign mcen        = '0;
+            assign scen        = '0;
+        end
+    endgenerate
+
     // ---------------------------------------------------------------- debug
     generate
         if (DEBUG) begin : g_dbg
@@ -254,6 +531,8 @@ module rv32i_csr import rv32i_pkg::*; #(
             logic                   tsel;
             logic [NTRIG-1:0]       t_hit, t_m, t_x, t_st, t_ld;
             logic [NTRIG-1:0][31:0] t_addr;
+            logic [1:0]             prv_r;     // dcsr.prv: always M without MMU
+            assign dbg_prv = prv_r;
 
             // what a debugger can read: everything an instruction can, and the debug CSRs
             always_comb begin
@@ -275,7 +554,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_TIME:      dbg_csr_rdata = mtime[31:0];
                     CSR_TIMEH:     dbg_csr_rdata = mtime[63:32];
                     CSR_DCSR:      dbg_csr_rdata = {4'd4, 12'd0, ebreakm_r, 6'd0, cause_r, 3'd0,
-                                                    step_r, 2'b11};
+                                                    step_r, prv_r};
                     CSR_DPC:       dbg_csr_rdata = {dpc_r, 2'b00};
                     CSR_TSELECT:   dbg_csr_rdata = {31'd0, tsel};
                     CSR_TDATA1:    dbg_csr_rdata = {4'd2, 1'b1, 6'd0, t_hit[tsel], 4'd0, 4'd1, 5'd0,
@@ -283,8 +562,10 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_TDATA2:    dbg_csr_rdata = t_addr[tsel];
                     CSR_TINFO:     dbg_csr_rdata = 32'h0000_0004;     // type 2 (mcontrol) only
                     default: begin
-                        dbg_csr_rdata = 32'd0;
-                        dbg_csr_err   = !csr_exists(dbg_csr_addr);   // the read-zero ones are fine
+                        dbg_csr_rdata = MMU ? mmu_rdata(dbg_csr_addr) : 32'd0;
+                        // the read-zero ones are fine
+                        dbg_csr_err   = !csr_exists(dbg_csr_addr) &&
+                                        !(MMU && csr_exists_mmu(dbg_csr_addr));
                     end
                 endcase
                 // read-only (address bits 11:10 = 11): only reads
@@ -295,6 +576,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                 if (!rst_n) begin
                     ebreakm_r <= 1'b0;
                     step_r    <= 1'b0;
+                    prv_r     <= PRV_M;
                     cause_r   <= 3'd0;
                     dpc_r     <= '0;
                     tsel      <= 1'b0;
@@ -306,6 +588,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                     t_addr    <= '0;
                 end else begin
                     if (dbg_enter) begin
+                        if (MMU) prv_r <= priv_r;
                         dpc_r   <= trap_pc[31:2];
                         cause_r <= dbg_cause;
                         if (dbg_cause == DBG_TRIGGER) t_hit <= t_hit | dbg_hit;
@@ -315,6 +598,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                             CSR_DCSR: begin
                                 ebreakm_r <= dbg_csr_wdata[15];
                                 step_r    <= dbg_csr_wdata[2];
+                                if (MMU && dbg_csr_wdata[1:0] != 2'b10) prv_r <= dbg_csr_wdata[1:0];
                             end
                             CSR_DPC:     dpc_r <= dbg_csr_wdata[31:2];
                             CSR_TSELECT: tsel  <= dbg_csr_wdata[0];
@@ -339,6 +623,7 @@ module rv32i_csr import rv32i_pkg::*; #(
             assign trig_ld      = t_m & t_ld;
             assign trig_addr    = t_addr;
         end else begin : g_no_dbg
+            assign dbg_prv       = PRV_M;
             assign step_r        = 1'b0;
             assign dpc_r         = '0;
             assign dbg_csr_rdata = '0;

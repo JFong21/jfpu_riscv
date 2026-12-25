@@ -46,6 +46,19 @@
 // (ID/EX's control bits, refetch_q), and nothing that steers the PC waits on the tag compare.
 // A redirect from EX is older, and wins: it drops the refetch.
 //
+// MMU (docs/mmu.md): S and U modes and Sv32 translation (rv32i_mmu). A translated fetch looks
+// the pc up in the instruction TLB in IF; ID sees the result from flops: a miss is a refetch
+// (the walker is asked for the page, like an instruction cache line), a page that may not be
+// executed, or one the walk found nothing for, turns the instruction into a trap (instruction
+// page fault, or access fault), and a hit gives the physical address the instruction cache
+// checks its tag against. A translated load or store, and every lr/sc/amo (A_EXT), takes the
+// multi-cycle path in EX ("translated loads and stores, atomics" there): it latches its
+// address, looks it up in the data TLB, waits for the walker if it has to, and only then
+// commits with the physical address, or traps; an amo also reads memory before it commits.
+// Untranslated loads and stores (M-mode, or satp off) go through EX as before, cycle for cycle.
+// sret, sfence.vma (a jump to pc + 4 that empties the TLBs) and CSR writes to satp (a refetch of
+// pc + 4) round it out; rv32i_csr keeps the privilege level and decides where traps go.
+//
 // fence.i (FENCEI): decoded as a jump to pc + 4 (rv32i_control_unit), so everything fetched behind
 // it is dropped and fetched again; it never goes in the branch predictor. Fence marks it in
 // EX/MEM, where rv32i_core holds the pipeline (mem_stall) while it cleans the data cache and
@@ -59,7 +72,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
     parameter int BTB_ENTRIES = 32, // branch target buffer size; 0 builds no predictor
     parameter bit DEBUG = 1'b0,     // halt/resume/step, register access, triggers (rv32i_dm)
     parameter bit ICACHE = 1'b0,    // fetch can miss (if_miss): rv32i_icache
-    parameter bit FENCEI = 1'b0     // fence.i is legal, and marked for MEM (Fence)
+    parameter bit FENCEI = 1'b0,    // fence.i is legal, and marked for MEM (Fence)
+    parameter bit MMU = 1'b0,       // S and U modes, Sv32 (rv32i_mmu)
+    parameter bit A_EXT = 1'b0,     // lr/sc/amo
+    parameter int ITLB_ENTRIES = 8,
+    parameter int DTLB_ENTRIES = 8,
+    // the address map, for the MMU's checks: a translated fetch must come from the cached
+    // region, and lr/sc/amo must not go to the IO window
+    parameter logic [31:0] IO_BASE    = 32'h1000_0000,
+    parameter logic [31:0] IO_MASK    = 32'hF000_0000,
+    parameter logic [31:0] CACHE_BASE = 32'h8000_0000,
+    parameter logic [31:0] CACHE_MASK = 32'hF800_0000
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -103,7 +126,17 @@ module rv32i_datapath import rv32i_pkg::*; #(
     output logic [31:0]  if_fill_addr,
     output logic         if_issue,          // the instruction in ID moves on to EX (not a miss)
     // fence.i (FENCEI): it is in MEM; rv32i_core holds mem_stall until the caches are in step
-    output logic         fence_mem
+    output logic         fence_mem,
+
+    // MMU: the instruction in ID was fetched translated (if_xl), from physical address if_pa
+    // (rv32i_core checks the instruction cache tag against it); flops
+    output logic         if_xl,
+    output logic [31:0]  if_pa,
+    // the walker's page-table reads, which rv32i_core puts on the data bus
+    output logic         w_req,
+    output logic [31:0]  w_addr,
+    input  logic         w_ack,
+    input  logic [31:0]  w_rdata
 );
 
     if_id_t  if_id_d,  if_id_q;
@@ -138,6 +171,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic             resume_go_q, step_armed_q, step_done_q;
     logic [NTRIG-1:0] dtrig_hit, dbg_hit;
     logic [2:0]       dbg_cause;
+
+    // MMU state from rv32i_csr (all flops), and the instruction TLB's lookup in IF
+    logic [1:0]  priv, dpriv;
+    logic        satp_mode, st_sum, st_mxr, st_tvm, st_tw, st_tsr;
+    logic [21:0] satp_ppn;
+    logic [2:0]  cnt_en;
+    logic        i_xl, i_hit, i_pf, i_wf, i_af;
+    logic [19:0] i_pa;
 
     // IF stage
     logic [31:0] pc, pc_next, pc_plus_4;
@@ -202,6 +243,24 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] id_instr;
     logic [31:0] id_raw;        // the same before the valid gate: see the register numbers in ID
 
+    // ---- MMU, fetch (see the header). From IF/ID's flops:
+    //   id_tmiss  the instruction TLB didn't have the page: refetch, and ask the walker
+    //   id_ipf    instruction page fault: not executable at this level, or the walk found nothing
+    //   id_iaf    instruction access fault: the walk hit an access fault, or the page is
+    //             outside the cached region (only that is fetched translated)
+    // A faulting instruction decodes as a nop and goes to EX as a trap
+    logic id_xl, id_tmiss, id_ipf, id_iaf, id_ifault;
+    logic [31:0] id_pa;
+    assign id_xl     = MMU && if_id_q.xl;
+    assign id_pa     = {if_id_q.it_pa, if_id_q.pc[11:0]};
+    assign id_tmiss  = id_xl && !if_id_q.it_hit && !if_id_q.it_wf;
+    assign id_ipf    = id_xl && (if_id_q.it_hit ? if_id_q.it_pf : (if_id_q.it_wf && !if_id_q.it_pf));
+    assign id_iaf    = id_xl && (if_id_q.it_hit ? (!if_id_q.it_pf && (id_pa & CACHE_MASK) != CACHE_BASE)
+                                                : (if_id_q.it_wf && if_id_q.it_pf));
+    assign id_ifault = id_ipf || id_iaf;
+    assign if_xl     = id_xl;
+    assign if_pa     = id_pa;
+
     generate
         if (IMEM_SYNC) begin : g_imem_sync
             // the BRAM's read register is IF/ID's instruction field - it clocks mem[pc] on the
@@ -213,19 +272,24 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign imem_addr = (load_use || mem_stall || ex_busy) ? if_id_q.pc : pc;
 
             // a flushed or reset IF/ID has valid=0, and the BRAM output under it is stale
-            assign id_instr = if_id_q.valid ? imem_rdata : 32'h00000013;
+            assign id_instr = (if_id_q.valid && !id_ifault) ? imem_rdata : 32'h00000013;
             assign id_raw   = imem_rdata;
         end else begin : g_imem_async
             assign imem_addr = pc;
 
             // same valid gate as the sync side: the flush leaves instr alone, so this
             // is what makes a killed instruction inert here
-            assign id_instr  = if_id_q.valid ? if_id_q.instr : 32'h00000013;
+            assign id_instr  = (if_id_q.valid && !id_ifault) ? if_id_q.instr : 32'h00000013;
             assign id_raw    = if_id_q.instr;
         end
     endgenerate
 
     assign if_id_d = '{
+        xl:        MMU && i_xl,
+        it_hit:    i_hit,
+        it_pf:     i_hit ? i_pf : i_af,       // with it_wf: the walk's fault was an access fault
+        it_wf:     i_wf,
+        it_pa:     i_pa,
         bp_hit:    bp_hit,
         bp_taken:  bp_taken,
         bp_ctr:    bp_ctr,
@@ -258,6 +322,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [1:0] WBSel;
     logic       uses_rs1, uses_rs2;
     logic       Mdu, Nn, Csr, Mret, Ecall, Ebreak, Illegal;
+    logic       Sret, Sfence, CsrFl, Amo;
 
     assign opcode    = id_instr[6:0];
     assign id_funct3 = id_instr[14:12];
@@ -270,11 +335,21 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign id_rs2    = id_raw[24:20];
     assign id_rd     = id_instr[11:7];
 
-    rv32i_control_unit #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .FENCEI(FENCEI)) u_control_unit (
+    rv32i_control_unit #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .FENCEI(FENCEI), .MMU(MMU),
+                         .A_EXT(A_EXT)) u_control_unit (
         .opcode      (opcode   ),
         .funct3      (id_funct3),
         .funct7      (funct7   ),
         .instr       (id_instr ),
+        .priv        (priv     ),
+        .tvm         (st_tvm   ),
+        .tw          (st_tw    ),
+        .tsr         (st_tsr   ),
+        .cnt_en      (cnt_en   ),
+        .Sret        (Sret     ),
+        .Sfence      (Sfence   ),
+        .CsrFl       (CsrFl    ),
+        .Amo         (Amo      ),
 
         .ALUOp       (ALUOp    ),
         .ALUSrcA     (ALUSrcA  ),
@@ -356,6 +431,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
         dbg_base:  id_base,
         uses_rs1:  uses_rs1,
         uses_rs2:  uses_rs2,
+        Amo:       Amo,
+        Sret:      Sret,
+        Sfence:    Sfence,
+        CsrFl:     CsrFl,
         pc:        if_id_q.pc,
         pc_plus_4: if_id_q.pc_plus_4,
         rs1_val:   rd1,
@@ -379,8 +458,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
         Nn:        Nn,
         Csr:       Csr,
         Mret:      Mret,
-        Trap:      Illegal || Ecall || Ebreak,
-        TrapCause: Illegal ? EXC_ILLEGAL : Ebreak ? EXC_EBREAK : EXC_ECALL,
+        // ecall's cause is 8 + the privilege level: 11 from M, 9 from S, 8 from U
+        Trap:      Illegal || Ecall || Ebreak || id_ifault,
+        TrapCause: id_ifault ? (id_ipf ? EXC_IPAGE : EXC_IACCESS) :
+                   Illegal ? EXC_ILLEGAL : Ebreak ? EXC_EBREAK : {2'b10, priv},
         instr:     id_instr,
         valid:     if_id_q.valid
     };
@@ -399,18 +480,26 @@ module rv32i_datapath import rv32i_pkg::*; #(
         return ld && (rd != 5'd0) && ((u1 && rd == rs1) || (u2 && rd == rs2));
     endfunction
     logic hit_mem_q, hit_wb_q, ex_reads_mem, ex_reads_wb, load_use_ref;
+    // an amo's read goes down the pipe as a micro-op (valid low) while the amo itself waits in
+    // EX, and has delivered its data by the time anything younger reaches ID/EX (see
+    // "translated loads and stores, atomics"): so neither the micro-op nor the amo counts as a
+    // load here. Every real load in EX/MEM or MEM/WB has valid high
+    logic id_ex_ld;
+    assign id_ex_ld     = id_ex_q.MemRead && !(id_ex_q.Amo && id_ex_q.MemWrite);
     assign ex_reads_mem = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
-                                ex_mem_q.MemRead, ex_mem_q.rd);
+                                ex_mem_q.MemRead && ex_mem_q.valid, ex_mem_q.rd);
     assign ex_reads_wb  = reads(id_ex_q.uses_rs1, id_ex_q.uses_rs2, id_ex_q.rs1, id_ex_q.rs2,
-                                mem_wb_q.RegWrite && mem_wb_q.WBSel == 2'b01, mem_wb_q.rd);
+                                mem_wb_q.RegWrite && mem_wb_q.WBSel == 2'b01 && mem_wb_q.valid,
+                                mem_wb_q.rd);
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             hit_mem_q <= 1'b0;
             hit_wb_q  <= 1'b0;
         end else if (!mem_stall) begin
             if (id_ex_en) begin
-                hit_mem_q <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, id_ex_q.MemRead, id_ex_q.rd);
-                hit_wb_q  <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, ex_mem_q.MemRead, ex_mem_q.rd);
+                hit_mem_q <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2, id_ex_ld, id_ex_q.rd);
+                hit_wb_q  <= reads(uses_rs1, uses_rs2, id_rs1, id_rs2,
+                                   ex_mem_q.MemRead && ex_mem_q.valid, ex_mem_q.rd);
             end else begin
                 hit_mem_q <= 1'b0;
                 hit_wb_q  <= ex_reads_mem;
@@ -445,10 +534,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     //            PC is the missed one, and whatever is in ID meanwhile is dropped too
     // While IF/ID holds (pc_en low) the missed instruction just stays in ID, read again every
     // cycle (IMEM_SYNC re-reads if_id_q.pc), and goes on once it hits
-    assign id_miss      = ICACHE && if_id_q.valid && if_miss;
+    // MMU: a TLB miss is a miss too, but its request goes to the walker; a fetch fault isn't
+    // one (it goes on to EX as a trap)
+    logic i_req;
+    assign id_miss      = ICACHE && if_id_q.valid && !id_ifault && (id_tmiss || if_miss);
     assign id_kill      = ICACHE && (id_miss || refetch_q);
-    assign if_fill_req  = id_miss && !refetch_q;
-    assign if_fill_addr = if_id_q.pc;
+    assign if_fill_req  = id_miss && !refetch_q && !id_tmiss;
+    assign i_req        = id_miss && !refetch_q &&  id_tmiss;
+    assign if_fill_addr = id_xl ? id_pa : if_id_q.pc;
     assign if_issue     = if_id_q.valid && !id_kill && id_ex_en;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -566,6 +659,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     //     to the trap vector. So the redirect itself gets no later; the late part only reaches
     //     the trap's CSR writes and the EX/MEM valid bit
     logic        irq_pending, ex_go, irq_take, exc_take, trap, mret_take, retire;
+    logic        sret_take, fl_take;
+    logic [31:0] sepc;
     logic        ls_mis, jmp_mis, br_mis, exc_early, early_take, br_mis_take;
     logic [1:0]  ea;
     logic [3:0]  irq_code, exc_code, trap_code;
@@ -577,6 +672,131 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // nothing in EX commits while the pipeline is frozen, while an M instruction waits, or
     // while EX waits on a load (its operands aren't in yet)
     assign ex_go = ex_v && !mem_stall && !ex_busy && !load_use;
+
+    // ---- translated loads and stores, atomics (MMU / A_EXT, docs/mmu.md)
+    // A load or store that is translated (xl_d: S or U mode, or M with MPRV, and satp on), and
+    // every lr/sc/amo, waits in EX over several cycles (xm_busy, like an M instruction):
+    //   X_ADDR  its operands are in: latch the address (va_q) and the store data or rs2 (sd_q)
+    //   X_LOOK  look va_q up in the data TLB and register what X_CHK needs: hit, fault, the
+    //           physical address (untranslated: va_q itself), is it in the IO window, does it
+    //           match the lr reservation
+    //   X_CHK   decide, from those flops: misaligned, page fault or access fault traps (EX isn't
+    //           busy then, so it is taken like any exception); a TLB miss goes to X_WALK; an
+    //           amo, or an sc that will store, to X_MOP; anything else commits right here, with
+    //           the physical address
+    //   X_WALK  the walker fills the TLB (back to X_LOOK) or reports a fault (X_CHK traps)
+    //   X_MOP   a micro-op goes into EX/MEM with valid low: an amo's read, which writes rd with
+    //           the old value the way a load does; an sc's rd = 0
+    //   X_AMEM, X_AWB   the amo's read goes through MEM and WB, and its data is kept (amo_old_q)
+    //   X_FIN   commit: the store (amo: old <op> rs2; sc: rs2), and nothing else
+    // From X_MOP on it can't be stopped (amo_lock): rd is already written, so an interrupt or a
+    // debug halt waits until it retires. Nothing can fault by then. A missed access goes to the
+    // walker, whose page-table reads use the data bus while MEM is empty (EX sends it bubbles).
+    // Untranslated plain loads and stores never come here, and run exactly as they always did
+    typedef enum logic [2:0] {X_ADDR, X_LOOK, X_CHK, X_WALK, X_MOP, X_AMEM, X_AWB, X_FIN} xs_t;
+    xs_t         xs;
+    logic        xl_d, xmem, xm_busy, amo_lock, x_rmw, x_sc, x_lr, x_mop, x_adv;
+    logic [31:0] va_q, sd_q, xk_pa_q, amo_old_q, x_sd, x_res;
+    logic        xk_hit_q, xk_pf_q, xk_io_q, xk_sc_q;
+    logic [1:0]  dflt_q;
+    logic        x_mis, x_miss, x_pf, x_af, x_exc, x_goon, chk_busy, xm_exc;
+    logic [3:0]  xm_code;
+    logic        res_v;                     // the lr reservation
+    logic [29:0] res_a;
+    logic        d_hit, d_pf, d_done, d_req;
+    logic [31:0] d_pa;
+    logic [1:0]  d_flt;
+
+    assign xl_d   = MMU && satp_mode && dpriv != PRV_M;
+    assign x_rmw  = id_ex_q.Amo &&  id_ex_q.MemRead &&  id_ex_q.MemWrite;
+    assign x_sc   = id_ex_q.Amo && !id_ex_q.MemRead;
+    assign x_lr   = id_ex_q.Amo && !id_ex_q.MemWrite;
+    // a replay (bp_rp) is killed before it does anything: it never starts
+    assign xmem   = (MMU || A_EXT) && ex_v && (id_ex_q.MemRead || id_ex_q.MemWrite) &&
+                    (xl_d || id_ex_q.Amo) && !bp_rp;
+
+    // X_CHK, all from flops. The order is the spec's: misaligned, then page fault, then access
+    // fault (a missing translation is looked for first: it may turn into either)
+    assign x_mis  = id_ex_q.funct3[1:0] == 2'b10 ? |va_q[1:0] :
+                    id_ex_q.funct3[1:0] == 2'b01 ?  va_q[0]   : 1'b0;
+    assign x_miss = xl_d && !xk_hit_q && dflt_q == 2'd0;
+    assign x_pf   = xl_d && (dflt_q == 2'd1 || (xk_hit_q && xk_pf_q && dflt_q == 2'd0));
+    assign x_af   = (xl_d && dflt_q == 2'd2) || (id_ex_q.Amo && xk_io_q);
+    assign x_exc  = x_mis || (!x_miss && (x_pf || x_af));
+    assign x_goon = !x_exc && !x_miss && (x_rmw || (x_sc && xk_sc_q));
+    assign chk_busy = (x_miss && !x_mis) || x_goon;
+    assign xm_exc = xmem && xs == X_CHK && x_exc;
+    assign xm_code = x_mis ? (id_ex_q.MemWrite ? EXC_SMISALIGN : EXC_LMISALIGN) :
+                     x_pf  ? (id_ex_q.MemWrite ? EXC_SPAGE     : EXC_LPAGE)     :
+                             (id_ex_q.MemWrite ? EXC_SACCESS   : EXC_LACCESS);
+
+    assign xm_busy  = xmem && (xs == X_CHK ? chk_busy : xs != X_FIN);
+    assign amo_lock = xmem && (xs == X_MOP || xs == X_AMEM || xs == X_AWB || xs == X_FIN);
+    assign x_mop    = xmem && xs == X_MOP;
+    assign d_req    = xmem && xs == X_WALK;
+    assign x_adv    = id_ex_en || id_ex_flush;  // EX takes something new
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            xs     <= X_ADDR;
+            dflt_q <= 2'd0;
+        end else if (x_adv || !xmem) begin
+            xs     <= X_ADDR;
+            dflt_q <= 2'd0;
+        end else if (xs == X_WALK) begin
+            // d_done is a one-cycle pulse: taken even while the bus holds the pipeline
+            if (d_done) begin
+                dflt_q <= d_flt;
+                xs     <= d_flt == 2'd0 ? X_LOOK : X_CHK;
+            end
+        end else if (!mem_stall) begin
+            case (xs)
+                X_ADDR:  if (!load_use) xs <= X_LOOK;
+                X_LOOK:  xs <= X_CHK;
+                X_CHK:   if (x_miss && !x_mis) xs <= X_WALK;
+                         else if (x_goon)      xs <= X_MOP;
+                X_MOP:   xs <= x_rmw ? X_AMEM : X_FIN;
+                X_AMEM:  xs <= X_AWB;
+                X_AWB:   xs <= X_FIN;
+                default: ;
+            endcase
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (xmem && xs == X_ADDR && !load_use && !mem_stall) begin
+            va_q <= alu_result;
+            sd_q <= op_b;
+        end
+        if (xmem && xs == X_LOOK && !mem_stall) begin
+            xk_hit_q <= !xl_d || d_hit;
+            xk_pf_q  <= xl_d && d_pf;
+            xk_pa_q  <= xl_d ? d_pa : va_q;
+            xk_io_q  <= ((xl_d ? d_pa : va_q) & IO_MASK) == IO_BASE;
+            xk_sc_q  <= res_v && res_a == (xl_d ? d_pa[31:2] : va_q[31:2]);
+        end
+        if (xmem && xs == X_AWB && !mem_stall) amo_old_q <= dmem_rdata;
+    end
+
+    function automatic logic [31:0] amo_op(input logic [4:0] f, input logic [31:0] m,
+                                           input logic [31:0] r);
+        case (f)
+            5'b00001: return r;                                            // amoswap
+            5'b00000: return m + r;                                        // amoadd
+            5'b00100: return m ^ r;                                        // amoxor
+            5'b01100: return m & r;                                        // amoand
+            5'b01000: return m | r;                                        // amoor
+            5'b10000: return ($signed(m) < $signed(r)) ? m : r;            // amomin
+            5'b10100: return ($signed(m) < $signed(r)) ? r : m;            // amomax
+            5'b11000: return (m < r) ? m : r;                              // amominu
+            default:  return (m < r) ? r : m;                              // amomaxu
+        endcase
+    endfunction
+
+    // what goes down the pipe: the micro-op, or the instruction itself as it commits
+    assign x_sd  = (xs == X_FIN && x_rmw) ? amo_op(id_ex_q.instr[31:27], amo_old_q, sd_q) : sd_q;
+    assign x_res = x_mop ? (x_sc ? 32'd0 : xk_pa_q) :
+                   (x_sc && xs == X_CHK) ? 32'd1 : xk_pa_q;    // an sc that fails: rd = 1
 
     // ---- branch prediction, check (and see the lookup in IF)
     // fetch already went on after this instruction to:
@@ -599,22 +819,26 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign replay_take    = ex_go && bp_rp && !irq_pending && !dbg_early;
 
     assign ea      = op_a[1:0] + id_ex_q.imm[1:0];
-    assign ls_mis  = (id_ex_q.MemRead || id_ex_q.MemWrite) &&
+    assign ls_mis  = !xmem && (id_ex_q.MemRead || id_ex_q.MemWrite) &&
                      (id_ex_q.funct3[1:0] == 2'b01 ? ea[0] :        // lh, lhu, sh
                       id_ex_q.funct3[1:0] == 2'b10 ? |ea   : 1'b0); // lw, sw
     assign jmp_mis = id_ex_q.Jump   && redirect_target[1];
     assign br_mis  = id_ex_q.Branch && redirect_target[1];
-    assign exc_early = id_ex_q.Trap || ls_mis || jmp_mis;
+    assign exc_early = id_ex_q.Trap || ls_mis || jmp_mis || xm_exc;
 
-    assign irq_take    = ex_go && irq_pending && !dbg_early;
+    assign irq_take    = ex_go && irq_pending && !dbg_early && !amo_lock;
     assign early_take  = ex_go && !irq_pending && !dbg_early && !bp_rp && exc_early;
     assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis && bp_redirect;
     assign exc_take    = early_take || br_mis_take;
     assign trap        = irq_take || exc_take;
     assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !dbg_early && !bp_rp;
+    assign sret_take   = ex_go && id_ex_q.Sret && !irq_pending && !dbg_early && !bp_rp;
+    // a CSR instruction on satp refetches pc + 4 (what's behind it was fetched with the old one)
+    assign fl_take     = ex_go && id_ex_q.CsrFl && !irq_pending && !dbg_early && !bp_rp;
 
     assign exc_code  = id_ex_q.Trap             ? id_ex_q.TrapCause :
                        (jmp_mis || br_mis)      ? EXC_IMISALIGN     :
+                       xm_exc                   ? xm_code           :
                        id_ex_q.MemWrite         ? EXC_SMISALIGN     : EXC_LMISALIGN;
     assign trap_code = irq_take ? irq_code : exc_code;
     // mtval: the instruction bits for an illegal one (only the low 16 for a 16-bit-length
@@ -623,21 +847,27 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign exc_tval  = id_ex_q.Trap ?
                            (id_ex_q.TrapCause == EXC_ILLEGAL ? (id_ex_q.instr[1:0] == 2'b11 ? id_ex_q.instr
                                                                : {16'd0, id_ex_q.instr[15:0]}) :
-                            id_ex_q.TrapCause == EXC_EBREAK  ? id_ex_q.pc : 32'd0) :
-                       (jmp_mis || br_mis) ? redirect_target : alu_result;
+                            (id_ex_q.TrapCause == EXC_EBREAK || id_ex_q.TrapCause == EXC_IPAGE ||
+                             id_ex_q.TrapCause == EXC_IACCESS) ? id_ex_q.pc : 32'd0) :
+                       (jmp_mis || br_mis) ? redirect_target :
+                       xm_exc              ? va_q            : alu_result;
     assign trap_tval = irq_take ? 32'd0 : exc_tval;
 
     // a trap that isn't a misaligned branch, an mret, or a replay: known early, and it
     // redirects. A misaligned branch redirects through redirect_taken, to the trap vector
     // (never predicted, see bp_ok, so bp_pt is low for one and bp_redirect is redirect_taken)
     // resume_take (debug): back to dpc, which is trap_vector while dbg_mode
-    assign sys_redirect        = irq_take || early_take || mret_take || replay_take || resume_take;
-    assign sys_target          = mret_take ? mepc : trap_vector;
+    // fl_take (MMU, a satp write) refetches pc + 4: a CSR instruction is never a branch, so
+    // bp_pt is low for it and br_mis too, and CsrFl, a flop, joins bp_pt's select
+    assign sys_redirect        = irq_take || early_take || mret_take || sret_take || replay_take ||
+                                 resume_take || fl_take;
+    assign sys_target          = (mret_take || sret_take) ? (id_ex_q.Sret ? sepc : mepc) : trap_vector;
     assign redirect_any        = sys_redirect || bp_redirect;
-    assign redirect_any_target = (irq_take || early_take || mret_take || resume_take) ? sys_target :
+    assign redirect_any_target = (irq_take || early_take || mret_take || sret_take || resume_take) ?
+                                                                         sys_target :
                                  bp_rp                                 ? id_ex_q.pc       :
                                  br_mis                                ? sys_target       :
-                                 bp_pt                                 ? id_ex_q.pc_plus_4 :
+                                 (bp_pt || id_ex_q.CsrFl)              ? id_ex_q.pc_plus_4 :
                                                                          redirect_target;
     assign retire              = ex_go && !trap && !replay_take && !dbg_take;
 
@@ -661,9 +891,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
     always_comb
         for (int i = 0; i < NTRIG; i++)
             dtrig_hit[i] = ((id_ex_q.MemRead && trig_ld[i]) || (id_ex_q.MemWrite && trig_st[i])) &&
-                           op_a == id_ex_q.dbg_base[i];
-    assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !irq_pending && !bp_rp;
-    assign dbg_take   = ex_go && (dbg_early || dbg_dtrig);
+                           // the multi-cycle path compares the address it latched
+                           (xmem ? va_q == trig_addr[i] : op_a == id_ex_q.dbg_base[i]);
+    assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !xm_exc && !irq_pending && !bp_rp;
+    assign dbg_take   = ex_go && (dbg_early || dbg_dtrig) && !amo_lock;
     // a load/store trigger that matches outranks ebreak, haltreq and step too, even when one
     // of those is what halts (cause and tdata1.hit are only written with the halt, so this
     // late term reaches the CSR write data and nothing else)
@@ -728,7 +959,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic bp_bj, bp_match, ex_fencei;
     // fence.i is a jump to pc + 4 here, but not a jal: bp_ok would never accept it
     assign ex_fencei = FENCEI && id_ex_q.Jump && id_ex_q.instr[6:0] == OP_FENCE;
-    assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc && !ex_fencei);
+    // sfence.vma (MMU) is a jump to pc + 4 the same way
+    assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc && !ex_fencei &&
+                                         !(MMU && id_ex_q.Sfence));
     assign bp_match = id_ex_q.bp_hit && id_ex_q.bp_ok;
     assign bpu_en   = (retire && (bp_match || (bp_bj && redirect_taken) || id_ex_q.bp_hit)) ||
                       replay_take;
@@ -737,7 +970,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                       redirect_taken  ? (id_ex_q.bp_ctr == 2'b11 ? 2'b11 : id_ex_q.bp_ctr + 2'b01) :
                                         (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
-    rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG)) u_csr (
+    rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG), .MMU(MMU), .A_EXT(A_EXT)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
         .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp),
@@ -751,7 +984,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .trap_code   (trap_code                 ),
         .trap_pc     (id_ex_q.pc                ),
         .trap_tval   (trap_tval                 ),
+        .exc_code    (exc_code                  ),
         .mret        (mret_take                 ),
+        .sret        (sret_take                 ),
         .retire      (retire                    ),
         .irq_soft    (irq_soft                  ),
         .irq_timer   (irq_timer                 ),
@@ -761,6 +996,18 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .irq_code    (irq_code                  ),
         .trap_vector (trap_vector               ),
         .mepc_o      (mepc                      ),
+        .sepc_o      (sepc                      ),
+        .priv        (priv                      ),
+        .dpriv       (dpriv                     ),
+        .satp_mode   (satp_mode                 ),
+        .satp_ppn    (satp_ppn                  ),
+        .st_sum      (st_sum                    ),
+        .st_mxr      (st_mxr                    ),
+        .st_tvm      (st_tvm                    ),
+        .st_tw       (st_tw                     ),
+        .st_tsr      (st_tsr                    ),
+        .cnt_en      (cnt_en                    ),
+        .dbg_resume  (resume_take               ),
         .dbg_mode    (dbg_mode_q                ),
         .dbg_enter   (dbg_take                  ),
         .dbg_cause   (dbg_cause                 ),
@@ -827,7 +1074,70 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign nnu_result = '0;
         end
     endgenerate
-    assign ex_busy = mdu_busy || nnu_busy;
+    assign ex_busy = mdu_busy || nnu_busy || xm_busy;
+
+    // ---- MMU (rv32i_mmu): the TLBs and the walker. sfence.vma and satp writes empty the TLBs
+    // as they retire; a trap forgets a remembered fetch fault. The lr reservation goes with any
+    // trap or xret too, and an sc always uses it up
+    generate
+        if (MMU) begin : g_mmu
+            rv32i_mmu #(.ITLB(ITLB_ENTRIES), .DTLB(DTLB_ENTRIES)) u_mmu (
+                .clk       (clk                ),
+                .rst_n     (rst_n              ),
+                .priv      (priv               ),
+                .dpriv     (dpriv              ),
+                .satp_mode (satp_mode          ),
+                .satp_ppn  (satp_ppn           ),
+                .sum       (st_sum             ),
+                .mxr       (st_mxr             ),
+                .i_va      (pc                 ),
+                .i_xl      (i_xl               ),
+                .i_hit     (i_hit              ),
+                .i_pf      (i_pf               ),
+                .i_wf      (i_wf               ),
+                .i_af      (i_af               ),
+                .i_pa      (i_pa               ),
+                .i_req     (i_req              ),
+                .i_req_va  (if_id_q.pc         ),
+                .d_va      (va_q               ),
+                .d_st      (id_ex_q.MemWrite   ),
+                .d_hit     (d_hit              ),
+                .d_pf      (d_pf               ),
+                .d_pa      (d_pa               ),
+                .d_req     (d_req              ),
+                .d_done    (d_done             ),
+                .d_flt     (d_flt              ),
+                .flush     (retire && (id_ex_q.Sfence || id_ex_q.CsrFl)),
+                .i_clr     (trap               ),
+                .w_req     (w_req              ),
+                .w_addr    (w_addr             ),
+                .w_ack     (w_ack              ),
+                .w_rdata   (w_rdata            )
+            );
+        end else begin : g_no_mmu
+            assign i_xl   = 1'b0;
+            assign i_hit  = 1'b0;
+            assign i_pf   = 1'b0;
+            assign i_wf   = 1'b0;
+            assign i_af   = 1'b0;
+            assign i_pa   = '0;
+            assign d_hit  = 1'b0;
+            assign d_pf   = 1'b0;
+            assign d_pa   = '0;
+            assign d_done = 1'b0;
+            assign d_flt  = 2'd0;
+            assign w_req  = 1'b0;
+            assign w_addr = '0;
+        end
+    endgenerate
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)                                 res_v <= 1'b0;
+        else if (trap || mret_take || sret_take)    res_v <= 1'b0;
+        else if (retire && xmem && x_lr)            res_v <= 1'b1;
+        else if (retire && xmem && x_sc)            res_v <= 1'b0;
+    end
+    always_ff @(posedge clk) if (retire && xmem && x_lr) res_a <= xk_pa_q[31:2];
 
     // lui/jal/jalr writeback values are already known at EX, so fold them in here
     // otherwise forwarding ex_result hands the consumer raw ALU garbage. a CSR read and an
@@ -836,9 +1146,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // everything else, all from flops, is chosen ahead of it
     logic        ex_alu;
     logic [31:0] ex_side;
-    assign ex_alu = !id_ex_q.Csr && !(M_EXT && id_ex_q.Mdu) && !(NN_EXT && id_ex_q.Nn) && !id_ex_q.WBSel[1];
+    assign ex_alu = !id_ex_q.Csr && !(M_EXT && id_ex_q.Mdu) && !(NN_EXT && id_ex_q.Nn) && !id_ex_q.WBSel[1] &&
+                    !xmem;
     always_comb begin
-        if (id_ex_q.Csr)               ex_side = csr_rdata;
+        if (xmem)                      ex_side = x_res;     // the physical address, or sc's rd
+        else if (id_ex_q.Csr)          ex_side = csr_rdata;
         else if (M_EXT && id_ex_q.Mdu) ex_side = mdu_result;
         else if (NN_EXT && id_ex_q.Nn) ex_side = nnu_result;
         else if (id_ex_q.WBSel[0])     ex_side = id_ex_q.imm;
@@ -855,13 +1167,21 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // bubble each cycle until then
     assign ex_mem_d = '{
         ex_result:  ex_result,
-        store_data: op_b,
+        store_data: xmem ? x_sd : op_b,
         rd:         id_ex_q.rd,
         funct3:     id_ex_q.funct3,
-        WBSel:      id_ex_q.WBSel,
-        RegWrite:   id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq,
-        MemRead:    id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
-        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq,
+        // the multi-cycle path (xmem): nothing goes down while it is busy but its micro-op
+        // (x_mop); as an amo or a storing sc commits (X_FIN) it is a store and nothing else,
+        // and an sc that fails (committing in X_CHK) only writes rd
+        WBSel:      x_mop ? (x_rmw ? 2'b01 : 2'b00) : id_ex_q.WBSel,
+        RegWrite:   x_mop ||
+                    (id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+                     !(xmem && xs == X_FIN)),
+        MemRead:    (x_mop && x_rmw) ||
+                    (id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+                     !xm_busy && !(xmem && xs == X_FIN)),
+        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+                    !xm_busy && !(xmem && x_sc && xs == X_CHK),
         Fence:      ex_fencei && retire,
         valid:      retire
     };
@@ -918,6 +1238,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .WBSel       (mem_wb_q.WBSel    ),
         .wb_data     (wb_data           )
     );
+
+`ifdef RV_TRACE
+    // simulation only (tb_sys with +rvtrace): every instruction that retires, every trap
+    bit rv_trace;
+    initial rv_trace = $test$plusargs("rvtrace");
+    always_ff @(posedge clk) if (rst_n && rv_trace) begin
+        if (retire)
+            $display("R %08h %08h p%0d", id_ex_q.pc, id_ex_q.instr, priv);
+        if (trap)
+            $display("T %08h cause %0d%s tval %08h -> %08h", id_ex_q.pc, trap_code,
+                     irq_take ? " irq" : "", trap_tval, redirect_any_target);
+    end
+`endif
 
 `ifdef BP_TRACE
     // simulation only: one line per retired branch or jump, for sizing the predictor offline
