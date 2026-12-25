@@ -404,8 +404,9 @@ module rv32i_tb_top #(
         lu && u_core.dp.ex_mem_q.MemRead && m_rd == 0 &&
             ((ex_u1 && ex_rs1 == 0) || (ex_u2 && ex_rs2 == 0)) &&
             !hz_ex1 && !hz_ex2 && !hz_m1 && !hz_m2,
-        // fwd_wb:load - only when EX uses it: a held instruction's forwarding mux result is dropped
-        !lu && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && u_core.dp.mem_wb_q.WBSel == 2'b01,
+        // fwd_wb:load - only when EX uses it: a held instruction's forwarding mux result is dropped,
+        // and so is the one in EX while the core is halted (dbg_mq: it is flushed, never runs)
+        !lu && !u_core.dp.dbg_mq && (ex_a && fa == 2'b10 || ex_b && fb == 2'b10) && u_core.dp.mem_wb_q.WBSel == 2'b01,
         redir && id_v,                                               // redirect:kills_id
         redir && ex_jalr, redir && ex_jal, redir && ex_br,
         lu && redir,                                                 // stall:with_redirect
