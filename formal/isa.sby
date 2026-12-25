@@ -7,6 +7,8 @@
 # extreme memory configurations at a lower depth (a wait spends cycles without retiring).
 # ic_* tasks (ICACHE=1) let any fetch miss in the instruction cache (rv32i_datapath's refetch);
 # the cache needs IMEM_SYNC=1, so they run i1d1.
+# nn_alu_i0d0: the alu check at depth 14, deep enough for an nn.mac held a cycle or followed
+# by another and then read back (Xjfnn mutants nn_held_counts, nn_wrong_acc)
 [tasks]
 alu_i0d0 bmc alu i0d0
 alu_i0d1 bmc alu i0d1
@@ -65,6 +67,7 @@ coverdbgtrap cdbg
 cover cover
 covertrap ctrap
 coverstall ctrap
+nn_alu_i0d0 bmc alu nn i0d0
 
 [options]
 bmc: mode bmc
@@ -82,6 +85,7 @@ stall: depth 12
 dbg: depth 14
 cdbg: mode cover
 cdbg: depth 14
+nn: depth 14
 
 [engines]
 # The register checks are slow word-level problems for an SMT solver (an hour or more at
@@ -96,6 +100,7 @@ abc: abc bmc3
 
 [script]
 alu_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0
+nn_alu_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0
 alu_i0d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0
 alu_i1d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=0 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0
 alu_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0

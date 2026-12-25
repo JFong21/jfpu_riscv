@@ -6,6 +6,34 @@ Verilator 5.020, cocotb 1.9.2. "Before" is the testbench as it was at `ac740f8`:
 its firmware suite plus its 50 random programs per config, measured with the same
 instruments.
 
+## 2026-12-25: neural-network instructions (Xjfnn)
+
+With `rv32i_nnu` (docs/nn_extension.md) the functional model has **1490 bins**, and
+`make -C dv cov-regress` closes them all: 1490/1490. `rv32i_nnu.sv` itself is at 12/12
+branch, 13/13 line, 771/771 toggle. (The code coverage holes that remain are the debug port
+and the cache port, which this regression doesn't build: `dbg-regress` and `cache-regress`
+cover those.)
+
+- New bins: `op:nn.*`, per-accumulator `nn.<op>:acc0..3`, x0 / same-register corners,
+  dot-product classes (positive, negative, zero, the two extremes, mixed signs), requantize
+  classes (saturate high/low, ReLU to zero, in range both signs, s = 0 and 31, m = 0, junk
+  config bits), `illegal:nn_rd`/`nn_rs2`; the RAW cross gains an `nn` producer and
+  `nn_rs1`/`nn_rs2` consumers (288 cells); 14 `pipe:nn:*` events read off the RTL (operands
+  forwarded into a waiting read or held by a load, the drain wait, interrupts killing an
+  `nn.mac` or waiting for / taken on a read, results forwarded from MEM and WB, back-to-back
+  `nn.mac`), and one illegal one: EX retiring while the unit is busy.
+- The ISS has the four accumulators and the requantizer (`iss.py` `dot4`, `requant`).
+- `rvgen`: `nn()` items with corner operands; the hazard walk's start is `seed * 35`, which
+  reaches all 288 cells in the default 50 seeds. Making room for the new cells shifted the
+  random streams and opened a few holes that had been closed by luck, so those now come up
+  by construction: misaligned branches take turns by kind and each kind's first turn is surely
+  taken (half on a forwarded operand), misaligned loads/stores take turns over op x (RAM, IO,
+  timer), and a `lui`-made load base is word aligned (a halfword/word consumer used to trap
+  instead of completing the pair). The `nn` producer's requantize branch reused the consumer
+  variable for its config register, so those pairs lost their consumer: fixed.
+- Random DV found a real bug: `nn.acc`/`nn.rq` took their operands after the drain wait, when
+  the forwarding producer had left (docs/nn_extension.md).
+
 ## 2026-12-22: the M extension
 
 With `rv32i_mdu` (docs/m_extension.md) the model has **1342 bins** (union of the four configs),

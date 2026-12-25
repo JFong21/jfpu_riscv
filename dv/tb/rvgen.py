@@ -135,6 +135,7 @@ class Gen:
         self.lines = []
         self.label = 0
         self.mis_br = 0                     # misalign(): turns so far (the kind: + seed)
+        self.mis_ls = 0                     # misalign(): load/store turns so far
         self.lits = []
         cand = [f"x{i}" for i in range(1, 27)]
         self.pool = self.r.sample(cand, self.r.randint(8, 14))
@@ -746,16 +747,19 @@ class Gen:
         if k < 0.45:
             # a load or store at a bad offset, in RAM (base sometimes produced right before
             # it, so the faulting address comes through a forward), IO, or the timer
-            op, size = self.r.choice([x for x in LOADS + STORES if x[1] > 1])
+            # op x place take turns (from a seed-dependent start), so each of the 15
+            # misalign:<op>:io / :timer / RAM bins comes up by construction, not by luck
+            kinds = [(x, w) for x in LOADS + STORES if x[1] > 1 for w in range(3)]
+            (op, size), where = kinds[(self.mis_ls + 2 * self.seed) % len(kinds)]
+            self.mis_ls += 1
             bad = self.r.choice([1, 3] if size == 2 else [1, 2, 3])
-            where = self.r.random()
-            if where < 0.6:
+            if where == 0:
                 t = self.reg()
                 self.emit(f"addi {t}, x30, {self.r.randrange(0, DATA_BYTES - 8, 4)}")
                 if self.r.random() < 0.4:
                     self.alu(avoid=(t,))
                 base, off = t, bad
-            elif where < 0.85:
+            elif where == 1:
                 base, off = "x31", self.r.randrange(0, 64, 4) + bad
             else:
                 # a misaligned write to mtimecmp low = 0 would fire the timer at once
@@ -1081,7 +1085,9 @@ class Gen:
                 self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
         elif p == "lui":
             if need == "data":
-                a = (self.alias & ~0xFFF) | (DATA_BASE + self.r.randrange(0, DATA_BYTES - 4))
+                # word aligned, or a halfword/word consumer would take a misaligned trap
+                # instead of completing the pair
+                a = (self.alias & ~0xFFF) | (DATA_BASE + self.r.randrange(0, DATA_BYTES - 4, 4))
                 self.emit(f"lui {r}, %hi({a:#x})")
                 data_off = f"%lo({a:#x})"
             elif need == "code":

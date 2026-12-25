@@ -135,7 +135,7 @@ MUTANTS = {
     # an nn.mac held in EX (load-use, bus wait) counts once per cycle instead of once
     "nn_held_counts": ("rv32i_datapath.sv",
         ".commit   (retire && id_ex_q.Nn         ),", ".commit   (ex_v && id_ex_q.Nn           ),",
-        "alu_i0d0"),
+        "nn_alu_i0d0"),
     "nn_no_drain": ("rv32i_nnu.sv",
         "assign start   = rd_req && !run_q && !done_q && drained && (got_q || take);",
         "assign start   = rd_req && !run_q && !done_q && (got_q || take);", "alu_i0d0"),
@@ -147,7 +147,7 @@ MUTANTS = {
     "nn_no_wait": ("rv32i_datapath.sv",
         "assign ex_busy = mdu_busy || nnu_busy;", "assign ex_busy = mdu_busy;", "alu_i0d0"),
     "nn_wrong_acc": ("rv32i_nnu.sv",
-        "acc[i1] <= acc[i1] + dot;", "acc[i0] <= acc[i0] + dot;", "alu_i0d0"),
+        "acc[i1] <= acc[i1] + dot;", "acc[i0] <= acc[i0] + dot;", "nn_alu_i0d0"),
     # branch prediction (rv32i_btb, docs/branch_prediction.md): each one sends fetch down the
     # wrong path or lets a replayed instruction act. Only correctness: a predictor that guesses
     # badly but is always checked (no pending-update miss, a wrong counter) is invisible here.
