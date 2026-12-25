@@ -134,7 +134,7 @@ class Gen:
         self.length = length * 2 if self.r.random() < 0.25 else length
         self.lines = []
         self.label = 0
-        self.mis_br = seed % len(BRANCH)    # misalign(): which branch kind is next
+        self.mis_br = 0                     # misalign(): turns so far (the kind: + seed)
         self.lits = []
         cand = [f"x{i}" for i in range(1, 27)]
         self.pool = self.r.sample(cand, self.r.randint(8, 14))
@@ -777,17 +777,27 @@ class Gen:
             self.emit(f"jalr {self.r.choice(['x0', self.reg()])}, {self.r.choice([2, 3, -2, 6])}({t})")
         else:
             # taken or not, on random or forwarded operands; only a taken one traps. The kinds
-            # take turns, so each one's taken bin (misalign:<op>_taken) doesn't rest on luck
-            op = BRANCH[self.mis_br % len(BRANCH)]
+            # take turns, and each kind's first turn in a program (and every other one after
+            # it) is surely taken, so its taken bin (misalign:<op>_taken) doesn't rest on luck
+            turn = self.mis_br
+            op = BRANCH[(turn + self.seed) % len(BRANCH)]
             self.mis_br += 1
-            if self.r.random() < 0.3:
+            if (turn // len(BRANCH)) % 2 == 0:
+                if self.r.random() < 0.5:
+                    taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
+                             "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
+                    self.emit(f"{op} {taken}, {lbl}{d:+d}")
+                else:
+                    # the same, with the first operand made right before (forwarded)
+                    a = self.reg()
+                    v, other = {"beq": (0, "x0"), "bge": (0, "x0"), "bgeu": (0, "x0"),
+                                "bne": (1, "x0"), "blt": (-1, "x0"), "bltu": (0, "x31")}[op]
+                    self.emit(f"addi {a}, x0, {v}")
+                    self.emit(f"{op} {a}, {other}, {lbl}{d:+d}")
+            elif self.r.random() < 0.5:
                 a = self.reg()
                 self.alu(rd=a)
                 self.emit(f"{op} {a}, {self.src()}, {lbl}{d:+d}")
-            elif self.r.random() < 0.7:
-                taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
-                         "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
-                self.emit(f"{op} {taken}, {lbl}{d:+d}")
             else:
                 self.emit(f"{op} {self.src()}, {self.src()}, {lbl}{d:+d}")
         # the shadow runs after the trap; the label (and the words around it) never are

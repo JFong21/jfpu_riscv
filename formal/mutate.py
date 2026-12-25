@@ -132,9 +132,10 @@ MUTANTS = {
         "assign irq_take    = ex_go && irq_pending && !dbg_early;",
         "assign irq_take    = (ex_go || ex_v && mdu_busy) && irq_pending && !dbg_early;", "trap_i0d0"),
     # Xjfnn (rv32i_nnu, checked with RV32I_NNU_ALTOPS against the harness's sh_acc)
-    "nn_killed_counts": ("rv32i_datapath.sv",
+    # an nn.mac held in EX (load-use, bus wait) counts once per cycle instead of once
+    "nn_held_counts": ("rv32i_datapath.sv",
         ".commit   (retire && id_ex_q.Nn         ),", ".commit   (ex_v && id_ex_q.Nn           ),",
-        "regtrap_i0d0"),
+        "alu_i0d0"),
     "nn_no_drain": ("rv32i_nnu.sv",
         "assign start   = rd_req && !run_q && !done_q && drained && (got_q || take);",
         "assign start   = rd_req && !run_q && !done_q && (got_q || take);", "alu_i0d0"),
