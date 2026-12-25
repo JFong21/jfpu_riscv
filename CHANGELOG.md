@@ -12,7 +12,7 @@ means a minor bump while this is still 0.x.
   the debugger (regno 0x1020-0x103f). `sw/crt0.S` turns FS on for firmware built with F. Tests:
   `tb_rv32i_fpu` against Berkeley SoftFloat + TestFloat (`tools/softfloat.sh`), `make sys-ftest`
   (riscv-tests `rv32uf` p and v), `tests/asm/fpu.S`, `make debug-ftest`. Formal: `fpu.sby`
-  (the unit against an independent spec), `isa.sby` `f_*` tasks, 9 `f_*` mutants. Not checked
+  (the unit against an independent spec), `isa.sby` `f_*` tasks, 8 `f_*` mutants. Not checked
   in Vivado; the F build's timing estimate is ~13.4 ns against ~9.1 without it
 
 - several harts (docs/smp.md): **new parameters `HARTS`, `HART_ID`** (default 1 / 0: the core as

@@ -148,9 +148,11 @@ another stage in the unit and that core path looked at in Vivado; not done.
 - **Equivalence** (`formal/equiv.sh`): `F_EXT = 0` builds the same logic as before the
   extension: 14,219 points proven, none unproven, for the default core, and 20,339 for a
   caches + MMU + A + debug build.
-- **Mutants** (`formal/mutate.py`, `f_*`): 9 hand-made bugs (hazard flag, the write bypass,
-  `fsw` data, FS Dirty on `flw`, the `frm` check; sign injection, rounding stickies, NV for
-  inf x 0) each fail the task named for them.
+- **Mutants** (`formal/mutate.py`, `f_*`): 8 hand-made bugs (hazard flag, the write bypass,
+  `fsw` data, FS Dirty on `flw`; sign injection, rounding stickies, NV for inf x 0) each fail
+  the task named for them. The illegal-instruction traps F adds (FS Off, dynamic rounding
+  with `frm` 5-7) are not in the formal trap spec; `tests/asm/fpu.S` checks them (an `frm`
+  check moved from 4 to 5 fails its subtest 34).
 
 ## Not done
 
