@@ -17,6 +17,9 @@ whether the pipeline was frozen by a bus wait then. With them those reads are ex
 counts cycles from reset and from the last write, mtime and mip come from the timer model, a
 timer load reads it in MEM (the first cycle after EX that isn't frozen).
 
+Xjfnn (rv32i_nnu, docs/nn_extension.md) is in too: nn() below, with the four accumulators as
+model state. nn.mac writes no register, so it shows up only through a later nn.acc or nn.rq.
+
 The M extension (rv32i_mdu) is in: mdu() below. An M instruction takes several cycles in EX,
 which the clock above already accounts for, since it is the RTL's own EX cycles.
 
@@ -96,6 +99,14 @@ def illegal_reason(ins):
         if f7 in (0, 1) or (f7 == 0x20 and f3 in (0, 5)):      # f7 = 1: the M extension
             return None
         return "funct7"
+    if op == 0x0B:                  # Xjfnn: funct7 00000aa; nn.mac rd = 0, nn.acc rs2 = 0
+        if f7 >> 2:
+            return "funct7"
+        if f3 == 0:
+            return None if (ins >> 7) & 31 == 0 else "nn_rd"
+        if f3 == 1:
+            return None if (ins >> 20) & 31 == 0 else "nn_rs2"
+        return None if f3 == 2 else "funct3"
     if op == 0x0F:                  # fence; fence.i only on a core with caches (CACHE=1)
         return None if f3 == 0 or (f3 == 1 and FENCEI) else "funct3"
     if op == 0x73:
@@ -111,6 +122,20 @@ def illegal_reason(ins):
             return "csr_ro_write"
         return None
     return "opcode"
+
+
+def dot4(a, b):
+    """nn.mac's sum: four signed byte products"""
+    return sum(sext(a >> 8 * i, 8) * sext(b >> 8 * i, 8) for i in range(4))
+
+
+def requant(acc, cfg):
+    """nn.rq: the accelerator's requant (ml/intmodel.py). cfg = m[15:0], s[20:16], relu[24]"""
+    m, s, relu = cfg & 0xFFFF, (cfg >> 16) & 31, (cfg >> 24) & 1
+    p = sext(acc, 32) * m
+    if s:
+        p = (p + (1 << (s - 1))) >> s
+    return max(0 if relu else -128, min(127, p)) & MASK32
 
 
 def mdu(f3, a, b):
@@ -145,6 +170,7 @@ class RV32I:
         self.ram[: len(image)] = image[:RAM_BYTES]
         self.io = [0] * IO_REGS
         self.x = [0] * 32
+        self.nn_acc = [0] * 4                 # Xjfnn's accumulators (rv32i_nnu)
         self.pc = 0
         self.instret = 0        # steps, trapped ones included
         self.retired = 0        # what the core counts: instructions that leave EX, not trapped
@@ -247,7 +273,7 @@ class RV32I:
         n = CSR_NAMES[addr]
         return {
             "mstatus": (3 << 11) | (self.mpie << 7) | (self.mie_bit << 3),
-            "misa": 0x40001100, "mie": self.mie, "mtvec": self.mtvec,
+            "misa": 0x40801100, "mie": self.mie, "mtvec": self.mtvec,
             "mscratch": self.mscratch, "mepc": self.mepc, "mcause": self.mcause,
             "mtval": self.mtval, "minstret": self.minstret & MASK32,
             "minstreth": self.minstret >> 32, "instret": self.minstret & MASK32,
@@ -476,6 +502,13 @@ class RV32I:
             addr = (a + imm_s) & MASK32
             self.store(addr, b, f3)
             events.append(("st", addr, b, f3))
+        elif op == 0x0B:                                # Xjfnn
+            k = f7 & 3
+            if f3 == 0:
+                self.nn_acc[k] = (self.nn_acc[k] + dot4(a, b)) & MASK32
+            else:
+                wr = self.nn_acc[k] if f3 == 1 else requant(self.nn_acc[k], a)
+                self.nn_acc[k] = a if f3 == 1 else b
         elif op == 0x33 and f7 == 1:                    # M extension
             wr = mdu(f3, a, b)
         elif op in (0x13, 0x33):                        # alu

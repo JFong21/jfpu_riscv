@@ -16,6 +16,7 @@ rtl/rv32i_branch_unit.sv
 rtl/rv32i_forwarding_unit.sv
 rtl/rv32i_hazard_unit.sv
 rtl/rv32i_mdu.sv
+rtl/rv32i_nnu.sv
 rtl/rv32i_btb.sv
 rtl/rv32i_icache.sv
 rtl/rv32i_dcache.sv

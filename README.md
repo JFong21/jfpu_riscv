@@ -42,6 +42,11 @@ In order, with a small branch predictor.
   instruction miss refetches like a predicted branch, a data miss holds the pipeline from WB.
   Write-back or write-through (`DC_WB`). `fence.i` (Zifencei) cleans the data cache and
   invalidates the instruction cache. See `docs/caches.md`
+- neural-network instructions (Xjfnn, custom-0): `nn.mac` adds four int8 x int8 products into
+  one of four accumulators inside `rv32i_nnu`, one per cycle; `nn.acc` and `nn.rq` read an
+  accumulator back (raw, or requantized to int8 like the CNN accelerator) and load the next
+  value. The SoC's software MNIST CNN runs 18x faster with them. `NN_EXT=0` leaves them out.
+  See `docs/nn_extension.md`
 
 ## Using it
 
@@ -59,9 +64,10 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `TIMER_EN` / `TIMER_BASE` | 1 / `0x1F00_0000` | the core's own mtime/mtimecmp/msip, 64 KiB that never reach the bus |
 | `TIMER_DIV` | 1 | mtime counts every `TIMER_DIV` clocks |
 | `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
+| `NN_EXT` | 1 | the neural-network instructions (custom-0, `rv32i_nnu`), `docs/nn_extension.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
-| `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
+| `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
 | `DC_WB` | 1 | data cache write-back + allocate (1) or write-through + no-allocate (0) |
 | `CACHE_BASE` / `CACHE_MASK` / `CACHE_ABITS` | `0x8000_0000` / `0xF800_0000` / 27 | the cached region, `(addr & CACHE_MASK) == CACHE_BASE` (the IO window wins), and the memory's address bits |
 

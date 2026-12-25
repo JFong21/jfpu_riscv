@@ -100,6 +100,44 @@ static void check(Vrv32i_control_unit* dut, VerilatedVcdC* tfp, const Vector& v)
     ok ? pass_count++ : fail_count++;
 }
 
+// Xjfnn (custom-0, rv32i_nnu): whole words, since nn.mac and nn.acc check the rd/rs2 fields.
+// Decoded with the default NN_EXT=1
+struct NnVector {
+    const char* name;
+    uint32_t instr;
+    uint32_t nn, illegal, reg_write, uses_rs1, uses_rs2;
+};
+static const NnVector kNn[] = {
+    {"nn.mac acc0",        0x00b5000b, 1, 0, 0, 1, 1},
+    {"nn.mac acc3",        0x06b5000b, 1, 0, 0, 1, 1},
+    {"nn.acc",             0x0205150b, 1, 0, 1, 1, 0},
+    {"nn.rq",              0x02b5250b, 1, 0, 1, 1, 1},
+    {"nn.mac rd!=0",       0x00b5058b, 0, 1, 0, 0, 0},
+    {"nn.acc rs2!=0",      0x00b5150b, 0, 1, 0, 0, 0},
+    {"custom-0 funct3 011",0x00b5350b, 0, 1, 0, 0, 0},
+    {"custom-0 funct3 111",0x00b5750b, 0, 1, 0, 0, 0},
+    {"nn.rq funct7 0000100",0x08b5250b, 0, 1, 0, 0, 0},
+    {"nn.rq funct7 1000000",0x80b5250b, 0, 1, 0, 0, 0},
+};
+
+static void check_nn(Vrv32i_control_unit* dut, VerilatedVcdC* tfp, const NnVector& v) {
+    dut->instr  = v.instr;
+    dut->opcode = v.instr & 0x7F;
+    dut->funct3 = (v.instr >> 12) & 7;
+    dut->funct7 = v.instr >> 25;
+    dut->eval();
+    tfp->dump(sim_time++);
+    bool ok = true;
+    ok &= check_field(dut->Nn,       v.nn,        "Nn",       v.name);
+    ok &= check_field(dut->Illegal,  v.illegal,   "Illegal",  v.name);
+    ok &= check_field(dut->RegWrite, v.reg_write, "RegWrite", v.name);
+    ok &= check_field(dut->uses_rs1, v.uses_rs1,  "uses_rs1", v.name);
+    ok &= check_field(dut->uses_rs2, v.uses_rs2,  "uses_rs2", v.name);
+    ok &= check_field(dut->MemRead | dut->MemWrite | dut->Branch | dut->Jump | dut->Mdu | dut->Csr,
+                      0, "other", v.name);
+    ok ? pass_count++ : fail_count++;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Verilated::traceEverOn(true);
@@ -114,6 +152,7 @@ int main(int argc, char** argv) {
     for (const auto& v : kVectors) {
         check(dut, tfp, v);
     }
+    for (const auto& v : kNn) check_nn(dut, tfp, v);
 
     tfp->close();
     delete tfp;

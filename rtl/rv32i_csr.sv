@@ -13,7 +13,7 @@
 //
 // What exists (anything else is an illegal instruction, see rv32i_pkg csr_exists):
 //   mstatus   MIE (3), MPIE (7); MPP (12:11) reads 11, there is only M-mode
-//   misa      RV32I, plus M with M_EXT, read-only (writes ignored, which WARL allows)
+//   misa      RV32I, plus M with M_EXT and X (non-standard extensions: Xjfnn) with NN_EXT, read-only (writes ignored, which WARL allows)
 //   mie/mip   MSIE/MSIP (3), MTIE/MTIP (7), MEIE/MEIP (11). mip is read-only: each pending
 //             bit follows its source, and the source is cleared at the device
 //   mtvec     BASE (31:2), MODE bit 0: 0 direct, 1 vectored (interrupts go to BASE + 4*cause)
@@ -33,6 +33,7 @@
 
 module rv32i_csr import rv32i_pkg::*; #(
     parameter bit M_EXT = 1'b1,
+    parameter bit NN_EXT = 1'b1,
     parameter bit DEBUG = 1'b0
 )(
     input  logic        clk,
@@ -84,6 +85,10 @@ module rv32i_csr import rv32i_pkg::*; #(
     output logic [NTRIG-1:0][31:0] trig_addr   // their tdata2
 );
 
+    // MXL=1 (32-bit), I, M with M_EXT, X (a non-standard extension, Xjfnn) with NN_EXT
+    localparam logic [31:0] MISA = 32'h4000_0100 | (M_EXT ? 32'h0000_1000 : 32'h0) |
+                                   (NN_EXT ? 32'h0080_0000 : 32'h0);
+
     logic        mstatus_mie, mstatus_mpie;
     logic        mie_msie, mie_mtie, mie_meie;
     logic [29:0] mtvec_base;
@@ -123,7 +128,7 @@ module rv32i_csr import rv32i_pkg::*; #(
     always_comb begin
         case (csr_addr)
             CSR_MSTATUS:   csr_rdata = mstatus_r;
-            CSR_MISA:      csr_rdata = M_EXT ? 32'h4000_1100 : 32'h4000_0100;  // MXL=1 (32-bit), I, M
+            CSR_MISA:      csr_rdata = MISA;
             CSR_MIE:       csr_rdata = mie_r;
             CSR_MTVEC:     csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             CSR_MSCRATCH:  csr_rdata = mscratch;
@@ -255,7 +260,7 @@ module rv32i_csr import rv32i_pkg::*; #(
                 dbg_csr_err = 1'b0;
                 case (dbg_csr_addr)
                     CSR_MSTATUS:   dbg_csr_rdata = mstatus_r;
-                    CSR_MISA:      dbg_csr_rdata = M_EXT ? 32'h4000_1100 : 32'h4000_0100;
+                    CSR_MISA:      dbg_csr_rdata = MISA;
                     CSR_MIE:       dbg_csr_rdata = mie_r;
                     CSR_MTVEC:     dbg_csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
                     CSR_MSCRATCH:  dbg_csr_rdata = mscratch;

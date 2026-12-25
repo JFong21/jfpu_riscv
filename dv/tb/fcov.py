@@ -47,10 +47,12 @@ SHIFTS_R = ["sll", "srl", "sra"]
 SHIFTS_I = ["slli", "srli", "srai"]
 MDU_OPS = {0: "mul", 1: "mulh", 2: "mulhsu", 3: "mulhu", 4: "div", 5: "divu", 6: "rem", 7: "remu"}
 MDU_NAMES = list(MDU_OPS.values())
+NN_OPS = {0: "nn.mac", 1: "nn.acc", 2: "nn.rq"}        # Xjfnn (rv32i_nnu), custom-0
+NN_NAMES = list(NN_OPS.values())
 CSR_OPS = {1: "csrrw", 2: "csrrs", 3: "csrrc", 5: "csrrwi", 6: "csrrsi", 7: "csrrci"}
 ALL_OPS = (R_NAMES + I_NAMES + list(LD_OPS.values()) + list(ST_OPS.values())
            + list(BR_OPS.values()) + ["lui", "auipc", "jal", "jalr", "fence", "ecall", "ebreak",
-                                      "mret", "wfi"] + list(CSR_OPS.values()) + MDU_NAMES)
+                                      "mret", "wfi"] + list(CSR_OPS.values()) + MDU_NAMES + NN_NAMES)
 
 # rv32i_pkg's CSR list. writes to the read-only ones (address bits 11:10 = 11) are illegal
 CSR_NAMES = {
@@ -63,7 +65,7 @@ CSR_NAMES = {
 }
 CSR_WRITABLE = [n for a, n in CSR_NAMES.items() if a >> 10 != 3]
 ILLEGAL_KINDS = ["compressed", "zero", "opcode", "funct3", "funct7", "system", "csr_addr",
-                 "csr_ro_write"]
+                 "csr_ro_write", "nn_rd", "nn_rs2"]
 TIMER_BASE = 0x1F000000
 TIMER_REGS = {0x0000: "msip", 0x4000: "mtimecmp", 0x4004: "mtimecmp", 0xBFF8: "mtime",
               0xBFFC: "mtime"}
@@ -82,6 +84,8 @@ class Insn:
         n, cls = None, None
         if op == 0x33 and self.f7 == 1:
             n, cls = MDU_OPS[self.f3], "mdu"
+        elif op == 0x0B:
+            n, cls = NN_OPS.get(self.f3), "nn"
         elif op == 0x33:
             n, cls = R_OPS.get((self.f3, self.f7)), "alu_rr"
         elif op == 0x13:
@@ -124,10 +128,10 @@ class Insn:
             self.imm = w >> 20                     # the CSR address
         self.name, self.cls = n, cls
         csr_reg = cls == "csr" and not self.f3 & 4
-        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr", "mdu") or csr_reg
-        self.uses2 = cls in ("alu_rr", "store", "branch", "mdu")
+        self.uses1 = cls in ("alu_rr", "alu_ri", "load", "store", "branch", "jalr", "mdu", "nn") or csr_reg
+        self.uses2 = cls in ("alu_rr", "store", "branch", "mdu") or (cls == "nn" and self.f3 != 1)
         self.writes = cls in ("alu_rr", "alu_ri", "load", "lui", "auipc", "jal", "jalr", "csr",
-                              "mdu")
+                              "mdu") or (cls == "nn" and self.f3 != 0)
 
 
 # ---------------------------------------------------------------- value classes
@@ -165,9 +169,9 @@ def shamt_class(v, reg=False):
 
 
 # ---------------------------------------------------------------- the RAW cross
-PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu"]
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu", "nn"]
 CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
-             "jalr_base", "mdu_rs1", "mdu_rs2"]
+             "jalr_base", "mdu_rs1", "mdu_rs2", "nn_rs1", "nn_rs2"]
 DISTANCES = [1, 2, 3]
 
 
@@ -262,6 +266,19 @@ PIPE_EVENTS = [
     "bp:pending_miss",                      # IF's pc is in the table but its update is waiting
     "bp:replay",                            # never: the table disagreed with the program
     "bp:stale",                             # never: a hit that isn't the instruction put in
+    # Xjfnn (rv32i_nnu, docs/nn_extension.md). "rd op" = nn.acc or nn.rq, which waits in EX
+    "nn:mac_back_to_back",                  # an nn.mac retires right behind another
+    "nn:mac_fwd",                           # an nn.mac's operand forwarded as it retires
+    "nn:mac_held",                          # an nn.mac waits in EX (bus wait or load-use)
+    "nn:irq_kills_mac",                     # an interrupt taken on an nn.mac: it must not count
+    "nn:drain_wait",                        # a rd op waits for older nn.macs to land
+    "nn:start_held",                        # a bus wait or load-use delays a rd op's start
+    "nn:start_fwd",                         # a rd op's operand forwarded as it starts
+    "nn:irq_waits",                         # an interrupt comes due while a rd op waits
+    "nn:irq_takes_rd",                      # ... and is taken on it: the accumulator keeps its value
+    "nn:result_fwd:mem", "nn:result_fwd:wb",    # nn.acc/nn.rq result forwarded on
+    "nn:acc_done", "nn:rq_done",            # each kind retired
+    "nn:busy_retire",                       # never: EX commits or traps while a rd op waits
 ]
 
 # bins that only exist in one memory config: dmem sync (LATE_LOAD) or async
@@ -276,6 +293,7 @@ ILLEGAL = {
     "wait:stb_while_waiting": "a second Wishbone request went out before the first was acked",
     "mdu:busy_redirect": "nothing may redirect while an M instruction waits in EX",
     "mdu:busy_retire": "EX must not commit or trap while its M instruction has no result",
+    "nn:busy_retire": "EX must not commit or trap while its nn.acc/nn.rq has no result",
     "bp:replay": "a replay means a table entry didn't match the (read-only) program",
     "bp:stale": "a table hit must be the same branch or jal that was put in",
 }
@@ -340,6 +358,16 @@ class Coverage:
               for s in ("pp", "pn", "np", "nn")]
         b += ["mul:wide", "mulhu:hi_nonzero", "divu:big_divisor", "remu:big_divisor",
               "div:exact", "rem:nonzero"]
+        # Xjfnn: every accumulator for each op, register corners, the dot product's and
+        # requant's corners
+        b += [f"{n}:acc{k}" for n in NN_NAMES for k in range(4)]
+        b += ["nn.mac:rs1_x0", "nn.mac:rs2_x0", "nn.mac:rs1_eq_rs2",
+              "nn.acc:rd_x0", "nn.acc:rs1_x0", "nn.acc:rd_eq_rs1",
+              "nn.rq:rd_x0", "nn.rq:rs2_x0", "nn.rq:rd_eq_rs1"]
+        b += ["nn.mac:dot_pos", "nn.mac:dot_neg", "nn.mac:dot_zero", "nn.mac:dot_max",
+              "nn.mac:dot_min", "nn.mac:mixed_signs"]
+        b += ["nn.rq:sat_hi", "nn.rq:sat_lo", "nn.rq:relu_zero", "nn.rq:in_range_neg",
+              "nn.rq:in_range_pos", "nn.rq:s0", "nn.rq:s31", "nn.rq:m0", "nn.rq:junk_cfg_bits"]
         # result corners
         b += ["add:ovf", "add:carry", "add:res_zero", "addi:ovf", "addi:carry", "addi:res_zero",
               "sub:ovf", "sub:borrow", "sub:res_zero"]
@@ -456,6 +484,8 @@ class Coverage:
                 H[f"{n}:rs1_eq_rs2"] += 1
             H[f"{n}:b:{val_class(b)}"] += 1
             self._mdu_result(n, a, b)
+        elif i.cls == "nn":
+            self._nn(i, n, a, b, res)
         elif i.cls == "alu_ri":
             self._alu_common(i, n, a)
             if n in SHIFTS_I:
@@ -604,6 +634,58 @@ class Coverage:
         if n == "rem" and abs(sa) % abs(sb):
             H["rem:nonzero"] += 1
 
+    def _nn(self, i, n, a, b, res):
+        H = self.bins
+        H[f"{n}:acc{i.f7 & 3}"] += 1
+        if n == "nn.mac":
+            if i.rs1 == 0:
+                H["nn.mac:rs1_x0"] += 1
+            if i.rs2 == 0:
+                H["nn.mac:rs2_x0"] += 1
+            if i.rs1 == i.rs2:
+                H["nn.mac:rs1_eq_rs2"] += 1
+            prods = [sext(a >> 8 * k, 8) * sext(b >> 8 * k, 8) for k in range(4)]
+            d = sum(prods)
+            H["nn.mac:dot_zero" if d == 0 else ("nn.mac:dot_pos" if d > 0 else "nn.mac:dot_neg")] += 1
+            if d == 4 * 128 * 128:
+                H["nn.mac:dot_max"] += 1
+            if d == -4 * 128 * 127:
+                H["nn.mac:dot_min"] += 1
+            if any(p > 0 for p in prods) and any(p < 0 for p in prods):
+                H["nn.mac:mixed_signs"] += 1
+            return
+        if i.rd == 0:
+            H[f"{n}:rd_x0"] += 1
+        if i.rd and i.rd == i.rs1:
+            H[f"{n}:rd_eq_rs1"] += 1
+        if n == "nn.acc":
+            if i.rs1 == 0:
+                H["nn.acc:rs1_x0"] += 1
+            return
+        if i.rs2 == 0:
+            H["nn.rq:rs2_x0"] += 1
+        s, relu = (a >> 16) & 31, (a >> 24) & 1
+        if s == 0:
+            H["nn.rq:s0"] += 1
+        if s == 31:
+            H["nn.rq:s31"] += 1
+        if a & 0xFFFF == 0:
+            H["nn.rq:m0"] += 1
+        if a & 0xFEE00000:
+            H["nn.rq:junk_cfg_bits"] += 1
+        if res is not None:
+            r = s32(res)
+            if r == 127:
+                H["nn.rq:sat_hi"] += 1
+            elif r == -128 and not relu:
+                H["nn.rq:sat_lo"] += 1
+            elif r == 0 and relu:
+                H["nn.rq:relu_zero"] += 1
+            elif r < 0:
+                H["nn.rq:in_range_neg"] += 1
+            elif r > 0:
+                H["nn.rq:in_range_pos"] += 1
+
     def _mem(self, i, n, a, b, after):
         H = self.bins
         addr = (a + i.imm) & MASK32
@@ -655,10 +737,12 @@ class Coverage:
         ports = []
         if i.uses1:
             c = {"alu_rr": "alu_rs1", "alu_ri": "alu_rs1", "branch": "br_rs1", "load": "ld_base",
-                 "store": "st_base", "jalr": "jalr_base", "csr": "csr_src", "mdu": "mdu_rs1"}[i.cls]
+                 "store": "st_base", "jalr": "jalr_base", "csr": "csr_src", "mdu": "mdu_rs1",
+                 "nn": "nn_rs1"}[i.cls]
             ports.append((i.rs1, c))
         if i.uses2:
-            c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data", "mdu": "mdu_rs2"}[i.cls]
+            c = {"alu_rr": "alu_rs2", "branch": "br_rs2", "store": "st_data", "mdu": "mdu_rs2",
+                 "nn": "nn_rs2"}[i.cls]
             ports.append((i.rs2, c))
         dists = []
         for r, c in ports:
@@ -799,7 +883,7 @@ class Coverage:
         groups = collections.OrderedDict()
         for x in allb:
             g = x.split(":")[0]
-            if g in R_NAMES + I_NAMES + MDU_NAMES or g in LD_OPS.values() or g in ST_OPS.values() \
+            if g in R_NAMES + I_NAMES + MDU_NAMES + NN_NAMES or g in LD_OPS.values() or g in ST_OPS.values() \
                     or g in BR_OPS.values() or g in ("lui", "auipc", "jal", "jalr", "br"):
                 g = "insn_corners"
             c = groups.setdefault(g, [0, 0])

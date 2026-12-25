@@ -27,6 +27,7 @@ package rv32i_pkg;
     localparam logic [6:0] OP_AUIPC  = 7'b0010111;
     localparam logic [6:0] OP_FENCE  = 7'b0001111;
     localparam logic [6:0] OP_SYSTEM = 7'b1110011;
+    localparam logic [6:0] OP_CUSTOM0 = 7'b0001011;  // Xjfnn (rv32i_nnu), with NN_EXT
 
     // SYSTEM whole-word encodings, rv32i_control_unit
     localparam logic [31:0] INSN_ECALL  = 32'h0000_0073;
@@ -142,6 +143,7 @@ package rv32i_pkg;
         // traps, up top so the older fields keep their bit positions. a flush doesn't clear
         // these: everything in EX that reads them is gated by valid, which it does clear
         logic        Mdu;        // M extension: funct3 is the op, rv32i_mdu computes it
+        logic        Nn;         // Xjfnn: funct3 is the op, instr[26:25] the accumulator (rv32i_nnu)
         logic        Csr;        // csrrw/s/c(i): funct3 is the op, imm[11:0] the address
         logic        Mret;
         logic        Trap;       // ecall, ebreak or an illegal instruction, cause in TrapCause

@@ -1,10 +1,13 @@
 # Instruction and data caches (ICACHE_SETS, DCACHE_SETS)
 
-With `ICACHE_SETS > 0` and/or `DCACHE_SETS > 0`, `rv32i_core` runs code and data from a big,
+With `ICACHE_SETS > 0` and `DCACHE_SETS > 0`, `rv32i_core` runs code and data from a big,
 slow memory behind a simple 128-bit port (`m_*`): the Nexys A7's 128 MB DDR2 in the SoC. The
 instruction and data memories (block RAM, "TCM") stay as they were for everything outside
 the cached region. With both at 0 (the default) nothing is built and the core is the old one,
-cycle for cycle.
+cycle for cycle. Both or neither: with only one cache, the other side's accesses to the cached region
+would land in the on-chip memory (it decodes only the low address bits), so code fetched from
+what a loader stored to DDR2 would come from the TCM instead. The core stops elaboration with
+an error for that.
 
 ```
             fetch pc ──► cached region? ──yes──► rv32i_icache (SETS x 16 B) ─┐

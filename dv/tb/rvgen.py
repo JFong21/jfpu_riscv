@@ -69,14 +69,31 @@ INTERESTING = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 2, 0x7FF, 0x800, 0x0000
                0xFFFF0000, 0x55555555, 0xAAAAAAAA, 0x80000001, 0xFFFFFFFE, 31, 32, 33]
 CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF]
 
-PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu"]
+PRODUCERS = ["alu", "load", "lui", "auipc", "jal", "jalr", "mdu", "nn"]
 CONSUMERS = ["alu_rs1", "alu_rs2", "br_rs1", "br_rs2", "ld_base", "st_base", "st_data",
-             "jalr_base", "mdu_rs1", "mdu_rs2"]
+             "jalr_base", "mdu_rs1", "mdu_rs2", "nn_rs1", "nn_rs2"]
 HAZARD_CROSS = [(p, c, d) for p in PRODUCERS for c in CONSUMERS for d in (1, 2, 3)]
 # operands that hit the M extension's corners: zero (divide by zero), +-1, INT_MIN (with -1:
 # the overflow case), INT_MAX, and the 16-bit split points of the multiplier
 MDU_CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0xFFFF, 0x10000, 0xFFFF8000, 0x8000,
               7, 0xFFFFFFF9]
+
+# Xjfnn operand corners: every byte -128, every byte 127, mixed, one byte, zero
+NN_CORNER = [0x80808080, 0x7F7F7F7F, 0x807F807F, 0x7F80FF01, 0x00000080, 0x01010101, 0,
+             0xFFFFFFFF]
+
+
+def nn_mac(k, rs1, rs2):
+    return f".insn r 0x0b, 0, {k}, x0, {rs1}, {rs2}"
+
+
+def nn_acc(rd, k, rs1):
+    return f".insn r 0x0b, 1, {k}, {rd}, {rs1}, x0"
+
+
+def nn_rq(rd, k, rs1, rs2):
+    return f".insn r 0x0b, 2, {k}, {rd}, {rs1}, {rs2}"
+
 
 RESERVED_READ = ["x27", "x28", "x29", "x30", "x31"]
 
@@ -92,8 +109,9 @@ CSR_MISSING = [0x302, 0x303, 0x7C0, 0x7B0, 0x320, 0xB03, 0xC03, 0x100, 0xFFF]
 # words the core has to call illegal, one family per illegal_reason() kind
 ILLEGAL_WORDS = [0x00000000, 0xFFFFFFFF, 0x00004501, 0x0000100F, 0x04000033, 0x0200D013,
                  0x40001013, 0x0000B003, 0x00003023, 0x00002063, 0x00001067, 0x10200073,
-                 0x7B200073, 0x00004073, 0x0000000B, 0x0000007F, 0x00200073, 0x40005033,
-                 0x06B50533, 0x00106013]
+                 0x7B200073, 0x00004073, 0x0000300B, 0x0000007F, 0x00200073, 0x40005033,
+                 0x06B50533, 0x00106013,
+                 0x0000058B, 0x00B0100B, 0x0800200B]     # Xjfnn: nn.mac rd, nn.acc rs2, funct7
 
 
 # the cached configs (make -C dv CACHE=1): fence.i is legal there, and programs change their own
@@ -116,7 +134,8 @@ class Gen:
         self.length = length * 2 if self.r.random() < 0.25 else length
         self.lines = []
         self.label = 0
-        self.mis_br = seed % len(BRANCH)    # misalign(): which branch kind is next
+        self.mis_br = 0                     # misalign(): turns so far (the kind: + seed)
+        self.mis_ls = 0                     # misalign(): load/store turns so far
         self.lits = []
         cand = [f"x{i}" for i in range(1, 27)]
         self.pool = self.r.sample(cand, self.r.randint(8, 14))
@@ -370,6 +389,71 @@ class Gen:
             self.alu()
             self.place(lbl)
         elif k < 0.55:
+            op, size = self.r.choice(STORES)
+            self.emit(f"{op} {rd}, {self.daddr(size)}(x30)")
+
+    def nn(self):
+        """Xjfnn: a run of nn.mac on byte corners into the accumulators, then a read (nn.acc or
+        nn.rq) right behind or a few behind, and its result used. Around them what the
+        pipeline can do: an operand from a load right ahead (load-use), an MMIO access ahead
+        (a bus wait), a forward from the instruction just before."""
+        k = self.r.randrange(4)
+        if self.r.random() < 0.5:                       # start from a known value
+            self.emit(nn_acc("x0", k, self.src()))
+        a = self.reg()
+        b = self.reg(avoid=(a,))
+        self.li(a, self.r.choice(NN_CORNER + [self.r.getrandbits(32)]))
+        self.li(b, self.r.choice(NN_CORNER + [self.r.getrandbits(32)]))
+        for _ in range(self.r.choice([1, 1, 2, 3, 6])):
+            j = self.r.random()
+            if j < 0.15:                                # load-use into the mac
+                op, size = self.r.choice(LOADS)
+                self.emit(f"{op} {b}, {self.daddr(size, misalign=0)}(x30)")
+            elif j < 0.25:                              # a bus wait ahead
+                op, size = self.r.choice(LOADS[:3] + STORES)
+                off = self.io_off(size)
+                if op.startswith("s"):
+                    self.emit(f"{op} {self.src()}, {off}(x31)")
+                else:
+                    self.emit(f"{op} {self.dst(avoid=(a, b))}, {off}(x31)")
+            elif j < 0.4:                               # forwarded operand
+                self.emit(f"{self.r.choice(ALU_RR)} {a}, {self.src()}, {self.src()}")
+            rs1, rs2 = (a, b) if self.r.random() < 0.85 else self.r.choice([(a, a), ("x0", b), (a, "x0")])
+            kk = k if self.r.random() < 0.7 else self.r.randrange(4)
+            self.emit(nn_mac(kk, rs1, rs2))
+        for _ in range(self.r.choice([0, 0, 0, 1, 2])):
+            self.filler((a, b))
+        j = self.r.random()
+        if j < 0.15:                                    # the read itself waits on a load
+            op, size = self.r.choice(LOADS)
+            self.emit(f"{op} {b}, {self.daddr(size, misalign=0)}(x30)")
+        elif j < 0.25:
+            op, size = self.r.choice(LOADS[:3] + STORES)
+            self.emit(f"{op} {self.src()}, {self.io_off(size)}(x31)" if op.startswith("s")
+                      else f"{op} {self.dst(avoid=(a, b))}, {self.io_off(size)}(x31)")
+        rd = self.r.choice([a, b, "x0"]) if self.r.random() < 0.3 else self.reg()
+        if self.r.random() < 0.5:
+            self.emit(nn_acc(rd, k, self.r.choice([b, "x0", self.src()])))
+        else:
+            # cfg: random m, every shift now and then 0 or 31, relu, junk in the unused bits
+            m = self.r.choice([0, 1, 0xFFFF, self.r.getrandbits(16)])
+            sh = self.r.choice([0, 31, self.r.randrange(32)])
+            cfg = m | sh << 16 | self.r.getrandbits(1) << 24 | \
+                (self.r.getrandbits(32) & 0xFEE00000 if self.r.random() < 0.2 else 0)
+            c = self.reg(avoid=(b,))
+            self.li(c, cfg)
+            self.emit(nn_rq(rd, k, c, self.r.choice([b, "x0", self.src()])))
+        if rd == "x0":
+            return
+        j = self.r.random()
+        if j < 0.3:
+            self.emit(nn_mac(self.r.randrange(4), rd, self.src()))
+        elif j < 0.45:
+            lbl = self.new_label()
+            self.emit(f"{self.r.choice(BRANCH)} {rd}, {self.src()}, {lbl}")
+            self.alu()
+            self.place(lbl)
+        elif j < 0.55:
             op, size = self.r.choice(STORES)
             self.emit(f"{op} {rd}, {self.daddr(size)}(x30)")
 
@@ -663,16 +747,19 @@ class Gen:
         if k < 0.45:
             # a load or store at a bad offset, in RAM (base sometimes produced right before
             # it, so the faulting address comes through a forward), IO, or the timer
-            op, size = self.r.choice([x for x in LOADS + STORES if x[1] > 1])
+            # op x place take turns (from a seed-dependent start), so each of the 15
+            # misalign:<op>:io / :timer / RAM bins comes up by construction, not by luck
+            kinds = [(x, w) for x in LOADS + STORES if x[1] > 1 for w in range(3)]
+            (op, size), where = kinds[(self.mis_ls + 2 * self.seed) % len(kinds)]
+            self.mis_ls += 1
             bad = self.r.choice([1, 3] if size == 2 else [1, 2, 3])
-            where = self.r.random()
-            if where < 0.6:
+            if where == 0:
                 t = self.reg()
                 self.emit(f"addi {t}, x30, {self.r.randrange(0, DATA_BYTES - 8, 4)}")
                 if self.r.random() < 0.4:
                     self.alu(avoid=(t,))
                 base, off = t, bad
-            elif where < 0.85:
+            elif where == 1:
                 base, off = "x31", self.r.randrange(0, 64, 4) + bad
             else:
                 # a misaligned write to mtimecmp low = 0 would fire the timer at once
@@ -694,17 +781,27 @@ class Gen:
             self.emit(f"jalr {self.r.choice(['x0', self.reg()])}, {self.r.choice([2, 3, -2, 6])}({t})")
         else:
             # taken or not, on random or forwarded operands; only a taken one traps. The kinds
-            # take turns, so each one's taken bin (misalign:<op>_taken) doesn't rest on luck
-            op = BRANCH[self.mis_br % len(BRANCH)]
+            # take turns, and each kind's first turn in a program (and every other one after
+            # it) is surely taken, so its taken bin (misalign:<op>_taken) doesn't rest on luck
+            turn = self.mis_br
+            op = BRANCH[(turn + self.seed) % len(BRANCH)]
             self.mis_br += 1
-            if self.r.random() < 0.3:
+            if (turn // len(BRANCH)) % 2 == 0:
+                if self.r.random() < 0.5:
+                    taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
+                             "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
+                    self.emit(f"{op} {taken}, {lbl}{d:+d}")
+                else:
+                    # the same, with the first operand made right before (forwarded)
+                    a = self.reg()
+                    v, other = {"beq": (0, "x0"), "bge": (0, "x0"), "bgeu": (0, "x0"),
+                                "bne": (1, "x0"), "blt": (-1, "x0"), "bltu": (0, "x31")}[op]
+                    self.emit(f"addi {a}, x0, {v}")
+                    self.emit(f"{op} {a}, {other}, {lbl}{d:+d}")
+            elif self.r.random() < 0.5:
                 a = self.reg()
                 self.alu(rd=a)
                 self.emit(f"{op} {a}, {self.src()}, {lbl}{d:+d}")
-            elif self.r.random() < 0.7:
-                taken = {"beq": "x0, x0", "bge": "x0, x0", "bgeu": "x0, x0",
-                         "bne": "x31, x0", "blt": "x0, x31", "bltu": "x0, x31"}[op]
-                self.emit(f"{op} {taken}, {lbl}{d:+d}")
             else:
                 self.emit(f"{op} {self.src()}, {self.src()}, {lbl}{d:+d}")
         # the shadow runs after the trap; the label (and the words around it) never are
@@ -914,9 +1011,9 @@ class Gen:
     def hazard(self, p=None, c=None, d=None):
         if p is None and c is None and d is None:
             # walk the producer x consumer x distance cross in order, from a different place
-            # in each program, so every one of its 210 cells comes up across a regression
+            # in each program, so every one of its 288 cells comes up across a regression
             # rather than by luck
-            k = (self.seed * 37 + self.hz_next) % len(HAZARD_CROSS)
+            k = (self.seed * 35 + self.hz_next) % len(HAZARD_CROSS)
             self.hz_next += 1
             p, c, d = HAZARD_CROSS[k]
         p = p or self.r.choice(PRODUCERS)
@@ -932,7 +1029,27 @@ class Gen:
         # producer
         ref = None              # label r points at, for auipc/jal/jalr
         data_off = None         # consumer immediate, for data bases
-        if p == "mdu":
+        if p == "nn":
+            # an accumulator set to the value, then read back: nn.acc r, k, x0
+            k = self.r.randrange(4)
+            if need == "data":
+                base = self.r.choice(["x30", "x27"])
+                self.emit(nn_acc("x0", k, base))
+                data_off = self.r.randrange(0, DATA_BYTES - 4)
+            elif need == "code":
+                self.emit(f"la {r}, {tgt}")
+                self.emit(nn_acc("x0", k, r))
+            else:
+                self.emit(nn_acc("x0", k, self.src(avoid=(r,))))
+                if self.r.random() < 0.3:
+                    self.emit(nn_mac(k, self.src(avoid=(r,)), self.src(avoid=(r,))))
+            if need == "any" and self.r.random() < 0.4:
+                cfg = self.reg(avoid=(r,))
+                self.li(cfg, self.r.getrandbits(25))
+                self.emit(nn_rq(r, k, cfg, self.src(avoid=(r,))))
+            else:
+                self.emit(nn_acc(r, k, "x0"))
+        elif p == "mdu":
             # the M result is the address: base * 1, base / 1 or base | (0 * x)
             if need == "data":
                 base = self.r.choice(["x30", "x27"])
@@ -968,7 +1085,9 @@ class Gen:
                 self.emit(f"{op} {r}, {self.daddr(size)}(x30)")
         elif p == "lui":
             if need == "data":
-                a = (self.alias & ~0xFFF) | (DATA_BASE + self.r.randrange(0, DATA_BYTES - 4))
+                # word aligned, or a halfword/word consumer would take a misaligned trap
+                # instead of completing the pair
+                a = (self.alias & ~0xFFF) | (DATA_BASE + self.r.randrange(0, DATA_BYTES - 4, 4))
                 self.emit(f"lui {r}, %hi({a:#x})")
                 data_off = f"%lo({a:#x})"
             elif need == "code":
@@ -1012,6 +1131,12 @@ class Gen:
             self.emit(f"{self.r.choice(MDU)} {self.dst()}, {r}, {o}")
         elif c == "mdu_rs2":
             self.emit(f"{self.r.choice(MDU)} {self.dst()}, {o}, {r}")
+        elif c == "nn_rs1":
+            k = self.r.randrange(4)
+            self.emit(self.r.choice([nn_mac(k, r, o), nn_acc(self.dst(), k, r), nn_rq(self.dst(), k, r, o)]))
+        elif c == "nn_rs2":
+            k = self.r.randrange(4)
+            self.emit(self.r.choice([nn_mac(k, o, r), nn_rq(self.dst(), k, o, r)]))
         elif c in ("br_rs1", "br_rs2"):
             lbl = self.new_label()
             a, b = (r, o) if c == "br_rs1" else (o, r)
@@ -1025,7 +1150,7 @@ class Gen:
             op, size = self.r.choice(LOADS if c == "ld_base" else STORES)
             if isinstance(data_off, int):
                 data_off = min(data_off, 2047)
-                if p in ("alu", "load", "mdu"):
+                if p in ("alu", "load", "mdu", "nn"):
                     # the base is word aligned here: keep the access aligned too, so the pair
                     # isn't lost to a misaligned trap (misalign() covers those)
                     data_off &= ~(size - 1)
@@ -1116,7 +1241,8 @@ class Gen:
                 (self.mmio, 5), (self.system, 1), (self.hazard, 18), (self.priority, 3),
                 (self.two_producers, 2), (self.x0_producer, 1),
                 (self.csr, 6), (self.illegal, 1), (self.mret_to, 1), (self.timer, 1),
-                (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2), (self.muldiv, 5)]
+                (self.irq_poke, 1), (self.misalign, 2), (self.bus_mix, 2), (self.muldiv, 5),
+                (self.nn, 5)]
         if CACHED:
             menu.append((self.smc, 3))
         items, weights = zip(*menu)

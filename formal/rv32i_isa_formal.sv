@@ -59,6 +59,13 @@
 // runs. The arithmetic itself is checked in simulation (tb_rv32i_mdu, dv). live does not count
 // the cycles an M instruction waits in EX; mdu_live bounds those on their own.
 //
+// Xjfnn (rv32i_nnu): built with RV32I_NNU_ALTOPS, so nn.mac adds a ^ b and nn.rq returns
+// acc ^ cfg. The harness keeps its own four accumulators (sh_acc), updated from the spec as
+// instructions retire, and nn.acc/nn.rq must return what they hold: an nn.mac that a trap,
+// an interrupt or a replay killed must not count, one that retired must have landed before
+// a later read, and a read's operands are the ones the unit took (got_q), checked by reg like
+// any others. nn_live bounds how long a read waits in EX.
+//
 // The harness watches the datapath's own pipeline registers through hierarchical
 // references (dut.id_ex_q, dut.op_a, ...), so the core needs no RVFI port.
 module rv32i_isa_formal #(
@@ -146,6 +153,8 @@ module rv32i_isa_formal #(
             7'b0110011: return f7 == 7'b0000000 || f7 == 7'b0000001 ||          // OP, M
                                (f7 == 7'b0100000 && (f3 == 3'b000 || f3 == 3'b101));
             7'b0001111: return f3 == 3'b000;                                  // FENCE
+            7'b0001011: return f7[6:2] == 5'd0 &&                             // Xjfnn
+                               (f3 == 3'b000 ? x[11:7] == 5'd0 : f3 == 3'b001 ? x[24:20] == 5'd0 : f3 == 3'b010);
             default:    return 1'b0;
         endcase
     endfunction
@@ -168,18 +177,20 @@ module rv32i_isa_formal #(
 
     function automatic logic uses_rs1(input logic [31:0] x);
         case (x[6:0])
-            7'b1100111, 7'b1100011, 7'b0000011, 7'b0100011, 7'b0010011, 7'b0110011: return 1'b1;
+            7'b1100111, 7'b1100011, 7'b0000011, 7'b0100011, 7'b0010011, 7'b0110011, 7'b0001011: return 1'b1;
             7'b1110011: return is_csr(x) && !x[14];
             default: return 1'b0;
         endcase
     endfunction
     function automatic logic uses_rs2(input logic [31:0] x);
-        return x[6:0] == 7'b1100011 || x[6:0] == 7'b0100011 || x[6:0] == 7'b0110011;
+        return x[6:0] == 7'b1100011 || x[6:0] == 7'b0100011 || x[6:0] == 7'b0110011 ||
+               (x[6:0] == 7'b0001011 && x[14:12] != 3'b001);
     endfunction
     function automatic logic writes_rd(input logic [31:0] x);
         case (x[6:0])
             7'b0110111, 7'b0010111, 7'b1101111, 7'b1100111, 7'b0000011, 7'b0010011, 7'b0110011: return 1'b1;
             7'b1110011: return is_csr(x);
+            7'b0001011: return x[14:12] != 3'b000;              // nn.acc, nn.rq
             default: return 1'b0;
         endcase
     endfunction
@@ -225,8 +236,9 @@ module rv32i_isa_formal #(
     // the value rd must get, given the operands (loads: whatever memory returned)
     function automatic logic [31:0] spec_rd(input logic [31:0] x, input logic [31:0] pc,
                                             input logic [31:0] a, input logic [31:0] b,
-                                            input logic [31:0] ld);
+                                            input logic [31:0] ld, input logic [31:0] acc);
         case (x[6:0])
+            7'b0001011: return x[12] ? acc : acc ^ a;            // nn.acc; nn.rq (ALTOPS)
             7'b0110111: return imm_u(x);
             7'b0010111: return pc + imm_u(x);
             7'b1101111, 7'b1100111: return pc + 32'd4;
@@ -282,15 +294,20 @@ module rv32i_isa_formal #(
     // leaves EX the forwarding mux may have moved on (its producers have drained)
     // a trap leaves a bubble behind it: the record carries it on, marked, with where the
     // trap sent the pc, so the pc check sees the trap at the point it took effect
+    // An nn.acc/nn.rq likewise used the operands rv32i_nnu took in its first cycle in EX
     logic [31:0] mem_insn, mem_pc, mem_rs1, mem_rs2, mem_next;
+    logic        ex_nn_rd;
+    assign ex_nn_rd = dut.id_ex_q.Nn && dut.id_ex_q.funct3 != 3'b000;
     logic        mem_trap = 1'b0, mem_irq;
     logic [3:0]  mem_cause;
     logic [2:0]  mem_mip;
     always @(posedge clk) if (!stall) begin
         mem_insn  <= ex_insn;
         mem_pc    <= dut.id_ex_q.pc;
-        mem_rs1   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.a_q : dut.op_a;
-        mem_rs2   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.b_q : dut.op_b;
+        mem_rs1   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.a_q :
+                     ex_nn_rd        ? dut.g_nnu.u_nnu.cfg_q : dut.op_a;
+        mem_rs2   <= dut.id_ex_q.Mdu ? dut.g_mdu.u_mdu.b_q :
+                     ex_nn_rd        ? dut.g_nnu.u_nnu.nv_q  : dut.op_b;
         // no redirect: fetch went on at pc + 4, or at the branch's target if rv32i_btb predicted
         // it taken and EX found it right (the pc check below is what holds the predictor to it)
         mem_next  <= dut.redirect_any ? dut.redirect_any_target :
@@ -354,12 +371,26 @@ module rv32i_isa_formal #(
     end
 
     // ---- insn: each retired instruction against the spec -----------------------------------
+    // Xjfnn: the accumulators as the spec has them, after every older retired instruction
+    logic [3:0][31:0] sh_acc;
+    logic [1:0]       wb_k;
+    assign wb_k = wb_insn[26:25];
+    always @(posedge clk) begin
+        if (!rst_n) sh_acc <= '0;
+        else if (rvfi_valid && wb_insn[6:0] == 7'b0001011)
+            case (wb_insn[13:12])
+                2'b00:   sh_acc[wb_k] <= sh_acc[wb_k] + (wb_rs1 ^ wb_rs2);   // nn.mac (ALTOPS)
+                2'b01:   sh_acc[wb_k] <= wb_rs1;                             // nn.acc
+                default: sh_acc[wb_k] <= wb_rs2;                             // nn.rq
+            endcase
+    end
+
     logic [31:0] exp_rd, exp_next;
-    assign exp_rd   = spec_rd(wb_insn, wb_pc, wb_rs1, wb_rs2, dmem_rdata);
+    assign exp_rd   = spec_rd(wb_insn, wb_pc, wb_rs1, wb_rs2, dmem_rdata, sh_acc[wb_k]);
     assign exp_next = spec_next(wb_insn, wb_pc, wb_rs1, wb_rs2);
 
     logic is_alu, is_ctrl, is_mem, chk_insn;
-    assign is_alu   = wb_insn[6:0] == 7'b0110011 || wb_insn[6:0] == 7'b0010011;
+    assign is_alu   = wb_insn[6:0] == 7'b0110011 || wb_insn[6:0] == 7'b0010011 || wb_insn[6:0] == 7'b0001011;
     assign is_mem   = wb_insn[6:0] == 7'b0000011 || wb_insn[6:0] == 7'b0100011 || wb_insn[6:0] == 7'b0001111;
     assign is_ctrl  = !is_alu && !is_mem;
     assign chk_insn = (CHK_INSN_ALU && is_alu) || (CHK_INSN_CTRL && is_ctrl) || (CHK_INSN_MEM && is_mem);
@@ -423,11 +454,12 @@ module rv32i_isa_formal #(
     always @(*) if ((CHK_PC || CHK_TRAP) && (rvfi_valid || wb_trap_v)) pc_cont: assert(wb_pc == expect_pc);
 
     // ---- live: something retires at least every LIVE cycles the bus lets it -----------------
-    // the cycles an M instruction waits in EX don't count here (mdu_live bounds those)
-    logic [3:0] idle, mbusy;
+    // the cycles an M instruction waits in EX don't count here (mdu_live bounds those), nor
+    // an nn.acc/nn.rq's (nn_live)
+    logic [3:0] idle, mbusy, nbusy;
     // (halted in debug mode doesn't count either: nothing retires until the debugger resumes)
     always @(posedge clk) idle <= (!rst_n || rvfi_valid || (DEBUG && dut.dbg_mode_q)) ? 4'd0 :
-                                  (stall || dut.mdu_busy || (ICACHE && (miss_in || dut.refetch_q))) ? idle :
+                                  (stall || dut.mdu_busy || dut.nnu_busy || (ICACHE && (miss_in || dut.refetch_q))) ? idle :
                                   (idle == 4'hf ? idle : idle + 4'd1);
     // (not with TRAPS: a trap to an illegal instruction traps forever, and nothing retires)
     always @(*) if (CHK_PC && !TRAPS && rst_n) live: assert(idle < 4'(LIVE));
@@ -436,12 +468,20 @@ module rv32i_isa_formal #(
     // (load_use: the unit hasn't started), and nothing commits in EX meanwhile
     always @(posedge clk) mbusy <= (!rst_n || !dut.mdu_busy) ? 4'd0 : (stall || dut.load_use) ? mbusy :
                                    (mbusy == 4'hf ? mbusy : mbusy + 4'd1);
+    // an nn.acc/nn.rq waits at most 6 cycles of its own: two for older nn.macs to land, then
+    // one (nn.acc) or four (nn.rq), bus waits and load-use not counted
+    always @(posedge clk) nbusy <= (!rst_n || !dut.nnu_busy) ? 4'd0 : (stall || dut.load_use) ? nbusy :
+                                   (nbusy == 4'hf ? nbusy : nbusy + 4'd1);
     // the hazard unit's load-use flags (computed a cycle ahead) agree with the direct compare
     always @(*) if (rst_n) ld_flags: assert(dut.load_use == dut.load_use_ref);
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
         if (dut.mdu_busy) begin
             mdu_live: assert(mbusy < 4'd5);     // mbusy = busy cycles before this one
             mdu_hold: assert(!dut.retire && !dut.trap && !dut.redirect_any);
+        end
+        if (dut.nnu_busy) begin
+            nn_live: assert(nbusy < 4'd6);
+            nn_hold: assert(!dut.retire && !dut.trap && !dut.redirect_any);
         end
     end
 
@@ -563,6 +603,11 @@ module rv32i_isa_formal #(
         c_mdu_fwd:  cover(rst_n && dut.g_mdu.u_mdu.start && dut.id_ex_q.funct3[2] && dut.fwd_a == 2'b01);
         c_mdu_res:  cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_b == 2'b01
                           && mem_insn[6:0] == 7'b0110011 && mem_insn[25]);
+        // Xjfnn: a read waiting for an older nn.mac to land with its operand forwarded from MEM
+        // (taken before the producer drains), and a read's result forwarded on
+        c_nn_drain: cover(rst_n && dut.g_nnu.u_nnu.take && dut.g_nnu.u_nnu.v1 && dut.fwd_a == 2'b01);
+        c_nn_res:   cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_b == 2'b01
+                          && mem_insn[6:0] == 7'b0001011);
         if (DEBUG) begin
             // a halt, then a retirement after the resume (the debug tasks aren't vacuous), and
             // a halt that killed a store in EX
@@ -584,6 +629,7 @@ module rv32i_isa_formal #(
             c_csr_fwd:    cover(rst_n && dut.id_ex_q.valid && dut.id_ex_q.Csr && dut.fwd_a == 2'b01);
             c_irq_branch: cover(rst_n && dut.irq_take && dut.redirect_taken);
             c_irq_mdu:    cover(rst_n && dut.irq_take && dut.id_ex_q.Mdu);
+            c_irq_nnmac:  cover(rst_n && dut.irq_take && dut.id_ex_q.Nn && dut.id_ex_q.funct3 == 3'b000);
             c_mis_load:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd4);
             c_mis_store:  cover(wb_trap_v && !wb_irq && wb_cause == 4'd6);
             c_mis_jalr:   cover(wb_trap_v && !wb_irq && wb_cause == 4'd0 && wb_insn[6:0] == 7'b1100111);

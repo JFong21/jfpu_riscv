@@ -5,6 +5,15 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- neural-network instructions (docs/nn_extension.md): **new parameter `NN_EXT`** (default 1).
+  `nn.mac`, `nn.acc`, `nn.rq` in custom-0 (`0001011`), carried out by the new `rv32i_nnu` in
+  EX with four 32-bit accumulators inside it: 4x int8 dot product + accumulate at one per
+  cycle, read/set, and requantize to int8 (the CNN accelerator's `requant`). Reads wait in EX
+  like an M instruction. `misa` reads `0x4080_1100` (X bit). Every other custom-0 encoding is
+  illegal. `make test` also runs `nn.S` and `csr.S` on an `NN_EXT=0` core. Open-source size
+  estimate +6 DSP48, ~+780 LUTs; worst post-synth path unchanged. Not checked in Vivado
+- a core with only one of `ICACHE_SETS`/`DCACHE_SETS` above 0 now stops with `$fatal`: the
+  other side's accesses to the cached region silently went to the on-chip memory
 - JTAG debug (docs/debug.md): **new parameter `DEBUG`** (default 0, nothing built) and
   **new ports** `dbg_rst_n`, `jtag_tck`, `jtag_tms`, `jtag_tdi`, `jtag_tdo`, `ndmreset_o`. With
   `DEBUG=1`, `rv32i_dtm` (JTAG TAP, sampled with clk, TCK at most clk/8) and `rv32i_dm` (RISC-V
