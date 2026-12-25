@@ -5,6 +5,18 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- supervisor mode, Sv32 virtual memory and the A extension (docs/mmu.md): **new parameters
+  `MMU`, `A_EXT`** (default 0: the core as before) and `ITLB_ENTRIES`/`DTLB_ENTRIES` (8). S and
+  U modes, `medeleg`/`mideleg`, the S CSRs, `satp`, `sret`, `sfence.vma`, mstatus
+  SUM/MXR/MPRV/TVM/TW/TSR, `mcounteren`/`scounteren`, PMP CSRs that read 0. `rv32i_mmu`:
+  fully associative ITLB/DTLB with megapages, Svade A/D faults, a walker reading PTEs through
+  the data cache. The instruction cache is tagged with physical addresses (new `ptag_en`/`ptag`
+  inputs). Translated loads/stores and all atomics take a multi-cycle path in EX. `MMU=1` needs
+  both caches. `make sys-test`: riscv-tests `p` and `v` environments (140 pass) and
+  `tests/sys/mmu.S` (31 subtests; `tests/sys/mutate.py` checks that 28 injected RTL bugs
+  each fail it). Formal `mutate.py` patterns follow the moved lines (and `no_ifid_flush`,
+  stale since the caches). Not checked in Vivado
+
 - neural-network instructions (docs/nn_extension.md): **new parameter `NN_EXT`** (default 1).
   `nn.mac`, `nn.acc`, `nn.rq` in custom-0 (`0001011`), carried out by the new `rv32i_nnu` in
   EX with four 32-bit accumulators inside it: 4x int8 dot product + accumulate at one per

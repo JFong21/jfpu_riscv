@@ -41,6 +41,11 @@ module rv32i_icache #(
 
     // lookup: addr in IF, the rest in ID
     input  logic [31:0]   addr,
+    // MMU (rv32i_core): the instruction in ID was fetched translated; its tag is checked
+    // against this physical address instead (virtually indexed, physically tagged: SETS lines
+    // of 16 bytes have to fit in a 4 KiB page, so the index bits are the same either way)
+    input  logic          ptag_en,
+    input  logic [31:0]   ptag,
     output logic [31:0]   rdata,
     output logic          hit,
 
@@ -84,7 +89,7 @@ module rv32i_icache #(
         if (!rst_n) valid_q <= 1'b0;
         else        valid_q <= valid[r_idx];
 
-    assign hit = valid_q && tag_q == atag_q;
+    assign hit = valid_q && tag_q == (ptag_en ? ptag[ABITS-1:IDX+4] : atag_q);
 
     // ---- fill
     typedef enum logic [2:0] {S_IDLE, S_REQ, S_WAIT, S_FILL, S_COOL} st_t;

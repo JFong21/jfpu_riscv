@@ -47,6 +47,11 @@ In order, with a small branch predictor.
   accumulator back (raw, or requantized to int8 like the CNN accelerator) and load the next
   value. The SoC's software MNIST CNN runs 18x faster with them. `NN_EXT=0` leaves them out.
   See `docs/nn_extension.md`
+- supervisor and user modes, Sv32 virtual memory and atomics (`MMU`, `A_EXT`): trap and
+  interrupt delegation, the S CSRs, `satp`, 8-entry instruction and data TLBs with megapages and
+  a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and
+  the AMOs. Enough for a Unix-like kernel: the SoC boots xv6 on it. riscv-tests (including the
+  `v` environment, user mode under paging) pass with `make sys-test`. See `docs/mmu.md`
 
 ## Using it
 
@@ -68,6 +73,9 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
+| `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |
+| `A_EXT` | 0 | the A extension (`lr.w`, `sc.w`, AMOs), `docs/mmu.md` |
+| `ITLB_ENTRIES` / `DTLB_ENTRIES` | 8 / 8 | TLB entries with `MMU=1` |
 | `DC_WB` | 1 | data cache write-back + allocate (1) or write-through + no-allocate (0) |
 | `CACHE_BASE` / `CACHE_MASK` / `CACHE_ABITS` | `0x8000_0000` / `0xF800_0000` / 27 | the cached region, `(addr & CACHE_MASK) == CACHE_BASE` (the IO window wins), and the memory's address bits |
 
@@ -222,11 +230,14 @@ exhaustively, so they are.
 `tests/hand_asm/README.md` for what each hand-encoded pipeline program is trying
 to catch.
 
+`make sys-test` builds a core with `MMU=1 A_EXT=1` and caches (`tb/tb_sys.cpp`, an ELF loader
+and a DDR-like memory model) and runs riscv-tests (fetched at a pinned commit; the `p` and `v`
+environments) and the directed `tests/sys/*.S`. `docs/mmu.md` lists what is skipped and why.
+
 ## Not done
 
 - the block RAM configs haven't been through Vivado yet. The LUTRAM one has, and
   missed 100 MHz by 0.195 ns before the branch comparator went in
-- `riscv-tests` compliance binaries
 - a PLIC, debug mode, a Wishbone timeout/err
 - Vivado timing and utilization with the M extension (`rv32i_mdu`) and the bus-wait stall
 
