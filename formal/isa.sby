@@ -8,7 +8,7 @@
 # ic_* tasks (ICACHE=1) let any fetch miss in the instruction cache (rv32i_datapath's refetch);
 # the cache needs IMEM_SYNC=1, so they run i1d1.
 # nn_alu_i0d0: the alu check at depth 14, deep enough for an nn.mac held a cycle or followed
-# by another and then read back (Xjfnn mutants nn_held_counts, nn_wrong_acc)
+# by another and then read back (Xjfnn mutants nn_held_counts, nn_wrong_acc). ABC: yices took 39 min
 # nn_trap_*: the alu check with TRAPS=1 (interrupts, traps), so a killed nn.mac or a killed read
 # that touches an accumulator is seen (regtrap checks registers only)
 [tasks]
@@ -69,7 +69,7 @@ coverdbgtrap cdbg
 cover cover
 covertrap ctrap
 coverstall ctrap
-nn_alu_i0d0 bmc alu nn i0d0
+nn_alu_i0d0 bmc alu nn abc i0d0
 nn_trap_i0d0 bmc alu nntrap abc i0d0
 nn_trap_i1d1 bmc alu nntrap abc i1d1
 

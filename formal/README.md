@@ -143,7 +143,8 @@ the two extreme memory configurations only.
 
 Two of the Xjfnn mutants passed the alu tasks at first: an `nn.mac` held for a cycle (or
 followed by a second one) and then read back retires at step 12, one past their depth. They
-have their own task, `nn_alu_i0d0`, the alu check at depth 14.
+have their own task, `nn_alu_i0d0`, the alu check at depth 14. It runs on ABC: yices needed
+39 minutes for the last step on the container, `abc bmc3` proves all 14 in about 2.5.
 
 The two `nn_trap` mutants passed every other task, `regtrap` included: `regtrap` runs with
 interrupts and traps but checks registers only, and the tasks that check `nn.acc`/`nn.rq`
