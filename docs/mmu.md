@@ -125,4 +125,17 @@ and which makes a context switch safe without the kernel doing anything.
 
 ## Cost
 
-Rough, from the open-source flow: see the PR. Not checked in Vivado.
+From the open-source flow (Yosys `synth_xilinx` + JFPU-CNN-SOC's `study/timing/depth.py`, which
+tracks Vivado post-synthesis within a few percent), `rv32i_core` with 256+256-set caches,
+`IMEM_SYNC=DMEM_SYNC=1`. Not checked in Vivado.
+
+| | LUT | FF | longest path (est.) |
+|---|---|---|---|
+| `MMU=0 A_EXT=0` | ~7.6k | ~3.8k | ~9.7 ns |
+| `MMU=1 A_EXT=1` | ~9.2k | ~5.1k | ~12.5 ns (12.3-12.7 across runs) |
+
+The default build is unchanged. The MMU build's first version was ~13.4 ns: the walker's bus
+request, the TLB flush and the translated access's verdict all fed `hold`, which enables nearly
+every pipeline register. Each now comes from a flop (`go_w`, `fl_q`, `vd_*`, `xl_d_q`, the
+registered `CsrFl` decode). What's left is the D-cache miss and the walker grant reaching the
+pipeline enables through a deeper chain of stall terms: a follow-up (about 80 MHz as it is).
