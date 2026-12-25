@@ -23,6 +23,14 @@
 // maxu.w (aq/rl are accepted and mean nothing on one in-order hart). They address rs1 alone
 // (IMM_Z) and rv32i_datapath runs them over several cycles in EX (docs/mmu.md, "atomics").
 //
+// F_EXT=1 adds the F extension (docs/f_extension.md): flw/fsw, the OP-FP operations and the
+// four fused multiply-adds, single precision (fmt 00) only. Fpu marks the ones rv32i_fpu
+// computes, FpOp says which. An encoding whose rm field is 101 or 110 is illegal here; 111
+// (dynamic: frm) is legal here and rv32i_datapath traps it in EX if frm then holds 5-7, and
+// also traps every F instruction (FpAny) while mstatus.FS is Off, both checked in EX, where
+// those CSRs are written, so no refetch is needed after a write to them. fflags, frm and fcsr
+// exist with F_EXT.
+//
 // also the illegal-instruction check: anything that isn't an rv32i(m) + Zicsr encoding this core
 // runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
 // rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
@@ -33,7 +41,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     parameter bit NN_EXT = 1'b1,
     parameter bit FENCEI = 1'b0,   // fence.i is legal (rv32i_core with caches)
     parameter bit MMU    = 1'b0,   // S and U modes, Sv32
-    parameter bit A_EXT  = 1'b0    // lr/sc/amo
+    parameter bit A_EXT  = 1'b0,   // lr/sc/amo
+    parameter bit F_EXT  = 1'b0    // single-precision floating point
 )(
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
@@ -71,6 +80,14 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     output logic       Amo,        // A_EXT: lr/sc/amo, instr[31:27] says which
     output logic       Ecall,
     output logic       Ebreak,
+    // F_EXT (see the header)
+    output logic       Fpu,
+    output logic [4:0] FpOp,
+    output logic       FpWr,
+    output logic       FpLd,
+    output logic       FpSt,
+    output logic       FpAny,
+    output logic       FpDyn,
     output logic       Illegal
 );
 
@@ -87,7 +104,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     assign is_m   = !MMU || priv == PRV_M;
     assign cnt_ok = !(csr_addr[11:8] == 4'hC && csr_addr[6:2] == 5'd0 && csr_addr[1:0] != 2'b11) ||
                     cnt_en[csr_addr[1:0]];
-    assign csr_ok = (csr_exists(csr_addr) || (MMU && csr_exists_mmu(csr_addr))) &&
+    assign csr_ok = (csr_exists(csr_addr) || (MMU && csr_exists_mmu(csr_addr)) ||
+                     (F_EXT && csr_exists_f(csr_addr))) &&
                     (is_m || priv >= csr_addr[9:8]) &&
                     !(MMU && csr_addr == CSR_SATP && priv == PRV_S && tvm) && (is_m || cnt_ok);
 
@@ -97,6 +115,62 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     assign amo_sc  = instr[31:27] == 5'b00011;
     assign amo_rmw = instr[31:27] inside {5'b00001, 5'b00000, 5'b00100, 5'b01100, 5'b01000,
                                           5'b10000, 5'b10100, 5'b11000, 5'b11100};
+
+    // F: OP-FP by funct7 (and rs2, funct3 where they pick the operation). fp_v: an encoding
+    // that exists; fp_rm: it rounds (rm in funct3); fp_xs: rs1 is an integer register;
+    // fp_xd: the result goes to the integer register rd
+    logic       fp_v, fp_rm, fp_xs, fp_xd;
+    logic [4:0] fp_op;
+    logic [4:0] rs2f;
+    logic       rm_ok;
+    assign rs2f  = instr[24:20];
+    assign rm_ok = funct3 != 3'b101 && funct3 != 3'b110;
+    always_comb begin
+        fp_v  = 1'b0;
+        fp_rm = 1'b0;
+        fp_xs = 1'b0;
+        fp_xd = 1'b0;
+        fp_op = FPU_ADD;
+        case (funct7)
+            7'b0000000: begin fp_v = 1'b1; fp_rm = 1'b1; fp_op = FPU_ADD; end
+            7'b0000100: begin fp_v = 1'b1; fp_rm = 1'b1; fp_op = FPU_SUB; end
+            7'b0001000: begin fp_v = 1'b1; fp_rm = 1'b1; fp_op = FPU_MUL; end
+            7'b0001100: begin fp_v = 1'b1; fp_rm = 1'b1; fp_op = FPU_DIV; end
+            7'b0101100: begin fp_v = rs2f == 5'd0; fp_rm = 1'b1; fp_op = FPU_SQRT; end
+            7'b0010000: begin
+                fp_v  = funct3 == 3'b000 || funct3 == 3'b001 || funct3 == 3'b010;
+                fp_op = funct3 == 3'b000 ? FPU_SGNJ : funct3 == 3'b001 ? FPU_SGNJN : FPU_SGNJX;
+            end
+            7'b0010100: begin
+                fp_v  = funct3 == 3'b000 || funct3 == 3'b001;
+                fp_op = funct3[0] ? FPU_MAX : FPU_MIN;
+            end
+            7'b1100000: begin
+                fp_v = rs2f == 5'd0 || rs2f == 5'd1; fp_rm = 1'b1; fp_xd = 1'b1;
+                fp_op = rs2f[0] ? FPU_CVTWUS : FPU_CVTWS;
+            end
+            7'b1101000: begin
+                fp_v = rs2f == 5'd0 || rs2f == 5'd1; fp_rm = 1'b1; fp_xs = 1'b1;
+                fp_op = rs2f[0] ? FPU_CVTSWU : FPU_CVTSW;
+            end
+            7'b1110000: begin
+                fp_v  = rs2f == 5'd0 && (funct3 == 3'b000 || funct3 == 3'b001);
+                fp_xd = 1'b1;
+                fp_op = funct3[0] ? FPU_CLASS : FPU_MVXW;
+            end
+            7'b1111000: begin
+                fp_v  = rs2f == 5'd0 && funct3 == 3'b000;
+                fp_xs = 1'b1;
+                fp_op = FPU_MVWX;
+            end
+            7'b1010000: begin
+                fp_v  = funct3 == 3'b000 || funct3 == 3'b001 || funct3 == 3'b010;
+                fp_xd = 1'b1;
+                fp_op = funct3 == 3'b010 ? FPU_EQ : funct3 == 3'b001 ? FPU_LT : FPU_LE;
+            end
+            default: ;
+        endcase
+    end
 
 
     always_comb begin
@@ -123,6 +197,13 @@ module rv32i_control_unit import rv32i_pkg::*; #(
         Amo      = 1'b0;
         Ecall    = 1'b0;
         Ebreak   = 1'b0;
+        Fpu      = 1'b0;
+        FpOp     = FPU_ADD;
+        FpWr     = 1'b0;
+        FpLd     = 1'b0;
+        FpSt     = 1'b0;
+        FpAny    = 1'b0;
+        FpDyn    = 1'b0;
         legal    = 1'b1;
 
         case (opcode)
@@ -275,6 +356,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                                                        csr_addr == CSR_SSTATUS)));
                     RegWrite = 1'b1;
                     uses_rs1 = !funct3[2];          // csrrwi/si/ci take uimm from the rs1 field
+                    FpAny    = F_EXT && csr_exists_f(csr_addr);   // illegal while FS is Off
                 end
             end
 
@@ -304,6 +386,44 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 uses_rs1 = 1'b1;
                 uses_rs2 = !amo_lr;
             end
+            // F: flw is a load and fsw a store whose data are floating-point registers
+            OP_LOAD_FP: begin
+                legal    = F_EXT && funct3 == 3'b010;
+                ALUSrcB  = 1'b1;
+                MemRead  = 1'b1;
+                WBSel    = 2'b01;
+                uses_rs1 = 1'b1;
+                FpLd     = 1'b1;
+                FpAny    = 1'b1;
+            end
+            OP_STORE_FP: begin
+                legal    = F_EXT && funct3 == 3'b010;
+                ALUSrcB  = 1'b1;
+                imm_fmt  = IMM_S;
+                MemWrite = 1'b1;
+                uses_rs1 = 1'b1;
+                FpSt     = 1'b1;
+                FpAny    = 1'b1;
+            end
+            OP_FP: begin
+                legal    = F_EXT && fp_v && (!fp_rm || rm_ok);
+                Fpu      = 1'b1;
+                FpOp     = fp_op;
+                FpWr     = !fp_xd;
+                RegWrite = fp_xd;
+                uses_rs1 = fp_xs;
+                FpAny    = 1'b1;
+                FpDyn    = fp_rm && funct3 == 3'b111;
+            end
+            OP_FMADD, OP_FMSUB, OP_FNMSUB, OP_FNMADD: begin
+                legal    = F_EXT && instr[26:25] == 2'b00 && rm_ok;
+                Fpu      = 1'b1;
+                FpOp     = opcode == OP_FMADD ? FPU_MADD : opcode == OP_FMSUB ? FPU_MSUB :
+                           opcode == OP_FNMSUB ? FPU_NMSUB : FPU_NMADD;
+                FpWr     = 1'b1;
+                FpAny    = 1'b1;
+                FpDyn    = funct3 == 3'b111;
+            end
             default: legal = 1'b0;
         endcase
 
@@ -325,6 +445,12 @@ module rv32i_control_unit import rv32i_pkg::*; #(
             Sfence   = 1'b0;
             Sret     = 1'b0;
             Mret     = 1'b0;
+            Fpu      = 1'b0;
+            FpWr     = 1'b0;
+            FpLd     = 1'b0;
+            FpSt     = 1'b0;
+            FpAny    = 1'b0;
+            FpDyn    = 1'b0;
         end
     end
 

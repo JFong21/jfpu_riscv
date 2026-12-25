@@ -22,6 +22,7 @@
 #   make test                 # every module testbench, then rv32i_datapath,
 #                              # rv32i_core and the firmware suite under all
 #                              # four memory configs; non-zero exit on any fail
+#   make sys-ftest            # riscv-tests with the F extension (rv32uf p and v too)
 #   make debug-test           # JTAG debug: stock OpenOCD + GDB debug the core in
 #                              # simulation (tests/debug, docs/debug.md); takes
 #                              # IMEM_SYNC/DMEM_SYNC/PARAMS too. Needs openocd, gdb-multiarch
@@ -35,9 +36,10 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache rv32i_mmu
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache rv32i_mmu rv32i_fpu
 
 DEPS_rv32i_alu          := rv32i_pkg
+DEPS_rv32i_fpu          := rv32i_pkg
 DEPS_rv32i_imm_gen      := rv32i_pkg
 DEPS_rv32i_control_unit := rv32i_pkg
 DEPS_rv32i_instr_mem   := rv32i_base_mem
@@ -105,6 +107,13 @@ TB_SRC   := $(TB_DIR)/tb_$(MODULE).cpp
 VCD_FILE := $(WAVE_DIR)/$(MODULE).vcd
 SIM_BIN  := $(OBJ_DIR)/$(MODULE)_sim
 
+# rv32i_fpu's testbench links Berkeley SoftFloat, its reference (tools/softfloat.sh fetches and
+# builds it, with TestFloat, into tests/build)
+SF_DIR             := $(abspath tests/build/softfloat)
+TB_FLAGS_rv32i_fpu := -CFLAGS "-I$(SF_DIR)/source/include -I$(SF_DIR)/build/Linux-x86_64-GCC" \
+                      -LDFLAGS "$(SF_DIR)/build/Linux-x86_64-GCC/softfloat.a" -O2
+PRE_rv32i_fpu      := tools/softfloat.sh
+
 .PHONY: sim wave clean fw fwsim test
 
 sim:
@@ -117,10 +126,11 @@ sim:
 		echo "error: $(TB_SRC) not found (set MODULE=<name> to match tb/tb_<name>.cpp)"; exit 1; \
 	fi
 	@mkdir -p $(WAVE_DIR)
+	$(PRE_$(MODULE))
 	verilator --cc --exe --build --trace -Wall -Wno-fatal \
 		--top-module $(MODULE) \
 		-Mdir $(OBJ_DIR) \
-		$(PARAMS) $(CFG_FLAGS) \
+		$(PARAMS) $(CFG_FLAGS) $(TB_FLAGS_$(MODULE)) \
 		$(RTL_SRC) $(abspath $(TB_SRC)) \
 		-o $(MODULE)_sim
 	$(SIM_BIN) $(VCD_FILE) $(SIM_ARGS)
@@ -133,7 +143,7 @@ wave:
 
 UNIT_MODULES := rv32i_alu rv32i_regfile rv32i_imm_gen rv32i_control_unit rv32i_base_mem rv32i_instr_mem rv32i_data_mem rv32i_dbus \
                 rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_pipe_if_id rv32i_pipe_id_ex \
-                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu rv32i_nnu
+                rv32i_pipe_ex_mem rv32i_pipe_mem_wb rv32i_mdu rv32i_nnu rv32i_fpu
 
 # IMEM_SYNC DMEM_SYNC, as two digits
 MEM_CFGS := 00 01 10 11
@@ -169,6 +179,13 @@ test:
 	run firmware firmware_nonn fwsim PARAMS=-GNN_EXT=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nonn \
 		FW_RUN="$(FW_BUILD)/nn.hex $(FW_BUILD)/csr.hex" IMEM_SYNC=1 DMEM_SYNC=1; \
 	grep -h '  FAIL' $(SIM_DIR)/firmware_nonn.log; \
+	for c in 00 11; do \
+		i=$${c%?}; d=$${c#?}; \
+		echo; echo "F_EXT=1, floating point (IMEM_SYNC=$$i DMEM_SYNC=$$d)"; \
+		run firmware firmware_f_$$c fwsim PARAMS=-GF_EXT=1 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_f_i$${i}d$$d \
+			IMEM_SYNC=$$i DMEM_SYNC=$$d; \
+		grep -h '  FAIL' $(SIM_DIR)/firmware_f_$$c.log; \
+	done; \
 	echo; echo "BTB_ENTRIES=0, no branch predictor (IMEM_SYNC=1 DMEM_SYNC=1)"; \
 	run firmware firmware_nobtb fwsim PARAMS=-GBTB_ENTRIES=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nobtb \
 		IMEM_SYNC=1 DMEM_SYNC=1; \
@@ -202,6 +219,9 @@ $(FW_BUILD)/%.elf: $(FW_DIR)/c/%.c $(FW_DEPS)
 # a C test named *_m.c is built for rv32im, so gcc emits mul/div instead of libgcc calls.
 # arith_m.c is arith.c again that way: the same checks through the hardware unit
 $(FW_BUILD)/%_m.elf: FW_CFLAGS := $(subst -march=rv32i_zicsr,-march=rv32im_zicsr,$(FW_CFLAGS))
+
+# fpu.S has F instructions in it (it checks they trap on a core built without F, too)
+$(FW_BUILD)/fpu.elf: FW_CFLAGS := $(subst -march=rv32i_zicsr,-march=rv32if_zicsr,$(FW_CFLAGS))
 
 $(FW_BUILD)/%.hex: $(FW_BUILD)/%.elf
 	$(RISCV)objcopy -O binary $< $(FW_BUILD)/$*.bin
@@ -264,6 +284,13 @@ sys-sim:
 
 sys-test: sys-sim
 	tests/sys/riscv_tests.sh $(SYS_OBJ_DIR)/sys_sim $(SYS_ARGS)
+
+# the same core with the F extension (F_EXT=1): everything sys-test runs, plus riscv-tests'
+# rv32uf suite in the p and v environments (docs/f_extension.md)
+.PHONY: sys-ftest
+sys-ftest:
+	$(MAKE) sys-sim VARIANT=_f SYS_PARAMS='-GF_EXT=1 $(SYS_PARAMS)'
+	RVF=1 tests/sys/riscv_tests.sh $(SIM_DIR)/sys_obj_f/sys_sim $(SYS_ARGS)
 
 # the same core with DEBUG=1, and tb_sys's own JTAG debugger: tests/sys/debug/*.S (a debugger's
 # satp write flushes the TLBs)

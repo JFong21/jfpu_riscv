@@ -30,6 +30,41 @@ package rv32i_pkg;
     localparam logic [6:0] OP_CUSTOM0 = 7'b0001011;  // Xjfnn (rv32i_nnu), with NN_EXT
     localparam logic [6:0] OP_AMO    = 7'b0101111;  // A extension: lr/sc/amo*.w, with A_EXT
 
+    // F extension (F_EXT, docs/f_extension.md)
+    localparam logic [6:0] OP_LOAD_FP  = 7'b0000111;   // flw
+    localparam logic [6:0] OP_STORE_FP = 7'b0100111;   // fsw
+    localparam logic [6:0] OP_FMADD    = 7'b1000011;
+    localparam logic [6:0] OP_FMSUB    = 7'b1000111;
+    localparam logic [6:0] OP_FNMSUB   = 7'b1001011;
+    localparam logic [6:0] OP_FNMADD   = 7'b1001111;
+    localparam logic [6:0] OP_FP       = 7'b1010011;
+
+    // rv32i_fpu's operations, decoded by rv32i_control_unit
+    localparam logic [4:0] FPU_ADD    = 5'd0;
+    localparam logic [4:0] FPU_SUB    = 5'd1;
+    localparam logic [4:0] FPU_MUL    = 5'd2;
+    localparam logic [4:0] FPU_MADD   = 5'd3;
+    localparam logic [4:0] FPU_MSUB   = 5'd4;
+    localparam logic [4:0] FPU_NMSUB  = 5'd5;
+    localparam logic [4:0] FPU_NMADD  = 5'd6;
+    localparam logic [4:0] FPU_DIV    = 5'd7;
+    localparam logic [4:0] FPU_SQRT   = 5'd8;
+    localparam logic [4:0] FPU_SGNJ   = 5'd9;
+    localparam logic [4:0] FPU_SGNJN  = 5'd10;
+    localparam logic [4:0] FPU_SGNJX  = 5'd11;
+    localparam logic [4:0] FPU_MIN    = 5'd12;
+    localparam logic [4:0] FPU_MAX    = 5'd13;
+    localparam logic [4:0] FPU_CVTWS  = 5'd14;   // fcvt.w.s
+    localparam logic [4:0] FPU_CVTWUS = 5'd15;   // fcvt.wu.s
+    localparam logic [4:0] FPU_CVTSW  = 5'd16;   // fcvt.s.w
+    localparam logic [4:0] FPU_CVTSWU = 5'd17;   // fcvt.s.wu
+    localparam logic [4:0] FPU_MVXW   = 5'd18;   // fmv.x.w
+    localparam logic [4:0] FPU_MVWX   = 5'd19;   // fmv.w.x
+    localparam logic [4:0] FPU_EQ     = 5'd20;
+    localparam logic [4:0] FPU_LT     = 5'd21;
+    localparam logic [4:0] FPU_LE     = 5'd22;
+    localparam logic [4:0] FPU_CLASS  = 5'd23;
+
     // SYSTEM whole-word encodings, rv32i_control_unit
     localparam logic [31:0] INSN_ECALL  = 32'h0000_0073;
     localparam logic [31:0] INSN_EBREAK = 32'h0010_0073;
@@ -138,6 +173,14 @@ package rv32i_pkg;
         endcase
     endfunction
 
+    // the CSRs the F extension adds (user level, read-write)
+    localparam logic [11:0] CSR_FFLAGS     = 12'h001;
+    localparam logic [11:0] CSR_FRM        = 12'h002;
+    localparam logic [11:0] CSR_FCSR       = 12'h003;
+    function automatic logic csr_exists_f(input logic [11:0] a);
+        return a == CSR_FFLAGS || a == CSR_FRM || a == CSR_FCSR;
+    endfunction
+
     // the CSRs MMU adds
     function automatic logic csr_exists_mmu(input logic [11:0] a);
         case (a)
@@ -180,6 +223,19 @@ package rv32i_pkg;
     } if_id_t;
 
     typedef struct packed {
+        // F extension (docs/f_extension.md), up top so the older fields keep their bit positions.
+        // Fpu: rv32i_fpu runs it (FpOp), and its result goes to the floating-point register rd
+        // (FpWr) or, through RegWrite, to the integer one. FpLd: flw (a load whose data goes to
+        // the floating-point registers at WB). FpSt: fsw (store data from f[rs2]). FpAny: any F
+        // instruction or a CSR instruction on fflags/frm/fcsr: illegal while mstatus.FS is Off.
+        // FpDyn: it rounds with frm (rm field 111), illegal while frm holds 5-7
+        logic        Fpu;
+        logic [4:0]  FpOp;
+        logic        FpWr;
+        logic        FpLd;
+        logic        FpSt;
+        logic        FpAny;
+        logic        FpDyn;
         // MMU / A extension (docs/mmu.md), up top so the older fields keep their bit positions.
         // Amo: lr/sc/amo (instr[31:27] says which). Sret, Sfence (sfence.vma), CsrFl: a CSR
         // instruction whose write changes how fetch translates (satp): it refetches pc + 4
@@ -238,6 +294,7 @@ package rv32i_pkg;
 
     // Branch, Jump, JumpSrc, ALUOp, imm and pc all die at EX
     typedef struct packed {
+        logic        FpW;        // F: WB writes the floating-point register rd (an flw's data)
         logic [31:0] ex_result;
         logic [31:0] store_data;
         logic [4:0]  rd;
@@ -252,6 +309,7 @@ package rv32i_pkg;
 
     // no mem_data - load data reaches WB straight from rv32i_dbus, which owns the read latency
     typedef struct packed {
+        logic        FpW;        // F: write wb_data to the floating-point register rd
         logic [31:0] ex_result;
         logic [4:0]  rd;
         logic [1:0]  WBSel;

@@ -3,9 +3,10 @@
 #include "test.h"
 
 TEST_BEGIN
-        // identity: RV32I, everything else zero. The M bit (12) depends on M_EXT and the X bit
-        // (23) on NN_EXT: mext.S and nn.S check each agrees with what its encodings do
-        li      t4, ~0x801000
+        // identity: RV32I, everything else zero. The M bit (12) depends on M_EXT, the X bit
+        // (23) on NN_EXT and the F bit (5) on F_EXT: mext.S, nn.S and fpu.S check each agrees
+        // with what its encodings do
+        li      t4, ~0x801020
         csrr    t5, misa                // kept for 21
         and     t0, t5, t4
         CHECK(1, t0, 0x40000100)
@@ -63,7 +64,12 @@ TEST_BEGIN
         csrw    mie, x0
         csrw    mstatus, t1             // mie = 0: nothing can fire
         csrr    t0, mstatus
-        CHECK(17, t0, 0x1888)           // MPP = 11, MPIE, MIE
+        li      t2, 0x1888              // MPP = 11, MPIE, MIE
+        andi    t3, t5, 0x20            // and with F: FS = 11 (Dirty), so SD
+        beqz    t3, 1f
+        li      t3, 0x80006000
+        or      t2, t2, t3
+1:      CHECK_REG(17, t0, t2)
         csrw    mstatus, x0
         csrr    t0, mstatus
         CHECK(18, t0, 0x1800)

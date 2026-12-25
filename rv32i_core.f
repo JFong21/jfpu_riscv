@@ -21,6 +21,7 @@ rtl/rv32i_btb.sv
 rtl/rv32i_icache.sv
 rtl/rv32i_dcache.sv
 rtl/rv32i_mmu.sv
+rtl/rv32i_fpu.sv
 rtl/rv32i_datapath.sv
 rtl/rv32i_instr_mem.sv
 rtl/rv32i_data_mem.sv

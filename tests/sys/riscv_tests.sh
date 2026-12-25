@@ -6,6 +6,8 @@
 #   v  environment: the test runs in U mode under Sv32 paging, with a small S-mode kernel that
 #      maps pages on demand (and sets A/D bits on the page faults this core takes for them)
 # usage: tests/sys/riscv_tests.sh <sys_sim binary> [extra tb_sys plusargs...]
+# RVF=1 (the core built with F_EXT=1, make sys-ftest) adds the rv32uf suite, p and v, and
+# builds everything with F (the test environments then save and enable the F state)
 set -u
 SIM=$1; shift
 EXTRA=("$@")
@@ -35,7 +37,8 @@ VINC=""; [ -d $PICO ] && VINC="-isystem $PICO"
 # debugger, docs/debug.md); pmpaddr needs PMP entries (there are none: the CSRs read 0)
 SKIP=" rv32ui-ma_data rv32mi-breakpoint rv32mi-pmpaddr "
 
-OPTS="-march=rv32ima_zicsr_zifencei -mabi=ilp32 -static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles -Wl,--no-warn-rwx-segments"
+ARCH=rv32ima; [ "${RVF:-0}" = 1 ] && ARCH=rv32imaf
+OPTS="-march=${ARCH}_zicsr_zifencei -mabi=ilp32 -static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles -Wl,--no-warn-rwx-segments"
 I=$SRC/isa
 build_p() {  # suite name
     [ -f "$OUT/$1-p-$2" ] && [ "$OUT/$1-p-$2" -nt "$I/$1/$2.S" ] && return 0
@@ -58,14 +61,15 @@ pass=0; fail=0; failed=()
 run() {
     if "$SIM" +quiet "${EXTRA[@]}" "$OUT/$1"; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("$1"); fi
 }
-for suite in rv32ui rv32um rv32ua rv32mi rv32si; do
+FSUITE=""; [ "${RVF:-0}" = 1 ] && FSUITE=rv32uf
+for suite in rv32ui rv32um rv32ua $FSUITE rv32mi rv32si; do
     for t in $(tests_of $suite); do
         [[ "$SKIP" == *" $suite-$t "* ]] && continue
         build_p $suite $t || { fail=$((fail+1)); failed+=("$suite-p-$t (build)"); continue; }
         run $suite-p-$t
     done
 done
-for suite in rv32ui rv32um rv32ua; do
+for suite in rv32ui rv32um rv32ua $FSUITE; do
     for t in $(tests_of $suite); do
         [[ "$SKIP" == *" $suite-$t "* ]] && continue
         build_v $suite $t || { fail=$((fail+1)); failed+=("$suite-v-$t (build)"); continue; }
