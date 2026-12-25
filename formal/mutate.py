@@ -239,6 +239,28 @@ MUTANTS = {
     "ic_refetch_beats_redirect": ("rv32i_datapath.sv",
         "if (redirect_any || refetch_q) refetch_q <= 1'b0;",
         "if (refetch_q) refetch_q <= 1'b0;", "ic_pc_i1d1"),
+    # Sv32 translation (rv32i_mmu, MMU=1), against mmu.sby's mmu_bmc (rv32i_mmu_formal.sv)
+    "mmu_no_imask": ("rv32i_mmu.sv", "                i_hit = !fl_q;", "                i_hit = 1'b1;", "mmu_bmc"),
+    "mmu_no_dmask": ("rv32i_mmu.sv", "                d_hit = !fl_q;", "                d_hit = 1'b1;", "mmu_bmc"),
+    "mmu_fill_killed": ("rv32i_mmu.sv", "                        if (!kill) begin", "                        if (1'b1) begin", "mmu_bmc"),
+    "mmu_no_flush_kill": ("rv32i_mmu.sv", "                if (ws != W_IDLE) kill <= 1'b1;", "                ;", "mmu_bmc"),
+    "mmu_mega_misaligned": ("rv32i_mmu.sv", "else if (leaf && lvl && pte[19:10] != 0) f = 2'd1;", "else if (1'b0) f = 2'd1;", "mmu_bmc"),
+    "mmu_ptr_level0": ("rv32i_mmu.sv", "else if (!leaf && !lvl)                 f = 2'd1;", "else if (1'b0)                          f = 2'd1;", "mmu_bmc"),
+    "mmu_past_4g": ("rv32i_mmu.sv", "else if (pte[31:30] != 2'b00)           f = 2'd2;", "else if (1'b0)                          f = 2'd2;", "mmu_bmc"),
+    "mmu_w_without_r": ("rv32i_mmu.sv", "if (!pv || (!pr && pw))", "if (!pv)", "mmu_bmc"),
+    "mmu_root_past_4g": ("rv32i_mmu.sv", "if (satp_ppn[21:20] != 2'b00) begin", "if (1'b0) begin", "mmu_bmc"),
+    "mmu_s_fetch_u": ("rv32i_mmu.sv", "(fetch || !sum))  ok = 1'b0;", "(!sum))           ok = 1'b0;", "mmu_bmc"),
+    "mmu_no_mxr": ("rv32i_mmu.sv", "ok = e.r || (mxr && e.x);", "ok = e.r;", "mmu_bmc"),
+    "mmu_no_dirty": ("rv32i_mmu.sv", "ok = e.w && e.d;", "ok = e.w;", "mmu_bmc"),
+    "mmu_no_accessed": ("rv32i_mmu.sv", "return !ok || !e.a;", "return !ok;", "mmu_bmc"),
+    "mmu_mega_pa": ("rv32i_mmu.sv", "return e.mega ? {e.ppn[19:10], va[21:12]} : e.ppn;", "return e.ppn;", "mmu_bmc"),
+    "mmu_match_mega": ("rv32i_mmu.sv", "(e.mega || e.vpn[9:0] == va[21:12])", "(1'b1 || e.vpn[9:0] == va[21:12])", "mmu_bmc"),
+    "mmu_l0_addr": ("rv32i_mmu.sv", "a   <= {pte[29:10], va[21:12], 2'b00};", "a   <= {pte[29:10], va[31:22], 2'b00};", "mmu_bmc"),
+    "mmu_ifault_kept": ("rv32i_mmu.sv", "if (fl_q || i_clr) ifault_v <= 1'b0;", "if (i_clr) ifault_v <= 1'b0;", "mmu_bmc"),
+    "mmu_ifault_any_page": ("rv32i_mmu.sv", "assign i_wf = ifault_v && ifault_vpn == i_va[31:12] && !fl_q;", "assign i_wf = ifault_v && !fl_q;", "mmu_bmc"),
+    "mmu_ifault_kind": ("rv32i_mmu.sv", "ifault_af  <= f == 2'd2;", "ifault_af  <= f == 2'd1;", "mmu_bmc"),
+    "mmu_done_for_fetch": ("rv32i_mmu.sv", "assign d_done = ws == W_COOL && is_d;", "assign d_done = ws == W_COOL;", "mmu_bmc"),
+    "mmu_fetch_first": ("rv32i_mmu.sv", "                    is_d <= d_req;", "                    is_d <= d_req && !i_req;", "mmu_bmc"),
 }
 
 
@@ -247,13 +269,14 @@ def run(name):
     tmp = tempfile.mkdtemp(prefix=f"mut_{name}_")
     shutil.copytree(os.path.join(ROOT, "rtl"), os.path.join(tmp, "rtl"))
     os.mkdir(os.path.join(tmp, "formal"))
-    for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv"):
+    for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    r = subprocess.run(["sby", "-f", "isa.sby", task], cwd=os.path.join(tmp, "formal"),
+    sby = "mmu.sby" if task.startswith("mmu_") else "isa.sby"
+    r = subprocess.run(["sby", "-f", sby, task], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
     if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby

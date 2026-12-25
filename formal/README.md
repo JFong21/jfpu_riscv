@@ -47,10 +47,52 @@ the `trap_`/`regtrap_` tasks take any instruction word and any interrupt lines, 
 accesses and targets happen there. Bus waits only in the `stall_` tasks and `coverstall`. Loads are checked at the datapath
 boundary: rd receives `dmem_rdata`; the byte-lane extraction in `rv32i_dbus` is not included.
 
+## Address translation (MMU=1): `mmu.sby`
+
+`isa.sby` runs the datapath without the MMU. The MMU block itself, `rv32i_mmu` (instruction
+and data TLBs, the page-table walker, permission checks, the late flush; `docs/mmu.md`), has
+its own harness, `rv32i_mmu_formal.sv`. It picks one virtual page, any page, and gives the
+walker a page table whose two entries on that page's path (and the root, `satp`) are free
+values; every other word the walker reads is anything at all. Against the spec's Sv32 walk of
+that table, written out in the harness:
+
+| check | property |
+|---|---|
+| `d_ok`, `i_ok` | a TLB hit on the page: a translation exists, the physical page is the spec's (megapages keep VPN[0]), and the permission verdict is the spec's for the privilege level, SUM, MXR, load/store/fetch, A and D (Svade: A = 0, or a store with D = 0, faults) |
+| `d_walk` | a data walk reports the spec's outcome: none, page fault (invalid, W without R, misaligned megapage, pointer at level 0), access fault (past 4 GiB) |
+| `i_walk` | a remembered fetch fault (`i_wf`) is a real one, of the right kind |
+| `d_first`, `w_short`, `w_down` | a data request goes before a fetch's, a walk reads at most twice and its other states last a cycle: with reads acked within 2 cycles a data walk ends within two walks' time |
+| `w_hold` | the read request holds its address until acked |
+| flush | the page table may change at a flush (seen from the next cycle, like a satp write). Every check above is against the *current* table, so nothing filled from the old one may answer, including from a walk already running when the flush came; this is what checks the late flush (`fl_q`) and the walk kill |
+
+`inv_*` are invariants on the TLB entries and the walker that make the checks inductive, so
+`mmu_prove` (8-entry TLBs) and `mmu_small` (2 entries, so replacement wraps) hold at any depth,
+not just from reset to a bound: about 4 minutes and 1 minute with z3 (yices doesn't finish
+the induction step). `mmu_bmc` is BMC from reset to depth 16, bit-level in ABC, in seconds:
+what `mutate.py` runs for the 21 `mmu_*` mutants. `mmu_cover` reaches a megapage and a 4 KiB
+hit, a denied store, a fetch hit in U, walk page and access faults, a remembered fetch fault,
+a refill after a flush that came mid-walk, and a hit after more fills than the TLB has
+entries. What the harness assumes is the datapath's side: a data walk request is held until
+done and no flush comes meanwhile (the load or store waits in EX); the bus acks a walker read
+only while asked and within 2 cycles. How the datapath uses the answers is tested by
+`tests/sys/mmu.S` and riscv-tests (`make sys-test`, `tests/sys/mutate.py`).
+
+    sby -f mmu.sby mmu_prove      # also mmu_small, mmu_bmc, mmu_cover
+
+## Default core unchanged: `equiv.sh`
+
+`formal/equiv.sh <commit> [-G ...]` is a Yosys equivalence check (equiv_simple + equiv_induct)
+of the working tree's `rv32i_core` against another commit's, for one set of parameters (the
+memories cut to 16 words so they can be matched too). Used when a change is meant for one build
+only: the MMU timing work (docs/mmu.md, Cost) left the default core (14,107 points), a
+DEBUG + caches build (18,469) and an `A_EXT=1` build without the MMU (14,361, where the new `xm_q` /
+`xb_q` flops are live) proven identical to master. Compare against `origin/master` if your local
+`master` may be stale.
+
 ## Running
 
 ```sh
-pip install yowasp-yosys yices-solver     # then link yosys, yosys-smtbmc, sby to the yowasp-* names
+pip install yowasp-yosys yices-solver z3-solver   # then link yosys, yosys-smtbmc, sby to the yowasp-* names (z3: mmu.sby's proofs)
 apt install yosys-abc                     # ABC, for the reg_* tasks (see isa.sby)
 formal/run_all.sh 4                       # all 60 tasks, 4 at a time; writes formal/results.txt
 cd formal && sby -f isa.sby reg_i0d1      # one task
@@ -150,6 +192,27 @@ growth came earlier.
 | an `nn.mac` lands in the wrong accumulator | nn_alu (`insn_rd_data`) |
 | an `nn.mac` killed by an interrupt or trap still counts | nn_trap |
 | a read killed after its result was in still sets its accumulator | nn_trap |
+| MMU: fetch lookups not masked while the flush lands | mmu_bmc (`i_ok`) |
+| MMU: data lookups not masked while the flush lands | mmu_bmc (`d_ok`) |
+| MMU: a killed walk still fills the TLB | mmu_bmc (`inv_ient`) |
+| MMU: a flush doesn't kill a running walk | mmu_bmc (`inv_pte1`) |
+| MMU: misaligned megapage accepted | mmu_bmc (`inv_dent`) |
+| MMU: pointer at level 0 not a fault | mmu_bmc (`d_walk`) |
+| MMU: leaf past 4 GiB accepted | mmu_bmc (`inv_dent`) |
+| MMU: W without R accepted | mmu_bmc (`inv_dent`) |
+| MMU: root table past 4 GiB accepted | mmu_bmc (`inv_rd1`) |
+| MMU: S-mode may run U pages with SUM | mmu_bmc (`i_ok`) |
+| MMU: MXR ignored | mmu_bmc (`d_ok`) |
+| MMU: store to a page with D = 0 allowed | mmu_bmc (`d_ok`) |
+| MMU: A = 0 allowed | mmu_bmc (`d_ok`) |
+| MMU: megapage physical address without VPN[0] | mmu_bmc (`d_ok`) |
+| MMU: every entry matched as a megapage | mmu_bmc (`i_ok`) |
+| MMU: level-0 entry address from VPN[1] | mmu_bmc (`inv_rd0`) |
+| MMU: remembered fetch fault kept across a flush | mmu_bmc (`i_walk`) |
+| MMU: remembered fetch fault reported for any page | mmu_bmc (`i_walk`) |
+| MMU: remembered fetch fault of the wrong kind | mmu_bmc (`i_walk`) |
+| MMU: d_done for a fetch walk | mmu_bmc (`d_walk`) |
+| MMU: a fetch walk goes before a waiting data walk | mmu_bmc (`d_first`) |
 
 Two of the Xjfnn mutants passed the alu tasks at first: an `nn.mac` held for a cycle (or
 followed by a second one) and then read back retires at step 12, one past their depth. They

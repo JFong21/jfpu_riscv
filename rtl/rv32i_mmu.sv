@@ -210,7 +210,11 @@ module rv32i_mmu import rv32i_pkg::*; #(
                     is_d <= d_req;
                     va   <= d_req ? d_va : i_req_va;
                     lvl  <= 1'b1;
-                    kill <= flush || fl_q;  // satp written on this very edge: the root is stale
+                    // a flush retiring now (satp written on this very edge: the root is stale)
+                    // is caught by the fl_q kill below, next cycle, before anything is filled;
+                    // one landing now (fl_q) is too late for that, so it kills here. Keeps the
+                    // retire logic off the walker's state (timing)
+                    kill <= fl_q;
                     flt  <= 2'd0;
                     a    <= {satp_ppn[19:0], (d_req ? d_va[31:22] : i_req_va[31:22]), 2'b00};
                     if (satp_ppn[21:20] != 2'b00) begin

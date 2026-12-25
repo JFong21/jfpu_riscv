@@ -202,12 +202,17 @@ module rv32i_csr import rv32i_pkg::*; #(
     assign t_s      = trap_irq ? irq_to_s : (MMU && priv_r != PRV_M && medeleg[trap_code]);
 
     // an exception, or an interrupt in direct mode, goes to BASE
-    logic [29:0] dpc_r, v_base;
-    logic        v_vec;
-    assign v_base      = to_s ? stvec_base : mtvec_base;
-    assign v_vec       = to_s ? stvec_vec  : mtvec_vec;
+    logic [29:0] dpc_r;
+    // MMU: the vectored-interrupt offset is added to both bases ahead of the S-or-M choice.
+    // to_s depends on the exception's cause (medeleg), which comes late in EX (a misaligned
+    // jump target), and this keeps the adder's carry chain out of that path. Without MMU
+    // there is only mtvec
+    logic [29:0] v_off, m_vec, s_vec;
+    assign v_off       = irq_pending ? {26'd0, irq_code} : 30'd0;
+    assign m_vec       = mtvec_base + ((irq_pending && mtvec_vec) ? {26'd0, irq_code} : 30'd0);
+    assign s_vec       = stvec_base + (stvec_vec ? v_off : 30'd0);
     assign trap_vector = (DEBUG && dbg_mode) ? {dpc_r, 2'b00} :
-                         {v_base + ((irq_pending && v_vec) ? {26'd0, irq_code} : 30'd0), 2'b00};
+                         {(MMU && to_s) ? s_vec : m_vec, 2'b00};
     assign mepc_o      = {mepc, 2'b00};
     assign sepc_o      = {sepc, 2'b00};
 

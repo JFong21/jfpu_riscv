@@ -233,6 +233,16 @@ int main(int argc, char** argv) {
             uint32_t v = core->dmem_wdata;
             if (v != 0) { tohost = v; break; }
         }
+        // the datapath's flop forms of the multi-cycle path's decisions (Xm, xb_q) must agree
+        // with the direct ones every cycle
+        if (core->dp->xmem != core->dp->xmem_ref || core->dp->xm_busy != core->dp->xm_busy_ref) {
+            printf("  FAIL  %-28s cycle %llu: xmem %d/%d xm_busy %d/%d (flop/direct)\n", name,
+                   (unsigned long long)cycles, core->dp->xmem, core->dp->xmem_ref,
+                   core->dp->xm_busy, core->dp->xm_busy_ref);
+            if (tfp) { tfp->close(); delete tfp; }
+            delete dut;
+            return 1;
+        }
         tick(dut);
     }
 

@@ -153,6 +153,12 @@ module rv32i_core import rv32i_pkg::*; #(
     logic           d_mem_req, d_mem_wr, d_mem_ack;
     logic           dbus_alt;          // the data bus is the debugger's or the walker's this cycle
     logic           go, in_wb, sel_w, own_w;   // see "the data bus's other users"
+    logic  [2:0]    alt_dec;
+    // the slave an address goes to, as rv32i_dbus decodes it: {timer, IO window, cached}
+    function automatic logic [2:0] slave_of(input logic [31:0] a);
+        return {TIMER_EN && a[31:16] == TIMER_BASE[31:16], (a & IO_MASK) == IO_BASE,
+                DCACHE_SETS > 0 && (a & CACHE_MASK) == CACHE_BASE};
+    endfunction
     logic  [1:0]    d_mem_size;
     logic  [31:0]   d_mem_addr, d_mem_wdata;
     logic  [31:0]   imem_wr_addr, imem_wr_data;
@@ -322,6 +328,18 @@ module rv32i_core import rv32i_pkg::*; #(
             assign w_ack      = in_wb &&  own_w && !mem_stall;
             assign dbus_alt   = go;
 
+            // which slave the alt access goes to, for rv32i_dbus (alt_dec): the walker's from a
+            // flop, decoded a cycle ahead from its address (w_addr holds still from the cycle the
+            // grant is decided until the read is acked, so this is the address go_w puts out).
+            // That keeps go_w to a mux select behind the decode, not in front of it: the bus
+            // stall, and from it nearly every pipeline enable, no longer waits for the walker's
+            // address to be muxed in and compared. The debugger's is decoded as it comes, as before
+            logic [2:0] w_dec_q;
+            always_ff @(posedge clk or negedge rst_n)
+                if (!rst_n) w_dec_q <= '0;
+                else        w_dec_q <= slave_of(w_addr);
+            assign alt_dec    = sel_w ? w_dec_q : slave_of(d_mem_addr);
+
             assign dmem_addr  = go ? (sel_w ? w_addr : d_mem_addr) : dp_addr;
             assign dmem_wdata = go ? d_mem_wdata : dp_wdata;
             assign dmem_re    = dp_re || (go && (sel_w || !d_mem_wr));
@@ -337,6 +355,7 @@ module rv32i_core import rv32i_pkg::*; #(
             assign d_mem_ack  = 1'b0;
             assign w_ack      = 1'b0;
             assign dbus_alt   = 1'b0;
+            assign alt_dec    = 3'b000;
             assign dmem_addr  = dp_addr;
             assign dmem_wdata = dp_wdata;
             assign dmem_re    = dp_re;
@@ -361,7 +380,7 @@ module rv32i_core import rv32i_pkg::*; #(
         .stall      (mem_stall ),
         .dec_addr   (dp_addr   ),
         .alt        (dbus_alt  ),
-        .alt_addr   (sel_w ? w_addr : d_mem_addr),
+        .alt_dec    (alt_dec   ),
         .tmr_sel    (tmr_sel   ),
         .tmr_rdata  (tmr_rdata ),
         .ram_re     (ram_re    ),

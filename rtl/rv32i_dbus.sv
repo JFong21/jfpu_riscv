@@ -50,12 +50,14 @@ module rv32i_dbus import rv32i_pkg::*; #(
     output logic [31:0] rdata,
     output logic        stall,          // hold the whole pipeline this cycle
     // which slave an access goes to is decoded from these instead of addr: the MEM stage's own
-    // address, or with alt the debugger's (rv32i_core muxes addr between the two). Both are
-    // flops, so the mux lands after the decode and stays off the bus -> stall path. Without a
-    // debugger: dec_addr = addr, alt = 0
+    // address, or with alt the debugger's or the page-table walker's access (rv32i_core muxes
+    // addr between them), whose slave rv32i_core has already decoded into alt_dec = {timer, IO
+    // window, cached}. dec_addr is a flop and alt_dec comes from flops (the walker's is
+    // registered a cycle ahead), so the mux lands after the decode and stays off the bus ->
+    // stall path. Without a debugger or walker: dec_addr = addr, alt = 0
     input  logic [31:0] dec_addr,
     input  logic        alt,
-    input  logic [31:0] alt_addr,
+    input  logic [2:0]  alt_dec,
 
     // rv32i_timer: the request in MEM, its read data in WB
     output logic        tmr_sel,
@@ -95,12 +97,10 @@ module rv32i_dbus import rv32i_pkg::*; #(
     logic io_out;                       // a request the slave has taken, not acked yet
     logic wb_wait, mem_wait, dc_wait, wait_any;
 
-    assign is_tmr  = TIMER_EN && (alt ? alt_addr[31:16] == TIMER_BASE[31:16]
-                                      : dec_addr[31:16] == TIMER_BASE[31:16]);
-    assign is_io   = alt ? (alt_addr & IO_MASK) == IO_BASE : (dec_addr & IO_MASK) == IO_BASE;
+    assign is_tmr  = TIMER_EN && (alt ? alt_dec[2] : dec_addr[31:16] == TIMER_BASE[31:16]);
+    assign is_io   = alt ? alt_dec[1] : (dec_addr & IO_MASK) == IO_BASE;
     assign io_req  = is_io && !is_tmr && (re || we);
-    assign is_c    = DCACHE_SETS > 0 && (alt ? (alt_addr & CACHE_MASK) == CACHE_BASE
-                                             : (dec_addr & CACHE_MASK) == CACHE_BASE);
+    assign is_c    = DCACHE_SETS > 0 && (alt ? alt_dec[0] : (dec_addr & CACHE_MASK) == CACHE_BASE);
     assign c_req   = is_c && !is_io && (re || we);     // the IO window wins
 
     assign wb_wait  = io_out && !wb_ack_i;          // WB's access isn't done
