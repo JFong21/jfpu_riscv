@@ -832,16 +832,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // lui/jal/jalr writeback values are already known at EX, so fold them in here
     // otherwise forwarding ex_result hands the consumer raw ALU garbage. a CSR read and an
     // M result too
+    // The ALU result is the late one (forwarding -> ALU), so it gets the last 2:1 mux alone and
+    // everything else, all from flops, is chosen ahead of it
+    logic        ex_alu;
+    logic [31:0] ex_side;
+    assign ex_alu = !id_ex_q.Csr && !(M_EXT && id_ex_q.Mdu) && !(NN_EXT && id_ex_q.Nn) && !id_ex_q.WBSel[1];
     always_comb begin
-        if (id_ex_q.Csr) ex_result = csr_rdata;
-        else if (M_EXT && id_ex_q.Mdu) ex_result = mdu_result;
-        else if (NN_EXT && id_ex_q.Nn) ex_result = nnu_result;
-        else case (id_ex_q.WBSel)
-            2'b10:   ex_result = id_ex_q.pc_plus_4;
-            2'b11:   ex_result = id_ex_q.imm;
-            default: ex_result = alu_result;
-        endcase
+        if (id_ex_q.Csr)               ex_side = csr_rdata;
+        else if (M_EXT && id_ex_q.Mdu) ex_side = mdu_result;
+        else if (NN_EXT && id_ex_q.Nn) ex_side = nnu_result;
+        else if (id_ex_q.WBSel[0])     ex_side = id_ex_q.imm;
+        else                           ex_side = id_ex_q.pc_plus_4;
     end
+    assign ex_result = ex_alu ? alu_result : ex_side;
 
     // store_data taps op_b, upstream of the ALUSrcB mux
     // a store sets ALUSrcB, so the ALU never sees rs2 at all
