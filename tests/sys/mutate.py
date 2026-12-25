@@ -56,6 +56,41 @@ MUTANTS = {
     # an interrupt may stop an AMO after its read micro-op has written rd
     "no_amo_lock": ("rv32i_datapath.sv",
         "assign amo_lock = xmem && (", "assign amo_lock = 1'b0 && (", 23),
+    # the walker's PTE read granted while an earlier bus user is still in WB
+    "walk_grant_inwb": ("rv32i_core.sv",
+        "w_req && w_slot && !go && !in_wb;", "w_req && w_slot && !go;", 3),
+    # S interrupts taken in S mode without sstatus.SIE
+    "s_irq_no_sie": ("rv32i_csr.sv",
+        "(priv_r == PRV_S && st_sie)", "(priv_r == PRV_S)", 17),
+    # U mode may use S pages
+    "u_uses_s_page": ("rv32i_mmu.sv",
+        "if (p == PRV_U && !e.u)                    ok = 1'b0;", ";", 7),
+    "no_mprv": ("rv32i_csr.sv",
+        "assign dpriv     = (st_mprv && priv_r == PRV_M) ? mpp_r : priv_r;",
+        "assign dpriv     = priv_r;", 11),
+    "amo_to_io_ok": ("rv32i_datapath.sv",
+        "(id_ex_q.Amo && n_io)", "1'b0", 15),
+    # the remembered fetch fault matches any page
+    "ifault_any_page": ("rv32i_mmu.sv",
+        "ifault_v && ifault_vpn == i_va[31:12] && !fl_q", "ifault_v && !fl_q", 25),
+    "mret_keeps_mpp": ("rv32i_csr.sv",
+        "mpp_r       <= PRV_U;", "mpp_r       <= mpp_r;", 26),
+    "sret_keeps_mprv": ("rv32i_csr.sv",
+        "st_spp      <= 1'b0;\n                        st_mprv     <= 1'b0;\n                    end else if (DEBUG",
+        "st_spp      <= 1'b0;\n                    end else if (DEBUG", 26),
+    # a write to mstatus doesn't refetch: the next load uses the old MPRV
+    "mstatus_no_refetch": ("rv32i_control_unit.sv",
+        "(csr_addr == CSR_MSTATUS ||", "(1'b0 ||", 27),
+    "sc_without_lr": ("rv32i_datapath.sv",
+        "n_sc  = res_v && res_a", "n_sc  = res_a", 12),
+    "ptr_at_level0": ("rv32i_mmu.sv",
+        "else if (!leaf && !lvl)                 f = 2'd1;", "else if (1'b0)                 f = 2'd1;", 29),
+    "pte_past_4g": ("rv32i_mmu.sv",
+        "else if (pte[31:30] != 2'b00)           f = 2'd2;", "else if (1'b0)           f = 2'd2;", 29),
+    "s_fetch_u_sum": ("rv32i_mmu.sv",
+        "(fetch || !sum)", "(!sum)", 30),
+    "u_counters_free": ("rv32i_control_unit.sv",
+        "(is_m || cnt_ok)", "1'b1", 31),
 }
 
 

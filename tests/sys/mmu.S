@@ -6,7 +6,9 @@
 # delegated exceptions and interrupts, the S-mode privilege rules (TVM, TSR, TW, M CSRs, mret),
 # LR/SC reservations and AMOs to the IO window; and timing corners (20-24): medeleg ignored in M,
 # the walker sharing the data bus with MEM, a satp write while the walker reads the old root, an
-# interrupt pending as an AMO starts. tests/sys/mutate.py checks each subtest catches its bug.
+# interrupt pending as an AMO starts; and (25-31) the fetch-fault memory, MPP/MPRV after xRET,
+# MPRV on the next load, sc after sc, pointer-at-level-0 and past-4-GiB PTEs, SUM vs fetch,
+# counter access from U. tests/sys/mutate.py checks each subtest catches its bug.
 #
 # Result: tohost = 1 on pass, (subtest << 1) | 1 on the first failure. gp holds the subtest.
 #
@@ -47,12 +49,16 @@
 #define VA_WD   0x40800000      /* 12 data pages, all data_c (l2d) */
 #define VA_SWP  0x40C00000      /* swp, then codeA (root) / codeB (root2) */
 #define VA_KP   0x40C02000      /* kp, then codeA (root) / codeB (root2) */
+#define VA_KP2  0x40C04000      /* kp2, an invalid page, codeC   */
+#define VA_PTR  0x4000A000      /* a pointer PTE at level 0      */
+#define VA_4G   0x4000B000      /* a leaf past 4 GiB             */
 #define MEGA_OFF 0x40000000     /* VA 0xC000_0000 aliases PA 0x8000_0000 */
 
 #define UC_SPAGE 64             /* entry offsets in the U page (.balign 64 each; the blocks are short) */
 #define UC_WAIT  128
 #define UC_SRET  192
 #define UC_AMO   256
+#define UC_CNT   320
 
 #define VAL_A 0x11111111
 #define VAL_B 0x22222222
@@ -639,6 +645,127 @@ _start:
     EXPECT_NOTRAP
     EXPECT_REG s1, 2
 
+    #---- 25: the remembered fetch fault is for its own page only. A taken branch in a page's
+    #     last word is predicted not taken, so the invalid page after it is fetched on the
+    #     wrong path and its walk faults (no trap: that path never runs). The branch goes back
+    #     to a jump to a third page the ITLB doesn't have, which must run
+    TEST 25
+    CLEAR
+    PTE_SYM l2e, 4, kp2,   PTE_V|PTE_R|PTE_X|PTE_A
+    la      t0, l2e
+    sw      zero, 5*4(t0)           # VA_KP2 + 4 KiB: invalid
+    PTE_SYM l2e, 6, codeC, PTE_V|PTE_R|PTE_X|PTE_A
+    sfence.vma
+    li      s1, 0
+    li      s8, VA_KP2 + 0x2000
+    RUN 1, VA_KP2
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 3
+
+    #---- 26: mret leaves MPP = U (the lowest mode); sret clears MPRV
+    TEST 26
+    CLEAR
+    li      t0, MSTATUS_MPP
+    csrs    mstatus, t0
+    la      t0, 1f
+    csrw    mepc, t0
+    mret                            # M to M
+1:  csrr    t1, mstatus
+    li      t0, MSTATUS_MPP
+    and     t1, t1, t0
+    bnez    t1, fail
+    li      t0, MSTATUS_MPRV | MSTATUS_MPP  # MPP = M: M's own loads stay untranslated
+    csrs    mstatus, t0
+    li      t0, (1 << 8)            # SPP = S
+    csrs    mstatus, t0
+    la      t0, 2f
+    la      t1, resume
+    sw      t0, 0(t1)
+    la      t0, s_ecall
+    csrw    sepc, t0
+    sret                            # from M, to S
+2:  csrr    t1, mstatus
+    li      t0, MSTATUS_MPRV
+    and     t1, t1, t0
+    bnez    t1, fail
+
+    #---- 27: setting MPRV changes the very next load (the CSR write refetches): with MPP = S
+    #     it goes through the page tables (VA_WD: data_c, which holds 24 since subtest 21)
+    TEST 27
+    CLEAR
+    li      t2, VA_WD
+    li      t0, MSTATUS_MPP
+    csrc    mstatus, t0
+    li      t0, (1 << 11) | MSTATUS_MPRV
+    j       1f
+    .balign 16                      # one cache line: nothing comes between the two fetches
+1:  csrs    mstatus, t0
+    lw      s1, 0(t2)
+    li      t0, MSTATUS_MPRV
+    csrc    mstatus, t0
+    EXPECT_NOTRAP
+    EXPECT_REG s1, 24
+
+    #---- 28: an sc uses up the reservation: a second sc to the same word fails
+    TEST 28
+    la      t0, data_a + 0x180
+    lr.w    t1, (t0)
+    sc.w    t2, t1, (t0)
+    bnez    t2, fail
+    sc.w    t2, t1, (t0)
+    EXPECT_REG t2, 1
+
+    #---- 29: a pointer PTE at level 0 is a page fault; a leaf past 4 GiB an access fault
+    TEST 29
+    CLEAR
+    PTE_SYM l2, 10, l2c, PTE_V      # VA_PTR: a pointer at the last level, to a table whose
+                                    # entry 10 is a readable leaf (wcode page 10)
+    la      t0, l2
+    li      t1, (1 << 30) | RWXAD   # VA_4G: PPN[1] bit 10, physical address 0x1_0000_0000
+    sw      t1, 11*4(t0)
+    sfence.vma
+    RUN 1, s_ld_ptr
+    EXPECT_COUNT 1
+    EXPECT_CAUSE 13
+    EXPECT_TVAL VA_PTR
+    CLEAR
+    RUN 1, s_ld_4g
+    EXPECT_COUNT 1
+    EXPECT_CAUSE 5
+    EXPECT_TVAL VA_4G
+
+    #---- 30: S never runs code from a U page, even with SUM set
+    TEST 30
+    CLEAR
+    li      t0, MSTATUS_SUM
+    csrs    mstatus, t0
+    RUN 1, VA_UC
+    li      t0, MSTATUS_SUM
+    csrc    mstatus, t0
+    EXPECT_CAUSE 12
+    EXPECT_TVAL VA_UC
+
+    #---- 31: cycle/time/instret from U: illegal unless mcounteren and scounteren both allow
+    TEST 31
+    CLEAR
+    csrw    mcounteren, zero
+    csrw    scounteren, zero
+    RUN 0, (VA_UC + UC_CNT)
+    EXPECT_COUNT 3
+    EXPECT_CAUSE 2
+    CLEAR
+    li      t0, 7
+    csrw    mcounteren, t0
+    RUN 0, (VA_UC + UC_CNT)         # scounteren still 0
+    EXPECT_COUNT 3
+    CLEAR
+    li      t0, 7
+    csrw    scounteren, t0
+    RUN 0, (VA_UC + UC_CNT)
+    EXPECT_NOTRAP
+    csrw    mcounteren, zero
+    csrw    scounteren, zero
+
 pass:
     li      t0, 1
     la      t1, tohost
@@ -800,6 +927,16 @@ s_tsr:
     sret
     wfi
     ecall
+s_ecall:
+    ecall
+s_ld_ptr:
+    li      t0, VA_PTR
+    lw      s1, 0(t0)
+    ecall
+s_ld_4g:
+    li      t0, VA_4G
+    lw      s1, 0(t0)
+    ecall
 
 #---------------------------------------------------------------- U code page (no la: pc-relative)
     .balign 4096
@@ -826,6 +963,12 @@ ucode_sret:
     .balign 64
 ucode_amo:                          # subtest 23
     amoswap.w a1, a1, (a0)
+    ecall
+    .balign 64
+ucode_cnt:                          # subtest 31
+    rdcycle t1
+    rdtime  t1
+    rdinstret t1
     ecall
     .balign 4096
 
@@ -901,6 +1044,16 @@ kp:                                 # subtest 24
     jr      s8                      # the next page, under root2
     .org    kp + 4092
 3:  beq     zero, zero, 2b          # taken, predicted not: the next page is fetched first
+    .balign 4096
+kp2:                                # subtest 25
+    j       3f
+2:  jr      s8                      # a third page
+    .org    kp2 + 4092
+3:  beq     zero, zero, 2b          # taken, predicted not: the invalid next page is fetched
+    .balign 4096
+codeC:
+    li      s1, 3
+    ecall
     .balign 4096
 codeA:
     li      s1, 1

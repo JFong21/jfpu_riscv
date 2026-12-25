@@ -108,27 +108,30 @@ and which makes a context switch safe without the kernel doing anything.
   140 tests, then `tests/sys/mmu.S`. `SYS_ARGS=+rand` gives the memory model random latency
   and ready. Skipped: `rv32ui-ma_data` (needs hardware misaligned access), `rv32mi-breakpoint`
   (triggers belong to the debugger), `rv32mi-pmpaddr` (no PMP entries)
-- `tests/sys/mmu.S`: 24 subtests for what riscv-tests leaves out: megapages and a misaligned
+- `tests/sys/mmu.S`: 31 subtests for what riscv-tests leaves out: megapages and a misaligned
   one, SUM, MXR, MPRV, A=0 and D=0 faults (and the PTE untouched), invalid PTEs, U/S page
   rules for loads and fetches, a fetch from a PA outside cached memory, `sfence.vma` (a load,
   and the instruction right behind the fence fetched from a remapped page), a `satp`
   switch seen by the very next load, LR/SC (a trap kills the reservation), AMO faults, atomics
   to IO, a delegated page fault, delegated software and timer interrupts in S and U (and not in
-  M), the S/U privilege rules, and (20-24) `medeleg` ignored in M, the walker sharing the data
-  bus with MEM (an ITLB miss on every page boundary right behind loads and stores that take
-  data walks of their own, 13 code and 24 data pages), a `satp` write while the walker reads
-  under the old root (the walk started for the instruction behind it, and one started on a
-  mispredicted path before it), and an interrupt pending as an AMO starts
-- `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 14
-  hand-made RTL bugs and checks that `mmu.S` fails with fixed and with random memory timing:
-  no SUM, no MXR, no A check, no megapage alignment check, no DTLB flush, no ITLB flush, ITLB
-  lookups not masked during the late flush, reservation kept across traps, S interrupts in M,
-  `sfence.vma` legal under TVM, `medeleg` applied in M, the walker taking the bus while EX
-  sends MEM an access, a walk not thrown away when `satp` changes under it, an interrupt
-  stopping an AMO after its rd is written. Not in the list because no program can tell: the
-  DTLB's mask during the late flush (a load reaches EX at least 3 cycles after the fence
-  retires), and the walker's kill at the start of a walk while a flush retires (the kill in
-  the cycle after covers the same walks)
+  M), the S/U privilege rules; and, added by the AI review: `medeleg` ignored in M (20), the
+  walker sharing the data bus with MEM (21: an ITLB miss on every page boundary right behind
+  loads and stores that take data walks of their own, 13 code and 24 data pages), a `satp`
+  write while the walker reads under the old root (22: the walk for the instruction behind
+  it; 24: one started on a mispredicted path before it), an interrupt pending as an AMO starts
+  (23), the remembered fetch fault limited to its page (25), MPP = U after `mret` and MPRV
+  cleared by `sret` (26), MPRV seen by the very next load (27), `sc` after `sc` (28), a pointer
+  PTE at level 0 and a leaf past 4 GiB (29), no S fetch from a U page even with SUM (30), and
+  `cycle`/`time`/`instret` from U against `mcounteren`/`scounteren` (31)
+- `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 28
+  hand-made RTL bugs (the list is in the script, each with the subtest that catches it) and
+  checks that `mmu.S` fails with fixed and with random memory timing. The first 19 subtests
+  caught 10 of them (the original testing); the review's mutants that got past them are what
+  subtests 20-31 are for. Not in the list because no program can tell: the DTLB's mask during
+  the late flush (a load reaches EX at least 3 cycles after the fence retires), the walker's
+  kill at the start of a walk while a flush retires (the kill in the cycle after covers the
+  same walks), and forgetting the fetch fault on a trap (software must `sfence.vma` after
+  making a page valid anyway)
 - `tb/tb_sys.cpp +rvtrace` prints every retirement (`R pc instr pN`) and trap
 - the default core (`MMU=0`) still passes `make test`, the dv regressions and formal; the formal
   harness doesn't cover `MMU=1` (it runs the datapath without the MMU)

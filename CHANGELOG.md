@@ -13,7 +13,8 @@ means a minor bump while this is still 0.x.
   the data cache. The instruction cache is tagged with physical addresses (new `ptag_en`/`ptag`
   inputs). Translated loads/stores and all atomics take a multi-cycle path in EX. `MMU=1` needs
   both caches. `make sys-test`: riscv-tests `p` and `v` environments (140 pass) and
-  `tests/sys/mmu.S` (24 subtests; `tests/sys/mutate.py` checks 14 injected RTL bugs fail it). Formal `mutate.py` patterns follow the moved lines (and `no_ifid_flush`,
+  `tests/sys/mmu.S` (31 subtests; `tests/sys/mutate.py` checks that 28 injected RTL bugs
+  each fail it). Formal `mutate.py` patterns follow the moved lines (and `no_ifid_flush`,
   stale since the caches). Not checked in Vivado
 
 - neural-network instructions (docs/nn_extension.md): **new parameter `NN_EXT`** (default 1).
