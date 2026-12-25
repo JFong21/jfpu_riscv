@@ -163,11 +163,15 @@ the spread of a few runs.
 | `MMU=1 A_EXT=1`, now | ~9.4k | ~5.5k | 9.9-10.1 ns | 56 MHz |
 
 (LUT and FF counts include the timing wrapper's flops. nextpnr-xilinx reads 30-45% slow against
-Vivado and moves about 10% between seeds; it only says the MMU build no longer lags the default.) The MMU build's worst path is now the
+Vivado and moves about 10% between seeds; it only says the MMU build no longer lags the default.)
+
+The MMU build's worst path is now the
 same one the default core has: an operand forwarded into EX, the jump target adder, the
 misaligned-target trap, and the commit enables. Five changes got it there, none costing a
-cycle (riscv-tests and xv6 run cycle for cycle as before: xv6's shell prompt at cycle
-45,414,917 both times), and none changing the default core, which `formal/equiv.sh` proves
+cycle (`make sys-test`, riscv-tests and `tests/sys/mmu.S` with the MMU on, finish in the same
+number of cycles as before, and `tb_sys` checks the two new flops against the logic they replace
+every cycle; xv6 still reaches its shell prompt at about cycle 45.4 million, a figure that moves by
+a few hundred cycles from run to run with the host's terminal timing), and none changing the default core, which `formal/equiv.sh` proves
 logically identical to the one before them (also with caches and debug, and with `A_EXT=1` alone,
 where the new EX flops are in use):
 
