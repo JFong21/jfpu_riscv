@@ -836,7 +836,7 @@ module rv32i_isa_formal #(
             c_f_ires:   cover(rst_n && !stall && dut.id_ex_q.valid && dut.ex_mem_q.valid && dut.fwd_a == 2'b01
                               && fp_int_rd(mem_insn));
             c_f_flags:  cover(rst_n && sh_ff == 5'h1f);
-            if (TRAPS) c_irq_fpu: cover(rst_n && dut.irq_take && dut.fpu_busy);
+            if (TRAPS) c_irq_fpu: cover(rst_n && dut.irq_take && dut.idf_q.Fpu);
         end
         if (DEBUG) begin
             // a halt, then a retirement after the resume (the debug tasks aren't vacuous), and

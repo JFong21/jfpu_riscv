@@ -88,9 +88,10 @@ gets exactly one rounding. The header of `rtl/rv32i_fpu.sv` explains the 76-bit 
 - **Illegal**: while FS is Off every F instruction and every access to `fflags`/`frm`/`fcsr`
   is an illegal-instruction trap (so an OS can switch FP state lazily), and so is dynamic
   rounding with `frm` 5-7. Reserved static modes (101, 110) are illegal at decode.
-- **Interrupts**: an interrupt that comes due while an F instruction waits in EX kills it (no
-  write, no flags, FS unchanged) and the trap is taken on it: `mepc` points at it and it runs
-  again after `mret`. At most 18 cycles of interrupt latency are saved that way.
+- **Interrupts**: like every multi-cycle instruction, an F instruction in EX holds the
+  pipeline until the unit is done (an interrupt can wait up to 18 cycles for it). An interrupt
+  that came due meanwhile is then taken on that instruction and kills it (no write, no flags,
+  FS unchanged): `mepc` points at it and it runs again after `mret`.
 - **Debugger**: abstract commands reach f0-f31 at regno `0x1020`-`0x103f` (the debug spec's
   numbers; OpenOCD and GDB find them through `misa`), and `fflags`/`frm`/`fcsr` as CSRs,
   whatever FS is. `make debug-ftest` runs the GDB test with them.
