@@ -242,11 +242,14 @@ module rv32i_dual import rv32i_pkg::*; #(
     assign n_pop = (hold || red || !sl_v[0]) ? 2'd0 : pair_ok ? 2'd2 : 2'd1;
     // the new count, picked among precomputed ones (n_pop comes late, from pair_ok and hold)
     logic [QB:0] av_next, av_k0, av_k1, av_k2;
-    assign av_next = (hold || !sl_v[0]) ? avail : pair_ok ? avail - (QB+1)'(2) : avail - (QB+1)'(1);
+    logic [QB:0] av_m1, av_m2;
+    assign av_m1   = avail - (QB+1)'(1);
+    assign av_m2   = avail - (QB+1)'(2);
+    assign av_next = n_pop == 2'd0 ? avail : n_pop == 2'd1 ? av_m1 : av_m2;
     // next cycle's avail for each pop count, ready before pair_ok and hold pick one
     assign av_k0 = avail + arr_nx;
-    assign av_k1 = avail - (QB+1)'(1) + arr_nx;
-    assign av_k2 = avail - (QB+1)'(2) + arr_nx;
+    assign av_k1 = av_m1 + arr_nx;
+    assign av_k2 = av_m2 + arr_nx;
     logic [QB-1:0] qt, qt1;
     assign qt  = qh + qc[QB-1:0];
     assign qt1 = qt + 1'b1;
@@ -272,9 +275,10 @@ module rv32i_dual import rv32i_pkg::*; #(
             av_q <= n_pop == 2'd0 ? av_k0 : n_pop == 2'd1 ? av_k1 : av_k2;
             hs0 <= n_pop == 2'd0 ? hs0 : n_pop == 2'd1 ? {hs0[QN-2:0], hs0[QN-1]} : {hs0[QN-3:0], hs0[QN-1:QN-2]};
             hs1 <= n_pop == 2'd0 ? hs1 : n_pop == 2'd1 ? {hs1[QN-2:0], hs1[QN-1]} : {hs1[QN-3:0], hs1[QN-1:QN-2]};
-            s0_q  <= av_next != '0;
-            s1_q  <= av_next >= (QB+1)'(2);
-            s1_fa <= av_next == (QB+1)'(1);
+            // (each picked among the three pop counts' answers, so pair_ok only drives the pick)
+            s0_q  <= n_pop == 2'd0 ? avail != '0         : n_pop == 2'd1 ? av_m1 != '0         : av_m2 != '0;
+            s1_q  <= n_pop == 2'd0 ? avail >= (QB+1)'(2) : n_pop == 2'd1 ? av_m1 >= (QB+1)'(2) : av_m2 >= (QB+1)'(2);
+            s1_fa <= n_pop == 2'd0 ? avail == (QB+1)'(1) : n_pop == 2'd1 ? av_m1 == (QB+1)'(1) : av_m2 == (QB+1)'(1);
         end
     end
 
