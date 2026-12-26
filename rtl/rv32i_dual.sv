@@ -78,6 +78,16 @@ module rv32i_dual import rv32i_pkg::*; #(
 
     localparam logic [31:0] NOP = 32'h0000_0013;
 
+    // what this datapath can't do, refused at elaboration (rv32i_core checks its own options).
+    // The queue's pointers wrap by overflowing and its one-hot heads rotate by two, so QDEPTH
+    // must be a power of two, 4 or more
+    if (!IMEM_SYNC) begin : g_imem_bad
+        $fatal(1, "rv32i_dual: needs IMEM_SYNC = 1 (two words a cycle from a block RAM)");
+    end
+    if (QDEPTH < 4 || (QDEPTH & (QDEPTH - 1)) != 0) begin : g_qdepth_bad
+        $fatal(1, "rv32i_dual: QDEPTH must be a power of two, 4 or more");
+    end
+
     // ------------------------------------------------------------------ pipeline records
 
     typedef struct packed {

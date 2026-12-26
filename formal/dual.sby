@@ -7,6 +7,7 @@
 #   trap           precise traps, free instruction words and interrupt lines (TRAPS)
 #   regtrap        reg with traps and interrupts
 #   stall_*        bus waits (STALLS)
+#   imem_*         the word retired with a pc is the word at that pc (fetch queue, second port)
 #   cover/covertrap/coverstall  the dual-issue cases are reachable
 [tasks]
 alu_d0 bmc alu d0
@@ -27,6 +28,9 @@ stall_mem_d1 bmc mem stall d1
 stall_pc_d1 bmc pc stall d1
 stall_reg_d1 bmc reg abc stall d1
 stall_trap_d1 bmc trap abc stall d1
+imem_d0 bmc imem d0
+imem_d1 bmc imem d1
+imemtrap_d1 bmc imem d1
 cover cover d1
 covertrap ctrap d1
 coverstall ctrap stall d1
@@ -40,6 +44,7 @@ pc: depth 12
 reg: depth 16
 trap: depth 14
 stall: depth 12
+imem: depth 12
 cover: mode cover
 cover: depth 16
 ctrap: mode cover
@@ -68,6 +73,9 @@ stall_mem_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS 
 stall_pc_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G STALLS=1
 stall_reg_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G STALLS=1
 stall_trap_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G CHK_TRAP=1 -G TRAPS=1 -G STALLS=1
+imem_d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G CHK_IMEM=1
+imem_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G CHK_IMEM=1
+imemtrap_d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G CHK_IMEM=1 -G TRAPS=1
 cover: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1
 covertrap: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G TRAPS=1
 coverstall: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files_dual.f rv32i_dual_formal.sv --top rv32i_dual_formal -G DMEM_SYNC=1 -G TRAPS=1 -G STALLS=1

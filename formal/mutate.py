@@ -296,6 +296,61 @@ MUTANTS = {
     "f_cvtw_sticky": ("rv32i_fpu.sv", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, cs_q);", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, 1'b0);", "fpu_cvtw"),
     "f_fma_infzero": ("rv32i_fpu.sv", "sp_f[4] = any_snan || inf_zero;", "sp_f[4] = any_snan;", "fpu_spfma"),
     "f_rnd_sticky": ("rv32i_fpu.sv", "up_r  = rnd_up(rm_q, sr_q, md_q[54], g_r, k_r);", "up_r  = rnd_up(rm_q, sr_q, md_q[54], g_r, 1'b0);", "fpu_cvts"),
+    # dual issue (rv32i_dual, ISSUE = 2), against dual.sby's tasks (task names prefixed dual:)
+    # a pair with a RAW between its halves: lane 1 reads the old value
+    "dual_no_raw": ("rv32i_dual.sv",
+        "!(is_mem[1] && is_ct[0]) && !raw && !waw &&",
+        "!(is_mem[1] && is_ct[0]) && !waw &&", "dual:reg_d0"),
+    # a pair writing the same register: lane 0's write would have to lose
+    "dual_no_waw": ("rv32i_dual.sv",
+        "!(is_mem[1] && is_ct[0]) && !raw && !waw &&",
+        "!(is_mem[1] && is_ct[0]) && !raw &&", "dual:reg_d0"),
+    # a load/store behind a branch: its trap and the branch's redirect can meet (early1_e has no bred[0])
+    "dual_mem_behind_ct": ("rv32i_dual.sv",
+        "!(is_mem[1] && is_ct[0]) && !raw",
+        "!raw", "dual:trap_d0"),
+    # WB's lane 0 forwards ahead of MEM's lane 1 (older value wins)
+    "dual_fwd_order": ("rv32i_dual.sv",
+        "else if (hits(m_q[1], r)) return m_q[1].res;\n        else if (hits(w_q[0], r)) return wbf[0];",
+        "else if (hits(w_q[0], r)) return wbf[0];\n        else if (hits(m_q[1], r)) return m_q[1].res;", "dual:reg_d0"),
+    # lane 1 held in EX misses what WB writes meanwhile
+    "dual_no_refresh1": ("rv32i_dual.sv",
+        "x_q[1] <= refresh(x_q[1], w_q[0], wb_data[0], w_q[1], wb_data[1]);",
+        "x_q[1] <= x_q[1];", "dual:reg_d0"),
+    # lane 0's taken branch doesn't kill lane 1 (the wrong-path instruction retires). Not the pc
+    # tasks: a pair's lane-0 next pc is lane 1's pc by construction, only insn_next checks it
+    "dual_l0_red_no_kill": ("rv32i_dual.sv",
+        "!(br_mis[1] && bred[1]) && !bred[0];",
+        "!(br_mis[1] && bred[1]);", "dual:ctrl_d0"),
+    # lane 1 retires under an interrupt or replay that kills lane 0
+    "dual_irq_l1_retires": ("rv32i_dual.sv",
+        "assign alive1       = x_q[1].v && ex_go && l0_ok;",
+        "assign alive1       = x_q[1].v && ex_go && !early0;", "dual:trap_d0"),
+    # a misaligned lane-1 access retires instead of trapping
+    "dual_l1_exc_retires": ("rv32i_dual.sv",
+        "assign retire1 = alive1 && !early1 &&",
+        "assign retire1 = alive1 &&", "dual:trap_d0"),
+    # lane 1's trap saves lane 0's pc in mepc
+    "dual_l1_mepc": ("rv32i_dual.sv",
+        ".trap_pc     (t1 && !irq_take ? x_q[1].pc : x_q[0].pc),",
+        ".trap_pc     (x_q[0].pc),", "dual:trap_d0"),
+    # a trapping lane-1 store still writes memory
+    "dual_l1_store_killed": ("rv32i_dual.sv",
+        "mm_we  <= ml_q ? x_q[1].MemWrite && retire1",
+        "mm_we  <= ml_q ? x_q[1].MemWrite && alive1", "dual:trap_d0"),
+    # fetch queue: after a cycle that issued one, slot 1 comes from the arriving pair instead of
+    # the queue's second entry (a wrong instruction pairs, and the one it skipped comes after it)
+    "dual_s1_select": ("rv32i_dual.sv",
+        "n_pop == 2'd1 ? av_m1 >= (QB+1)'(2) : av_m2 >= (QB+1)'(2);",
+        "n_pop == 2'd1 ? av_m1 >= (QB+1)'(3) : av_m2 >= (QB+1)'(2);", "dual:pc_d0"),
+    # the second fetch port reads pc + 8: words no longer match their pcs (only imem sees it)
+    "dual_imem2_addr": ("rv32i_dual.sv",
+        "assign imem_addr2 = pc4;",
+        "assign imem_addr2 = pc8;", "dual:imem_d0"),
+    # the second word of a pair takes the first port's word
+    "dual_fb_word": ("rv32i_dual.sv",
+        "instr: imem_rdata2, bp_hit: fb_hit",
+        "instr: imem_rdata,  bp_hit: fb_hit", "dual:imem_d0"),
 }
 
 
@@ -306,15 +361,15 @@ def run(name):
     os.mkdir(os.path.join(tmp, "formal"))
     for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
               "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv", "lock.sby",
-              "rv32i_lock_formal.sv"):
+              "rv32i_lock_formal.sv", "dual.sby", "files_dual.f", "rv32i_dual_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    sby = ("mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
+    sby = ("dual.sby" if task.startswith("dual:") else "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
            "fpu.sby" if task.startswith("fpu_") else "lock.sby" if task.startswith("lock_") else "isa.sby")
-    r = subprocess.run(["sby", "-f", sby, task], cwd=os.path.join(tmp, "formal"),
+    r = subprocess.run(["sby", "-f", sby, task.removeprefix("dual:")], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
     if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby

@@ -137,5 +137,18 @@ What made the dual core's paths long, and what fixed them (17.2 ns -> 12.8 ns), 
   1 retires, so pairing order is checked by the spec's next pc), bus ownership, liveness, and
   precise traps with free instruction words and interrupt lines (which lane trapped, mepc,
   mcause, mtval, the vector; no interrupt missed in either lane), the fetch queue's bookkeeping
-  and the registered slave decode.
+  and the registered slave decode. The pair's pc order is checked by `insn_next` (the alu, ctrl
+  and mem tasks), not by the pc tasks: there a lane-0 instruction's next pc is lane 1's pc by
+  construction.
+- The `imem_*` tasks tie the instruction words to their addresses: every other task lets each
+  fetch return any word, so they can't see a word paired with the wrong pc (the second port
+  reading the wrong address, the queue mixing up entries). One watched address holds one word,
+  and whatever retires or traps at that pc must be that word.
+- `formal/mutate.py 2 dual_...` (13 `dual_` mutants: pairing rules, forwarding order, the hold
+  refresh, lane-0 redirects and interrupts killing lane 1, lane 1's traps, mepc and stores, the
+  queue's slot select, the second fetch port) checks the tasks above can fail.
+- Unsupported options stop at elaboration too (a generate-time `$fatal` in `rv32i_core` and
+  `rv32i_dual`, so a synthesis run stops, not only a simulation): `IMEM_SYNC = 0`, `DEBUG`, the
+  caches, `MMU`, `A_EXT`, `F_EXT`, `HARTS > 1`, `ISSUE` other than 1 or 2, and a `QDEPTH` that
+  isn't a power of two of at least 4.
 - `+define+RV_TRACE` prints one line per retired instruction for both lanes, in order.
