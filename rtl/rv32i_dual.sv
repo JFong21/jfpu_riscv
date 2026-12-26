@@ -214,14 +214,21 @@ module rv32i_dual import rv32i_pkg::*; #(
     // ID's two slots: the queue's head, then the arriving pair
     fe_t  sl [2];
     logic sl_v [2];
-    logic [QB-1:0] qh1;
-    assign qh1 = qh + 1'b1;
     // (the selects are flops of their own, set with qc, so the instruction words reach decode
     // through the fewest levels)
     logic s0_q, s1_q, s1_fa;        // slot 0 from the queue; slot 1 from the queue / from fa
+    // the head and the entry after it, one-hot (hs0, hs1): an AND-OR read straight from flops
+    logic [QN-1:0] hs0, hs1;
+    fe_t  qr0, qr1;
     always_comb begin
-        sl[0]   = s0_q ? q[qh] : fa;
-        sl[1]   = s1_q ? q[qh1] : s1_fa ? fa : fb;
+        qr0 = '0;
+        qr1 = '0;
+        for (int i = 0; i < QN; i++) begin
+            qr0 = qr0 | (q[i] & {$bits(fe_t){hs0[i]}});
+            qr1 = qr1 | (q[i] & {$bits(fe_t){hs1[i]}});
+        end
+        sl[0]   = s0_q ? qr0 : fa;
+        sl[1]   = s1_q ? qr1 : s1_fa ? fa : fb;
         sl_v[0] = avail >= (QB+1)'(1);
         sl_v[1] = avail >= (QB+1)'(2);
     end
@@ -243,6 +250,8 @@ module rv32i_dual import rv32i_pkg::*; #(
         if (!rst_n) begin
             qh <= '0;
             qc <= '0;
+            hs0 <= QN'(1);
+            hs1 <= QN'(2);
             {s0_q, s1_q, s1_fa} <= 3'b000;
         end else if (red) begin
             qc <= '0;
@@ -250,6 +259,8 @@ module rv32i_dual import rv32i_pkg::*; #(
         end else begin
             qh <= qh + n_pop;
             qc <= av_next;
+            hs0 <= n_pop == 2'd0 ? hs0 : n_pop == 2'd1 ? {hs0[QN-2:0], hs0[QN-1]} : {hs0[QN-3:0], hs0[QN-1:QN-2]};
+            hs1 <= n_pop == 2'd0 ? hs1 : n_pop == 2'd1 ? {hs1[QN-2:0], hs1[QN-1]} : {hs1[QN-3:0], hs1[QN-1:QN-2]};
             s0_q  <= av_next != '0;
             s1_q  <= av_next >= (QB+1)'(2);
             s1_fa <= av_next == (QB+1)'(1);
