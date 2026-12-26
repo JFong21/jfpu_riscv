@@ -67,7 +67,7 @@ module rv32i_dual_formal #(
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .imem_addr2(imem_addr2), .imem_rdata2(imem_rdata2),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
-        .dmem_rdata(dmem_rdata), .funct3(funct3), .mem_stall(stall),
+        .dmem_rdata(dmem_rdata), .dmem_dec(), .funct3(funct3), .mem_stall(stall),
         .irq_soft(mip[0]), .irq_timer(mip[1]), .irq_ext(mip[2]), .mtime(64'd0)
     );
 
@@ -356,6 +356,11 @@ module rv32i_dual_formal #(
     // ---- mem: nothing from a bubble or a killed instruction reaches the bus --------------------
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && (dmem_we || dmem_re))
         mem_valid: assert(mem_ml ? dut.m_q[1].v : dut.m_q[0].v);
+
+    // the slave decode rv32i_dual hands the bus with its address (dmem_dec, made in EX from the
+    // same value) matches the address (rv32i_core's default IO and timer windows)
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && (dmem_we || dmem_re))
+        mem_dec: assert(dut.dmem_dec == {dmem_addr[31:16] == 16'h1F00, dmem_addr[31:28] == 4'h1, 1'b0});
 
     // ---- reg: one watched register, lane 0's write before lane 1's ----------------------------
     logic [4:0]  wr;

@@ -46,7 +46,11 @@ module rv32i_dual import rv32i_pkg::*; #(
     parameter bit M_EXT = 1'b1,
     parameter bit NN_EXT = 1'b1,
     parameter int BTB_ENTRIES = 32,
-    parameter int HART_ID = 0
+    parameter int HART_ID = 0,
+    parameter logic [31:0] IO_BASE    = 32'h1000_0000,
+    parameter logic [31:0] IO_MASK    = 32'hF000_0000,
+    parameter bit          TIMER_EN   = 1'b1,
+    parameter logic [31:0] TIMER_BASE = 32'h1F00_0000
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -61,6 +65,7 @@ module rv32i_dual import rv32i_pkg::*; #(
     output logic         dmem_re,
     output logic         dmem_we,
     input  logic [31:0]  dmem_rdata,        // the WB-stage load's data
+    output logic [2:0]   dmem_dec,          // dmem_addr's slave {timer, IO, 0}, from a flop
     output logic [2:0]   funct3,
     input  logic         mem_stall,
 
@@ -102,7 +107,8 @@ module rv32i_dual import rv32i_pkg::*; #(
     // EX/MEM's memory access (the load/store lane's)
     logic        mm_re, mm_we;
     logic [31:0] mm_addr, mm_wdata;
-    logic [2:0]  mm_f3;
+    logic [2:0]  mm_f3, mm_dec;
+    logic [31:0] mm_a;              // the load/store lane's address, in EX
 
     // ------------------------------------------------------------------ control signals
     logic        hold, load_use, ex_busy, mdu_busy, nnu_busy, redirect_any;
@@ -725,15 +731,18 @@ module rv32i_dual import rv32i_pkg::*; #(
             mm_we  <= ml_q ? x_q[1].MemWrite && retire1 : x_q[0].MemWrite && retire0;
         end
     end
+    assign mm_a = ml_q ? alu_y[1] : alu_y[0];
     always_ff @(posedge clk) begin
         if (!mem_stall) begin
-            mm_addr  <= ml_q ? alu_y[1]       : alu_y[0];
+            mm_addr  <= mm_a;
             mm_wdata <= ml_q ? op_b[1]        : op_b[0];
             mm_f3    <= ml_q ? x_q[1].funct3  : x_q[0].funct3;
+            mm_dec   <= {TIMER_EN && mm_a[31:16] == TIMER_BASE[31:16], (mm_a & IO_MASK) == IO_BASE, 1'b0};
         end
     end
 
     assign dmem_addr  = mm_addr;
+    assign dmem_dec   = mm_dec;
     assign dmem_wdata = mm_wdata;
     assign dmem_re    = mm_re;
     assign dmem_we    = mm_we;

@@ -186,6 +186,7 @@ module rv32i_core import rv32i_pkg::*; #(
     logic           dbus_alt;          // the data bus is the debugger's or the walker's this cycle
     logic           go, in_wb, sel_w, own_w;   // see "the data bus's other users"
     logic  [2:0]    alt_dec;
+    logic  [2:0]    dual_dec;          // ISSUE = 2: the MEM access's slave, from rv32i_dual
     // the slave an address goes to, as rv32i_dbus decodes it: {timer, IO window, cached}
     function automatic logic [2:0] slave_of(input logic [31:0] a);
         return {TIMER_EN && a[31:16] == TIMER_BASE[31:16], (a & IO_MASK) == IO_BASE,
@@ -397,8 +398,10 @@ module rv32i_core import rv32i_pkg::*; #(
             assign own_w      = 1'b0;
             assign d_mem_ack  = 1'b0;
             assign w_ack      = 1'b0;
-            assign dbus_alt   = 1'b0;
-            assign alt_dec    = 3'b000;
+            // the dual-issue datapath decodes its MEM access's slave in EX, into a flop next to the
+            // address (dual_dec), so the bus stall comes from flops (guide 48)
+            assign dbus_alt   = ISSUE == 2;
+            assign alt_dec    = ISSUE == 2 ? dual_dec : 3'b000;
             assign dmem_addr  = dp_addr;
             assign dmem_wdata = dp_wdata;
             assign dmem_re    = dp_re;
@@ -460,7 +463,8 @@ module rv32i_core import rv32i_pkg::*; #(
             // two instructions a cycle (docs/dual_issue.md). None of the options it lacks is
             // built (checked above), so their datapath outputs are constants
             rv32i_dual #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
-                         .BTB_ENTRIES(BTB_ENTRIES), .HART_ID(HART_ID)) dp (
+                         .BTB_ENTRIES(BTB_ENTRIES), .HART_ID(HART_ID), .IO_BASE(IO_BASE),
+                         .IO_MASK(IO_MASK), .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE)) dp (
                 .clk        (clk),
                 .rst_n      (rst_n),
                 .imem_addr  (imem_addr),
@@ -472,6 +476,7 @@ module rv32i_core import rv32i_pkg::*; #(
                 .dmem_re    (dp_re),
                 .dmem_we    (dp_we),
                 .dmem_rdata (dmem_rdata),
+                .dmem_dec   (dual_dec),
                 .funct3     (dp_funct3),
                 .mem_stall  (mem_stall),
                 .irq_soft   (irq_soft),
@@ -497,6 +502,7 @@ module rv32i_core import rv32i_pkg::*; #(
             assign dp_lk_st     = 1'b0;
         end else begin : g_single
             assign imem_addr2 = '0;
+            assign dual_dec   = '0;
         rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
                          .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
                          .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED), .MMU(MMU), .A_EXT(A_EXT),
