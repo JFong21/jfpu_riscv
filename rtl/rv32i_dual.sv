@@ -25,7 +25,7 @@
 //
 // Fetch: the instruction memory has two read ports (rv32i_instr_mem RD2). IF reads pc and
 // pc + 4, and the branch predictor looks both up (rv32i_btb PORTS = 2). The words go into a
-// 4-entry fetch queue, and ID takes its slots from the queue's head (or straight from the block
+// QDEPTH-entry fetch queue, and ID takes its slots from the queue's head (or straight from the block
 // RAM when the queue is short). So the fetch address depends only on flops and on EX's
 // redirect, never on how many instructions ID issues: that decision comes late in the cycle,
 // from decoding two raw instruction words, and steering fetch with it was the dual core's
@@ -47,6 +47,7 @@ module rv32i_dual import rv32i_pkg::*; #(
     parameter bit NN_EXT = 1'b1,
     parameter int BTB_ENTRIES = 32,
     parameter int HART_ID = 0,
+    parameter int QDEPTH = 8,        // fetch queue entries (a power of two, 4 or more; 8: guide 48)
     parameter logic [31:0] IO_BASE    = 32'h1000_0000,
     parameter logic [31:0] IO_MASK    = 32'hF000_0000,
     parameter bit          TIMER_EN   = 1'b1,
@@ -156,7 +157,8 @@ module rv32i_dual import rv32i_pkg::*; #(
     // and a taken branch can pair with the instruction at its target.
     // ID takes its two slots from the head of the queue, or straight from the arriving pair
     // when the queue has fewer than two (so a redirect still costs two cycles, as before).
-    localparam int QN = 4;
+    localparam int QN = QDEPTH;
+    localparam int QB = $clog2(QN);
     typedef struct packed {
         logic [31:0] pc, instr;
         logic        bp_hit, bp_taken;
@@ -164,22 +166,22 @@ module rv32i_dual import rv32i_pkg::*; #(
         logic [18:0] bp_off;
     } fe_t;
     fe_t         q [QN];
-    logic [1:0]  qh;                // head
-    logic [2:0]  qc;                // entries held
+    logic [QB-1:0] qh;              // head
+    logic [QB:0] qc;                // entries held
     logic        f_v;               // a fetch from last cycle arrives now
     fe_t         fa, fb;            // the arriving pair (fb only when fa wasn't predicted taken)
     logic [31:0] f_pc;
     logic        fa_hit, fa_taken, fb_hit, fb_taken;
     logic [1:0]  fa_ctr, fb_ctr;
     logic [18:0] fa_off, fb_off;
-    logic [2:0]  arr_n, avail;
+    logic [QB:0] arr_n, avail;
     logic        fetch_en, red;
     logic [1:0]  n_pop;
 
     assign red      = redirect_any && !hold;              // a held EX redirects nothing
-    assign arr_n    = !f_v ? 3'd0 : fa_taken ? 3'd1 : 3'd2;
+    assign arr_n    = !f_v ? '0 : fa_taken ? (QB+1)'(1) : (QB+1)'(2);
     assign avail    = qc + arr_n;
-    assign fetch_en = qc + arr_n <= 3'(QN - 2);
+    assign fetch_en = qc + arr_n <= (QB+1)'(QN - 2);
 
     logic [31:0] pc_next;
     always_comb begin
@@ -212,45 +214,45 @@ module rv32i_dual import rv32i_pkg::*; #(
     // ID's two slots: the queue's head, then the arriving pair
     fe_t  sl [2];
     logic sl_v [2];
-    logic [1:0] qh1;
-    assign qh1 = qh + 2'd1;
+    logic [QB-1:0] qh1;
+    assign qh1 = qh + 1'b1;
     // (the selects are flops of their own, set with qc, so the instruction words reach decode
     // through the fewest levels)
     logic s0_q, s1_q, s1_fa;        // slot 0 from the queue; slot 1 from the queue / from fa
     always_comb begin
         sl[0]   = s0_q ? q[qh] : fa;
         sl[1]   = s1_q ? q[qh1] : s1_fa ? fa : fb;
-        sl_v[0] = avail >= 3'd1;
-        sl_v[1] = avail >= 3'd2;
+        sl_v[0] = avail >= (QB+1)'(1);
+        sl_v[1] = avail >= (QB+1)'(2);
     end
 
     // the queue: the arriving pair is written at the tail (fetch made sure it fits), and ID's
     // slots leave from the head. A redirect empties it
     assign n_pop = (hold || red || !sl_v[0]) ? 2'd0 : pair_ok ? 2'd2 : 2'd1;
     // the new count, picked among precomputed ones (n_pop comes late, from pair_ok and hold)
-    logic [2:0] av_next;
-    assign av_next = (hold || !sl_v[0]) ? avail : pair_ok ? avail - 3'd2 : avail - 3'd1;
-    logic [1:0] qt, qt1;
-    assign qt  = qh + qc[1:0];
-    assign qt1 = qt + 2'd1;
+    logic [QB:0] av_next;
+    assign av_next = (hold || !sl_v[0]) ? avail : pair_ok ? avail - (QB+1)'(2) : avail - (QB+1)'(1);
+    logic [QB-1:0] qt, qt1;
+    assign qt  = qh + qc[QB-1:0];
+    assign qt1 = qt + 1'b1;
     always_ff @(posedge clk) begin
-        if (arr_n != 3'd0) q[qt]  <= fa;
-        if (arr_n == 3'd2) q[qt1] <= fb;
+        if (arr_n != '0)            q[qt]  <= fa;
+        if (arr_n == (QB+1)'(2))    q[qt1] <= fb;
     end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            qh <= 2'd0;
-            qc <= 3'd0;
+            qh <= '0;
+            qc <= '0;
             {s0_q, s1_q, s1_fa} <= 3'b000;
         end else if (red) begin
-            qc <= 3'd0;
+            qc <= '0;
             {s0_q, s1_q, s1_fa} <= 3'b000;
         end else begin
             qh <= qh + n_pop;
             qc <= av_next;
-            s0_q  <= av_next != 3'd0;
-            s1_q  <= av_next >= 3'd2;
-            s1_fa <= av_next == 3'd1;
+            s0_q  <= av_next != '0;
+            s1_q  <= av_next >= (QB+1)'(2);
+            s1_fa <= av_next == (QB+1)'(1);
         end
     end
 
