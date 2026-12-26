@@ -19,6 +19,12 @@
 // it takes effect on the same edge as the write itself. Otherwise an instruction right behind
 // that write that turns interrupts on (csrsi mstatus, 8) would let the next one see the stale
 // pending bit and take a spurious interrupt.
+//
+// That compare is done once per kind of write, in parallel, and the address decode only picks
+// one of five results at the end: each compare sees at most the write data merged into one
+// half, never the decode. One 64-bit compare after the decode and the next-value mux was the
+// SoC's worst estimated path (the bus address -> decode -> mux -> carry chain, 10.2 ns est,
+// SoC guide 52). The result is the same bit on every edge (the writes are exclusive).
 
 module rv32i_timer #(
     parameter int DIV = 1               // mtime ticks every DIV clocks: CLK_HZ/1e6 gives microseconds
@@ -78,6 +84,23 @@ module rv32i_timer #(
         if (w_cmp_hi)  mtimecmp_n[63:32] = merge(mtimecmp[63:32], wdata, be);
     end
 
+    // irq_timer_n = mtime_n >= mtimecmp_n, without the decode in front of the compare
+    logic [63:0] mtime_t;               // mtime_n when no write to mtime
+    logic        ge_none, ge_tlo, ge_thi, ge_clo, ge_chi, irq_timer_n;
+    assign mtime_t = tick ? mtime + 64'd1 : mtime;
+    assign ge_none = mtime_t >= mtimecmp;
+    assign ge_tlo  = {mtime[63:32], merge(mtime[31:0], wdata, be)} >= mtimecmp;
+    assign ge_thi  = {merge(mtime[63:32], wdata, be), mtime[31:0]} >= mtimecmp;
+    assign ge_clo  = mtime_t >= {mtimecmp[63:32], merge(mtimecmp[31:0], wdata, be)};
+    assign ge_chi  = mtime_t >= {merge(mtimecmp[63:32], wdata, be), mtimecmp[31:0]};
+    always_comb begin
+        irq_timer_n = ge_none;
+        if (w_time_lo) irq_timer_n = ge_tlo;
+        if (w_time_hi) irq_timer_n = ge_thi;
+        if (w_cmp_lo)  irq_timer_n = ge_clo;
+        if (w_cmp_hi)  irq_timer_n = ge_chi;
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             mtime     <= '0;
@@ -88,7 +111,7 @@ module rv32i_timer #(
         end else begin
             mtime     <= mtime_n;
             mtimecmp  <= mtimecmp_n;
-            irq_timer <= mtime_n >= mtimecmp_n;
+            irq_timer <= irq_timer_n;
             if (w_msip && be[0]) irq_soft <= wdata[0];
             if (sel && !we) begin
                 case (addr[15:2])
