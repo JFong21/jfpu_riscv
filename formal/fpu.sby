@@ -1,0 +1,53 @@
+# The F extension unit on its own (rv32i_fpu_formal.sv, docs/f_extension.md): every result and
+# flag the spec pins down exactly, for every operand, every rounding mode and any pattern of
+# hold and flush. The rounding of general add/multiply/fma/divide/sqrt results is checked
+# against SoftFloat in simulation instead (tb_rv32i_fpu).
+#   fpu_exact     sign injection, fmin/fmax, feq/flt/fle, fclass, fmv: result and flags
+#   fpu_cvtw      fcvt.w.s / fcvt.wu.s: integer, saturation, NV, NX in all five modes
+#   fpu_cvts      fcvt.s.w / fcvt.s.wu: rounding and NX in all five modes
+#   fpu_spfma     fadd/fsub/fmul/fma family: NaN, infinity, zero, x - x cases and their flags
+#   fpu_spdiv     fdiv/fsqrt: the same (latency 18 needs depth 22)
+#   fpu_cover     each kind of result and a flush mid-operation are reachable
+[tasks]
+fpu_exact
+fpu_cvtw
+fpu_cvts
+fpu_spfma
+fpu_spdiv
+fpu_cover
+
+[options]
+fpu_exact: mode bmc
+fpu_exact: depth 8
+fpu_cvtw: mode bmc
+fpu_cvtw: depth 9
+fpu_cvts: mode bmc
+fpu_cvts: depth 10
+fpu_spfma: mode bmc
+fpu_spfma: depth 12
+fpu_spdiv: mode bmc
+fpu_spdiv: depth 23
+fpu_cover: mode cover
+fpu_cover: depth 12
+
+[engines]
+fpu_exact: smtbmc yices
+fpu_cvtw: smtbmc yices
+fpu_cvts: smtbmc yices
+fpu_spfma: smtbmc yices
+fpu_spdiv: smtbmc yices
+fpu_cover: smtbmc yices
+
+[script]
+fpu_exact: read_slang -j 1 -D FORMAL -G OPS=1 -G CHK_CVTW=0 -G CHK_CVTS=0 -G CHK_SPECIAL=0 rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+fpu_cvtw: read_slang -j 1 -D FORMAL -G OPS=2 -G CHK_EXACT=0 -G CHK_CVTS=0 -G CHK_SPECIAL=0 rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+fpu_cvts: read_slang -j 1 -D FORMAL -G OPS=3 -G CHK_EXACT=0 -G CHK_CVTW=0 -G CHK_SPECIAL=0 rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+fpu_spfma: read_slang -j 1 -D FORMAL -G OPS=4 -G CHK_EXACT=0 -G CHK_CVTW=0 -G CHK_CVTS=0 rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+fpu_spdiv: read_slang -j 1 -D FORMAL -G OPS=5 -G CHK_EXACT=0 -G CHK_CVTW=0 -G CHK_CVTS=0 rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+fpu_cover: read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_fpu.sv rv32i_fpu_formal.sv --top rv32i_fpu_formal
+prep -top rv32i_fpu_formal
+
+[files]
+rv32i_fpu_formal.sv
+../rtl/rv32i_pkg.sv
+../rtl/rv32i_fpu.sv

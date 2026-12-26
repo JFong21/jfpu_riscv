@@ -3,3 +3,5 @@ results.txt
 isa/
 mmu_*/
 mmu/
+fpu_*/
+fpu/

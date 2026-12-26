@@ -40,6 +40,15 @@
 // spec's order: external, software, timer.
 // With MMU = 0 none of it is built: priv is M for good, and everything reads as before.
 //
+// F_EXT adds the F extension's state (docs/f_extension.md):
+//   fflags (0x001), frm (0x002), fcsr (0x003 = frm << 5 | fflags). An F instruction that
+//             retires ORs its flags into fflags (fp_flags)
+//   mstatus   FS (14:13): Off at reset; Initial, Clean or Dirty as written. Any F instruction
+//             that retires and may change F state (fp_dirty), and any write to fflags/frm/fcsr,
+//             makes it Dirty. SD (31) reads 1 while FS is Dirty. sstatus shows FS and SD too.
+//             While FS is Off every F instruction is illegal (rv32i_datapath, from fs_off)
+//   misa      F (bit 5)
+//
 // DEBUG adds what the debugger needs (docs/debug.md), reached only through the dbg_csr_* port
 // (the debug module's abstract commands, while the core is halted):
 //   dcsr      ebreakm (15), cause (8:6), step (2); prv reads 3, xdebugver 4. stepie, stopcount
@@ -56,6 +65,7 @@ module rv32i_csr import rv32i_pkg::*; #(
     parameter bit DEBUG = 1'b0,
     parameter bit MMU = 1'b0,
     parameter bit A_EXT = 1'b0,
+    parameter bit F_EXT = 1'b0,
     parameter int HART_ID = 0       // mhartid (rv32i_core HARTS > 1)
 )(
     input  logic        clk,
@@ -104,6 +114,12 @@ module rv32i_csr import rv32i_pkg::*; #(
     output logic [2:0]  cnt_en,        // cycle, time, instret readable at this level
     input  logic        dbg_resume,    // the debugger resumes: priv goes back to dcsr.prv
 
+    // F_EXT: what an F instruction retiring this cycle does to the F state, and that state
+    input  logic [4:0]  fp_flags,      // OR into fflags (already gated by its retire)
+    input  logic        fp_dirty,      // FS becomes Dirty
+    output logic        fs_off,        // mstatus.FS is Off (flop)
+    output logic [2:0]  frm,           // the dynamic rounding mode (flop)
+
     // debug (DEBUG). dbg_enter: the instruction in EX (trap_pc) is halted instead of run
     input  logic        dbg_mode,      // halted, or on the way there: trap_vector is dpc
     input  logic        dbg_enter,
@@ -127,7 +143,8 @@ module rv32i_csr import rv32i_pkg::*; #(
     localparam logic [31:0] MISA = 32'h4000_0100 | (M_EXT ? 32'h0000_1000 : 32'h0) |
                                    (NN_EXT ? 32'h0080_0000 : 32'h0) |
                                    (MMU ? 32'h0014_0000 : 32'h0) |       // S, U
-                                   (A_EXT ? 32'h0000_0001 : 32'h0);
+                                   (A_EXT ? 32'h0000_0001 : 32'h0) |
+                                   (F_EXT ? 32'h0000_0020 : 32'h0);
     localparam logic [15:0] MEDELEG_W = 16'hB3FF;     // the exceptions S-mode may be handed
     localparam logic [11:0] MIDELEG_W = 12'h222;      // SSI, STI, SEI
 
@@ -155,10 +172,19 @@ module rv32i_csr import rv32i_pkg::*; #(
     logic [2:0]  mcen, scen;
     logic [1:0]  dbg_prv;           // dcsr.prv (DEBUG): the level the core halted in
 
+    // F state (F_EXT; tied off without it)
+    logic [1:0]  fs_r;
+    logic [2:0]  frm_r;
+    logic [4:0]  fflags_r;
+    logic        sd;
+    assign sd = fs_r == 2'b11;
+
     logic [31:0] mstatus_r, mie_r, mip_r, sstatus_r;
-    assign mstatus_r = {9'd0, st_tsr, st_tw, st_tvm, st_mxr, st_sum, st_mprv, 4'd0, mpp_r, 2'd0,
-                        st_spp, mstatus_mpie, 1'b0, st_spie, 1'b0, mstatus_mie, 1'b0, st_sie, 1'b0};
-    assign sstatus_r = {12'd0, st_mxr, st_sum, 9'd0, st_spp, 2'd0, st_spie, 3'd0, st_sie, 1'b0};
+    assign mstatus_r = {sd, 8'd0, st_tsr, st_tw, st_tvm, st_mxr, st_sum, st_mprv, 2'd0, fs_r, mpp_r,
+                        2'd0, st_spp, mstatus_mpie, 1'b0, st_spie, 1'b0, mstatus_mie, 1'b0, st_sie,
+                        1'b0};
+    assign sstatus_r = {sd, 11'd0, st_mxr, st_sum, 3'd0, fs_r, 4'd0, st_spp, 2'd0, st_spie, 3'd0,
+                        st_sie, 1'b0};
     assign mie_r     = {20'd0, mie_meie, 1'b0, mie_seie, 1'b0, mie_mtie, 1'b0, mie_stie, 1'b0,
                         mie_msie, 1'b0, mie_ssie, 1'b0};
     assign mip_r     = {20'd0, irq_ext,  1'b0, seip_r, 1'b0, irq_timer, 1'b0, stip_r, 1'b0,
@@ -256,6 +282,9 @@ module rv32i_csr import rv32i_pkg::*; #(
             CSR_TIME:      csr_rdata = mtime[31:0];
             CSR_TIMEH:     csr_rdata = mtime[63:32];
             CSR_MHARTID:   csr_rdata = 32'(HART_ID);
+            CSR_FFLAGS:    csr_rdata = {27'd0, fflags_r};
+            CSR_FRM:       csr_rdata = {29'd0, frm_r};
+            CSR_FCSR:      csr_rdata = {24'd0, frm_r, fflags_r};
             default:       csr_rdata = MMU ? mmu_rdata(csr_addr) : 32'd0;  // the read-zero ones
         endcase
     end
@@ -530,6 +559,45 @@ module rv32i_csr import rv32i_pkg::*; #(
         end
     endgenerate
 
+    // ---------------------------------------------------------------- F state
+    generate
+        if (F_EXT) begin : g_fstate
+            logic w_fflags, w_frm, w_fcsr;
+            assign w_fflags = wr_a && wa == CSR_FFLAGS;
+            assign w_frm    = wr_a && wa == CSR_FRM;
+            assign w_fcsr   = wr_a && wa == CSR_FCSR;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+`ifdef RV32I_FORMAL_FS_INIT
+                    fs_r     <= 2'b01;      // formal only: F usable without a CSR write first
+`else
+                    fs_r     <= 2'b00;
+`endif
+                    frm_r    <= 3'd0;
+                    fflags_r <= 5'd0;
+                end else begin
+                    // an F instruction and a CSR instruction never retire together
+                    fflags_r <= fflags_r | fp_flags;
+                    if (fp_dirty) fs_r <= 2'b11;
+                    if (w_fflags) fflags_r <= wd[4:0];
+                    if (w_frm)    frm_r    <= wd[2:0];
+                    if (w_fcsr) begin
+                        fflags_r <= wd[4:0];
+                        frm_r    <= wd[7:5];
+                    end
+                    if (w_fflags || w_frm || w_fcsr) fs_r <= 2'b11;
+                    if (w_mstatus || (MMU && w_sstatus)) fs_r <= wd[14:13];
+                end
+            end
+        end else begin : g_no_fstate
+            assign fs_r     = 2'b00;
+            assign frm_r    = 3'd0;
+            assign fflags_r = 5'd0;
+        end
+    endgenerate
+    assign fs_off = fs_r == 2'b00;
+    assign frm    = frm_r;
+
     // ---------------------------------------------------------------- debug
     generate
         if (DEBUG) begin : g_dbg
@@ -561,6 +629,9 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_TIME:      dbg_csr_rdata = mtime[31:0];
                     CSR_TIMEH:     dbg_csr_rdata = mtime[63:32];
                     CSR_MHARTID:   dbg_csr_rdata = 32'(HART_ID);
+                    CSR_FFLAGS:    begin dbg_csr_rdata = {27'd0, fflags_r};       dbg_csr_err = !F_EXT; end
+                    CSR_FRM:       begin dbg_csr_rdata = {29'd0, frm_r};          dbg_csr_err = !F_EXT; end
+                    CSR_FCSR:      begin dbg_csr_rdata = {24'd0, frm_r, fflags_r}; dbg_csr_err = !F_EXT; end
                     CSR_DCSR:      dbg_csr_rdata = {4'd4, 12'd0, ebreakm_r, 6'd0, cause_r, 3'd0,
                                                     step_r, prv_r};
                     CSR_DPC:       dbg_csr_rdata = {dpc_r, 2'b00};

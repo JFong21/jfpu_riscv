@@ -6,7 +6,8 @@
 #   reset-halt (ndmreset + haltreq), load the ELF over the system bus into both memories,
 #   software breakpoints (ebreak, dcsr.ebreakm), stepping (dcsr.step), hardware breakpoints
 #   and watchpoints (the trigger CSRs), register and memory reads and writes, halting a
-#   running core, and reading memory while it runs.
+#   running core, and reading memory while it runs; on a core with the F extension, the
+#   floating-point registers and fcsr too.
 # Prints "GDB TEST PASS" at the end, or "GDB TEST FAIL: ..." and exits 1 on the first miss.
 #
 # Works on any target with the symbols of tests/debug/gdb_demo.c (or fw/gdbdemo.c in the SoC),
@@ -161,6 +162,28 @@ check((dcsr >> 28) == 4 and (dcsr & 3) == 3, "dcsr: debug spec 0.13, M-mode (0x%
 check(val("$misa") & (1 << 12), "misa has M")
 run("set $mscratch = 0x5A5A5A5A")
 check(val("$mscratch") == 0x5A5A5A5A, "CSR write: mscratch")
+
+# ---- floating-point registers (only on a core built with the F extension: misa F): f0-f31
+# through abstract commands (regno 0x1020-0x103f) and fcsr/frm/fflags as CSRs. The program is
+# built without F, so FS is Off; the debugger reaches them anyway (the spec's rule for debug)
+if val("$misa") & (1 << 5):
+    def fraw(r):
+        # GDB shows an f register as a float; "info registers" gives its raw bits too
+        m = re.search(r"raw (0x[0-9a-f]+)", run("info registers " + r))
+        return int(m.group(1), 16) if m else -1
+
+    run("set $f7 = 3.1415927")               # pi as a float: 0x40490fdb
+    run("set $f31 = -2.0")                   # 0xc0000000
+    check(fraw("f7") == 0x40490fdb, "FP register write: f7 reads back (raw 0x%08x)" % fraw("f7"))
+    check(fraw("f31") == 0xc0000000 and fraw("f0") != 0x40490fdb,
+          "FP register write: f31 its own value, f0 untouched")
+    run("set $fcsr = 0xe5")                  # frm 7, flags 00101
+    check(val("$fcsr") == 0xe5 and val("$frm") == 7 and val("$fflags") == 5,
+          "fcsr write: fcsr 0x%02x, frm %d, fflags %d" % (val("$fcsr"), val("$frm"), val("$fflags")))
+    run("set $fflags = 0x1f")
+    check(val("$fcsr") == 0xff, "fflags write keeps frm (fcsr 0x%02x)" % val("$fcsr"))
+    run("set $fcsr = 0")
+    check(fraw("f7") == 0x40490fdb, "f7 still holds its value after the CSR writes")
 
 print("GDB TEST PASS (%d checks)" % checks)
 sys.stdout.flush()

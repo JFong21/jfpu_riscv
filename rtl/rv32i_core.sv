@@ -71,6 +71,7 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter int          TIMER_DIV    = 1,              // mtime counts every TIMER_DIV clocks
     parameter bit          M_EXT        = 1'b1,           // M extension: hardware mul/div
     parameter bit          NN_EXT       = 1'b1,           // Xjfnn: packed int8 MAC (rv32i_nnu)
+    parameter bit          F_EXT        = 1'b0,           // F extension: single-precision FP (rv32i_fpu)
     parameter int          BTB_ENTRIES  = 32,             // branch predictor size, 0 = none
     parameter bit          DEBUG        = 1'b0,           // JTAG debug (rv32i_dm, rv32i_dtm)
     parameter logic [31:0] JTAG_IDCODE  = 32'h1DEB_0001,
@@ -449,7 +450,8 @@ module rv32i_core import rv32i_pkg::*; #(
                      .ITLB_ENTRIES(ITLB_ENTRIES), .DTLB_ENTRIES(DTLB_ENTRIES),
                      .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
                      .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
-                     .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS)) dp (
+                     .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
+                     .F_EXT(F_EXT)) dp (
         .clk        (clk),
         .rst_n      (rst_n),
         .imem_addr  (imem_addr),

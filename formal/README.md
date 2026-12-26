@@ -27,6 +27,7 @@ access MEM made. Then:
 | all, with bus waits | `stall_` | mem, pc, reg and trap again with `STALLS=1`: whenever MEM holds a load or store, the solver may hold the bus (`mem_stall`) for any number of cycles. Nothing may retire, commit, trap or write twice, and forwarding must survive the frozen pipeline. i0d0 and i1d1 only, depth 12 |
 | debug halts | `dbg_` | pc, reg and mem with `DEBUG=1` (docs/debug.md): the halt and resume requests are free inputs, so a debugger may halt the pipeline on any instruction in any state (load-use, M unit busy, branch prediction, bus wait in `dbg_stall_pc`) and resume at any time. Nothing may be lost, repeated or corrupted by a halt, a store or load killed by it never reaches the bus, and `live` doesn't count halted cycles. No abstract register writes (they change x without an instruction); stepping, triggers and ebreak entry need SYSTEM instructions, so they are checked in simulation (dv `DebugTest`, `tests/debug`). i0d0 and i1d1, depth 14, ABC. `coverdbg`: a halt, a retirement after the resume, and a halt that kills a store |
 | instruction cache misses | `ic_` | alu, ctrl, mem, pc, reg, pc with bus waits and trap with `ICACHE=1` (docs/caches.md): `if_miss` is a free input, so any instruction in ID may miss, as often as the solver likes (the refetched one may miss again). The pipeline must drop it, fetch it again and retire the same stream; `live` doesn't count the cycles a miss costs. `fence.i` needs the whole core (the cache sync in `rv32i_core`), so it stays illegal here and dv checks it. i1d1 only (the cache needs `IMEM_SYNC=1`). Mutants `ic_*`: a missed instruction that runs anyway, a refetch to the wrong pc, no IF/ID flush on the refetch, a refetch that outlives a redirect |
+| F extension | `f_` | with `F_EXT=1` and `RV32I_FPU_ALTOPS` (the unit's arithmetic a cheap function of its operands, 3-5 cycles): `f_insn_*` (each F instruction's result goes to the right register file, `fflags` and FS Dirty exactly as the spec says, `flw`/`fsw` address and data, the hazard flag `fp_pend` from flops equals the direct compare), `f_reg_*` (a watched f register is never read stale or overwritten by a killed instruction), `f_alu_`, `f_mem_`, `f_pc_`, `f_regtrap_`, `f_stall_*` (the integer checks again with F instructions mixed in, traps and bus waits), `f_trap_*` (the trap spec with F: it shadows `mstatus.FS`, `frm` and `fflags`, so an F instruction or F CSR access while FS is Off, or dynamic rounding with `frm` 5-7, must trap as illegal and nothing else F does may; depth 12). `fcover`/`fcovertrap` reach the hazard waits, an integer result, flags, an interrupt killing a waiting op, and both F illegal-instruction traps. The unit itself is `fpu.sby` (below) |
 
 Each runs in all four memory configurations, suffix `iXdY` = `IMEM_SYNC=X, DMEM_SYNC=Y`.
 `covertrap` shows an interrupt (direct and vectored), an illegal instruction, an ecall, an mret,
@@ -102,6 +103,20 @@ FSM, fences, reservation) are tested in the SoC (`make smp-test`, `make xv6-smp-
 
     sby -f coh.sby coh_prove      # also coh_bmc, coh_cover
 
+## The F unit: `fpu.sby`
+
+`rv32i_fpu_formal.sv` drives `rv32i_fpu` alone with any operands, operation and rounding mode,
+random holds and flushes, and checks it against a spec written separately from the RTL:
+`fpu_exact` (sign injection, min/max, compares, `fclass`, moves: result and flags exactly),
+`fpu_cvtw` (`fcvt.w[u].s` in all five modes, saturation and NV/NX exactly), `fpu_cvts`
+(`fcvt.s.w[u]`, rounding exactly), `fpu_spfma` and `fpu_spdiv` (add/mul/fma, div/sqrt: every
+case the spec decides outright, NaN in, inf x 0, x - x, division by zero, signed zeros, and
+"a NaN result is canonical, NV/DZ only where the spec says"), `fpu_cover`. Each well under a
+minute with yices. General rounding of products and quotients is left to the SoftFloat
+testbench. Mutants `f_sgnjx`, `f_cvtw_sticky`, `f_rnd_sticky`, `f_fma_infzero`.
+
+    sby -f fpu.sby                # all six tasks
+
 ## Default core unchanged: `equiv.sh`
 
 `formal/equiv.sh <commit> [-G ...]` is a Yosys equivalence check (equiv_simple + equiv_induct)
@@ -112,7 +127,9 @@ DEBUG + caches build (18,469) and an `A_EXT=1` build without the MMU (14,361, wh
 `xb_q` flops are live) proven identical to master. Compare against `origin/master` if your local
 `master` may be stale. Ports the working tree has and the older commit lacks are cut off (inputs
 tied to 0): the several-harts work left the default core (14,145 points) and a caches + MMU + A +
-DEBUG build (20,179) identical to master that way.
+DEBUG build (20,179) identical to master that way. The F extension left the default core
+(14,219 points) and a caches + MMU + A + DEBUG build (20,339) identical; its decode bits ride in flops of their own beside the pipeline
+registers so the structs, and so the flop names, stay the same.
 
 ## Running
 

@@ -271,6 +271,18 @@ MUTANTS = {
     "coh_snoop_line": ("rv32i_coh.sv", "if (take && m_we) snp_line[h] <= m_addr;", "if (take && m_we) snp_line[h] <= c_addr[h];", "coh_bmc"),
     "coh_no_lock": ("rv32i_coh.sv", "(c_we[h] ? (!lk_v || lk_own == HW'(h)) : !rq_full)", "(c_we[h] ? 1'b1 : !rq_full)", "coh_bmc"),
     "coh_route": ("rv32i_coh.sv", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_rd] == HW'(h);", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_wr] == HW'(h);", "coh_bmc"),
+    # F extension (F_EXT=1, docs/f_extension.md): the core's F tasks in isa.sby, the unit in fpu.sby
+    "f_pend_wb": ("rv32i_datapath.sv", "pend_wb_q  <= emf_q && id_names(ex_mem_q.rd);", "pend_wb_q  <= 1'b0;", "f_insn_i0d0"),
+    "f_no_bypass": ("rv32i_datapath.sv", "return (fw_v && fw_rd == r) ? fw_d : fregs[r];", "return fregs[r];", "f_reg_i0d0"),
+    "f_fsw_int": ("rv32i_datapath.sv", "assign st_b         = idf_q.FpSt ? frs2 : op_b;", "assign st_b         = op_b;", "f_reg_i0d0"),
+    "f_flw_clean": ("rv32i_datapath.sv", "assign fp_dirty     = retire && (idf_q.FpLd ||", "assign fp_dirty     = retire && (1'b0 ||", "f_insn_i0d0"),
+    # the two illegal cases F adds, against the trap spec's shadow of mstatus.FS and frm
+    "f_frm5": ("rv32i_datapath.sv", "(idf_q.FpDyn && frm > 3'd4)", "(idf_q.FpDyn && frm > 3'd5)", "f_trap_i0d0"),
+    "f_fs_off": ("rv32i_datapath.sv", "assign fp_ill  = idf_q.FpAny && (fs_off ||", "assign fp_ill  = idf_q.FpAny && (1'b0 ||", "f_trap_i0d0"),
+    "f_sgnjx": ("rv32i_fpu.sv", "sp_r = {a_q[31] ^ b_q[31], a_q[30:0]}; end", "sp_r = {a_q[31] ^ !b_q[31], a_q[30:0]}; end", "fpu_exact"),
+    "f_cvtw_sticky": ("rv32i_fpu.sv", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, cs_q);", "cup    = rnd_up(rm_q, sx_q, ci_q[0], cg_q, 1'b0);", "fpu_cvtw"),
+    "f_fma_infzero": ("rv32i_fpu.sv", "sp_f[4] = any_snan || inf_zero;", "sp_f[4] = any_snan;", "fpu_spfma"),
+    "f_rnd_sticky": ("rv32i_fpu.sv", "up_r  = rnd_up(rm_q, sr_q, md_q[54], g_r, k_r);", "up_r  = rnd_up(rm_q, sr_q, md_q[54], g_r, 1'b0);", "fpu_cvts"),
 }
 
 
@@ -280,13 +292,14 @@ def run(name):
     shutil.copytree(os.path.join(ROOT, "rtl"), os.path.join(tmp, "rtl"))
     os.mkdir(os.path.join(tmp, "formal"))
     for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
-              "coh.sby", "rv32i_coh_formal.sv"):
+              "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    sby = "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else "isa.sby"
+    sby = ("mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
+           "fpu.sby" if task.startswith("fpu_") else "isa.sby")
     r = subprocess.run(["sby", "-f", sby, task], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
