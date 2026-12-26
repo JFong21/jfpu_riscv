@@ -347,6 +347,10 @@ MUTANTS = {
     "dual_imem2_addr": ("rv32i_dual.sv",
         "assign imem_addr2 = pc4;",
         "assign imem_addr2 = pc8;", "dual:imem_d0"),
+    # a bus wait doesn't freeze MEM: the instruction waiting there is lost (stall_* tasks)
+    "dual_stall_mem_moves": ("rv32i_dual.sv",
+        "end else if (!mem_stall) begin\n            m_q[0] <= m_d[0];",
+        "end else begin\n            m_q[0] <= m_d[0];", "dual:stall_pc_d1"),
     # the second word of a pair takes the first port's word
     "dual_fb_word": ("rv32i_dual.sv",
         "instr: imem_rdata2, bp_hit: fb_hit",

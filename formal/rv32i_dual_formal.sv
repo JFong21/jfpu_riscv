@@ -254,7 +254,9 @@ module rv32i_dual_formal #(
     logic        wb_trap [2], wb_irq, wb_mwe, wb_mre, wb_ml;
     logic [3:0]  wb_cause;
     logic [2:0]  wb_mf3, wb_mip;
-    initial begin wb_trap[0] = 1'b0; wb_trap[1] = 1'b0; end
+    // (the bus record starts empty too: with STALLS the bus may hold from the first cycle, while
+    // the core is still in reset, and would otherwise keep whatever these flops started with)
+    initial begin wb_trap[0] = 1'b0; wb_trap[1] = 1'b0; wb_mwe = 1'b0; wb_mre = 1'b0; end
     always @(posedge clk) if (!stall) begin
         for (int k = 0; k < 2; k++) begin
             wb_insn[k] <= mem_insn[k];
