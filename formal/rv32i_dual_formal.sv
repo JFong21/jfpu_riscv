@@ -23,9 +23,8 @@
 //          with mepc = lane 1's pc and the spec's cause and mtval. Nothing that should trap
 //          retires, in either lane, and no interrupt is missed by either lane
 //
-// The solver feeds both instruction ports any words it likes (each fetch independently, so even
-// a pc read twice may give two different words: a re-steer or a hold must cope) and any load
-// data. Assumptions without TRAPS as in rv32i_isa_formal (legal RV32IM + Xjfnn, no SYSTEM, no
+// The solver feeds both instruction ports any words it likes (each fetch independently: what the
+// fetch queue keeps is what was read) and any load data. Assumptions without TRAPS as in rv32i_isa_formal (legal RV32IM + Xjfnn, no SYSTEM, no
 // interrupts, nothing misaligned per the spec's values, now for both lanes). With STALLS the
 // bus may hold the pipeline while a load or store is in MEM or WB. The M and NN units are built
 // with their ALTOPS stand-ins (same functions as rv32i_isa_formal's spec_mdu / nn).
@@ -284,8 +283,8 @@ module rv32i_dual_formal #(
 
     // ---- assumptions --------------------------------------------------------------------------
     always @(*) begin
-        if (!TRAPS && rst_n && dut.s_q[0].v) assume(legal(dut.id_instr[0]));
-        if (!TRAPS && rst_n && dut.s_q[1].v) assume(legal(dut.id_instr[1]));
+        if (!TRAPS && rst_n && dut.sl_v[0]) assume(legal(dut.id_instr[0]));
+        if (!TRAPS && rst_n && dut.sl_v[1]) assume(legal(dut.id_instr[1]));
         for (int k = 0; k < 2; k++)
             if (!TRAPS && rst_n && dut.x_q[k].v) begin
                 assume(spec_next(dut.x_q[k].instr, dut.x_q[k].pc, dut.op_a[k], dut.op_b[k]) % 4 == 0);
@@ -539,7 +538,11 @@ module rv32i_dual_formal #(
         c_l1_mdu:     cover(rv[0] && rv[1] && wb_insn[1][6:0] == 7'b0110011 && wb_insn[1][25]);
         c_l1_taken:   cover(rv[0] && rv[1] && wb_insn[1][6:0] == 7'b1100011 && wb_next[1] != wb_pc[1] + 4);
         c_l0_kill_l1: cover(rst_n && dut.retire0 && dut.x_q[1].v && dut.bred[0] && !dut.retire1);
-        c_resteer_bp: cover(rst_n && dut.resteer && !dut.hold && !dut.redirect_any && dut.s_q[1].bp_taken);
+        // the fetch queue: full (fetch waits), a predicted-taken branch paired with the instruction
+        // at its target, and a pair taken straight from the block RAM (queue empty)
+        c_q_full:     cover(rst_n && !dut.fetch_en && dut.qc == 4'd6);
+        c_taken_pair: cover(rst_n && dut.retire0 && dut.retire1 && dut.x_q[0].bp_pt && dut.x_q[0].Branch);
+        c_q_bypass:   cover(rst_n && !dut.s0_q && dut.pair_ok && !dut.hold && !dut.redirect_any);
         c_l1_bp_hit:  cover(rst_n && dut.retire1 && dut.x_q[1].bp_pt && dut.x_q[1].Branch);
         c_l1_ldu:     cover(rst_n && dut.load_use && dut.x_q[1].v && dut.m_q[0].ld && dut.x_q[1].uses_rs1
                             && dut.m_q[0].rd == dut.x_q[1].rs1 && dut.m_q[0].rd != 0);
