@@ -362,6 +362,14 @@ module rv32i_dual_formal #(
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n && (dmem_we || dmem_re))
         mem_dec: assert(dut.dmem_dec == {dmem_addr[31:16] == 16'h1F00, dmem_addr[31:28] == 4'h1, 1'b0});
 
+    // the fetch queue's own bookkeeping: the count ID sees is what is held plus what arrives,
+    // never more than the queue holds, and the two one-hot heads are one apart
+    always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
+        q_avail: assert(dut.av_q == dut.qc + dut.arr_n);
+        q_room:  assert(dut.qc <= 4'(dut.QN));
+        q_heads: assert(dut.hs0 == (8'd1 << dut.qh) && dut.hs1 == {dut.hs0[6:0], dut.hs0[7]});
+    end
+
     // ---- reg: one watched register, lane 0's write before lane 1's ----------------------------
     logic [4:0]  wr;
     always @(posedge clk) wr <= wr;

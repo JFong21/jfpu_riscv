@@ -180,8 +180,12 @@ module rv32i_dual import rv32i_pkg::*; #(
 
     assign red      = redirect_any && !hold;              // a held EX redirects nothing
     assign arr_n    = !f_v ? '0 : fa_taken ? (QB+1)'(1) : (QB+1)'(2);
-    assign avail    = qc + arr_n;
-    assign fetch_en = qc + arr_n <= (QB+1)'(QN - 2);
+    // avail = qc + arr_n, what ID can take this cycle, kept as a flop of its own (av_q) so the
+    // slot valids and fetch_en come straight from it
+    logic [QB:0] av_q, arr_nx;
+    assign avail    = av_q;
+    assign fetch_en = av_q <= (QB+1)'(QN - 2);
+    assign arr_nx   = !(fetch_en && !red) ? '0 : la_taken ? (QB+1)'(1) : (QB+1)'(2);   // next arr_n
 
     logic [31:0] pc_next;
     always_comb begin
@@ -237,8 +241,12 @@ module rv32i_dual import rv32i_pkg::*; #(
     // slots leave from the head. A redirect empties it
     assign n_pop = (hold || red || !sl_v[0]) ? 2'd0 : pair_ok ? 2'd2 : 2'd1;
     // the new count, picked among precomputed ones (n_pop comes late, from pair_ok and hold)
-    logic [QB:0] av_next;
+    logic [QB:0] av_next, av_k0, av_k1, av_k2;
     assign av_next = (hold || !sl_v[0]) ? avail : pair_ok ? avail - (QB+1)'(2) : avail - (QB+1)'(1);
+    // next cycle's avail for each pop count, ready before pair_ok and hold pick one
+    assign av_k0 = avail + arr_nx;
+    assign av_k1 = avail - (QB+1)'(1) + arr_nx;
+    assign av_k2 = avail - (QB+1)'(2) + arr_nx;
     logic [QB-1:0] qt, qt1;
     assign qt  = qh + qc[QB-1:0];
     assign qt1 = qt + 1'b1;
@@ -250,15 +258,18 @@ module rv32i_dual import rv32i_pkg::*; #(
         if (!rst_n) begin
             qh <= '0;
             qc <= '0;
+            av_q <= '0;
             hs0 <= QN'(1);
             hs1 <= QN'(2);
             {s0_q, s1_q, s1_fa} <= 3'b000;
         end else if (red) begin
             qc <= '0;
+            av_q <= '0;
             {s0_q, s1_q, s1_fa} <= 3'b000;
         end else begin
             qh <= qh + n_pop;
             qc <= av_next;
+            av_q <= n_pop == 2'd0 ? av_k0 : n_pop == 2'd1 ? av_k1 : av_k2;
             hs0 <= n_pop == 2'd0 ? hs0 : n_pop == 2'd1 ? {hs0[QN-2:0], hs0[QN-1]} : {hs0[QN-3:0], hs0[QN-1:QN-2]};
             hs1 <= n_pop == 2'd0 ? hs1 : n_pop == 2'd1 ? {hs1[QN-2:0], hs1[QN-1]} : {hs1[QN-3:0], hs1[QN-1:QN-2]};
             s0_q  <= av_next != '0;
