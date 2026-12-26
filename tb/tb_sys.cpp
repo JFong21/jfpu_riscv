@@ -120,7 +120,8 @@ static uint32_t exit_code = 0;
 static bool quiet = false;
 static bool dbg_req = false;
 static uint32_t dbg_satp = 0;
-static bool flop_fail = false;      // the datapath's flop forms disagreed with the direct ones
+static bool flop_fail = false;
+static bool lk_gnt = false;        // the bus lock's grant (HARTS > 1)      // the datapath's flop forms disagreed with the direct ones
 
 static void tick(Vrv32i_core* dut) {
     // the datapath's flop forms of the multi-cycle path's decisions (xm_q, xb_q) must agree
@@ -179,6 +180,12 @@ static void tick(Vrv32i_core* dut) {
     }
 
     dut->irq_ext_i = irq;
+    // the bus lock (a core built with HARTS > 1, make sys-coh-test): this testbench is the only
+    // other party, so it plays rv32i_coh's part with no other hart: the grant follows the
+    // request a cycle later (with +rand, after 0-7 more cycles), and drops a cycle after it
+    if (dut->lk_req_o) { if (!lk_gnt && (!rnd || rng() % 8 == 0)) lk_gnt = true; }
+    else lk_gnt = false;
+    dut->lk_gnt_i  = lk_gnt;
     dut->wb_ack_i  = stb;
     dut->wb_dat_i  = rd;
     // read data back, one line a cycle, in order
@@ -342,7 +349,9 @@ int main(int argc, char** argv) {
         printf("  FAIL  %-28s subtest %u (tohost 0x%08x)\n", name, tohost >> 1, tohost);
     } else {
         rc = 1;
-        printf("  FAIL  %-28s no result after %llu cycles\n", name, (unsigned long long)cycles);
+        // gp: the subtest number, in tests/sys and riscv-tests alike
+        printf("  FAIL  %-28s no result after %llu cycles (gp %u)\n", name, (unsigned long long)cycles,
+               core->dp->u_regfile->reg_list[3 - 1]);   // reg_list is [1:31]
     }
     if (tfp) { tfp->close(); delete tfp; }
     delete dut;

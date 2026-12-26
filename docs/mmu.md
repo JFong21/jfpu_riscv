@@ -132,8 +132,8 @@ and which makes a context switch safe without the kernel doing anything.
   `tests/sys/debug/dbgsatp.S` fills both TLBs under one page table, has the debugger switch to
   another that maps the same pages elsewhere, and checks the next load and call see the new
   pages with no `sfence.vma`. With the debugger's flush taken out of the RTL it fails
-- `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 28
-  hand-made RTL bugs (the list is in the script, each with the subtest that catches it) and
+- `python3 tests/sys/mutate.py [jobs]` (after `make sys-test`) builds the model with each of 29
+  hand-made RTL bugs (one, `lk_rewait_after_walk`, built as one of two harts, docs/smp.md) (the list is in the script, each with the subtest that catches it) and
   checks that `mmu.S` fails with fixed and with random memory timing. The first 19 subtests
   caught 10 of them (the original testing); the review's mutants that got past them are what
   subtests 20-31 are for. Not in the list because no program can tell: the DTLB's mask during

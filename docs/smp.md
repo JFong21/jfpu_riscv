@@ -79,6 +79,20 @@ least one cycle. Two details keep a spinning hart from starving the other:
 
 The first version without either hung the spinlock test with hart 1 spinning forever.
 
+A translated amo or sc (S or U mode, or M with MPRV) can miss in the data TLB after it has the
+lock: `X_LOOK` goes on to `X_CHK`, which sends it to the walker, and the walker brings it back
+to `X_LOOK` with the lock FSM in `L_HOLD`. It goes on at once from there (only `dr_ok` is
+checked again; nothing of this hart's went down the pipe in between, and the lock was never let
+go, so no other hart wrote). The walk's page-table reads run with the lock held: reads aren't
+blocked by the lock, so this only delays the other hart's writes by one walk.
+
+Before this was fixed (2026-12), `X_LOOK` in `L_HOLD` waited for `L_REQ`, which never came: the
+hart sat in EX with the lock held forever, and the other hart then stalled on its next write.
+xv6 on two harts froze before its shell as soon as an S-mode amo touched a page not in the
+DTLB (its `devintr` swap on the timer flags). M-mode amos (smptest) are never translated, so the
+SoC tests didn't see it, and a single hart (`HARTS = 1`) has no lock and was never affected.
+`make sys-coh-test` (below) catches it.
+
 `lr` takes no lock: it only waits for `wt_idle` (so its reservation is placed after this hart's
 own earlier stores) and sets the reservation. Any write another hart makes to the word, seen as
 a snoop, clears it, and the sc fails.
@@ -122,6 +136,13 @@ snoop is tested only in simulation; the formal check below covers the data cache
   325,484 cycles on one hart, 194,298 on two (1.68x).
 - SoC `make xv6-smp-test`: xv6 boots on both harts, runs the shell steps, and `^P` shows that
   each CPU ran processes.
+- `make sys-coh-test`: everything `make sys-test` runs (riscv-tests p and v, `tests/sys/mmu.S`)
+  on the core built as hart 0 of two (`HARTS=2 DC_WB=0 TIMER_EN=0`), alone on `tb_sys`, which
+  grants the bus lock itself (a cycle after the request, or after a random delay with `+rand`).
+  So the lock FSM sees every amo, sc and lr in M, S and U mode, with TLB misses and faults. No
+  other hart writes, so it checks the lock's handshake, not coherence. With the old
+  `L_HOLD`-after-walk rule, `rv32ua-v-lrsc` and `sys-mmu` (subtest 14, amos on fresh pages)
+  hang; `tests/sys/mutate.py` keeps that as mutant `lk_rewait_after_walk`.
 - `HARTS = 1`: `formal/equiv.sh origin/master` (default core, and caches + MMU + A + debug) and
   `make sys-test` (cycle counts identical).
 
@@ -136,6 +157,8 @@ snoop is tested only in simulation; the formal check below covers the data cache
 - The lock isn't granted while another hart has a write waiting, so a hart storing every cycle
   (a long `memset`) holds off the other hart's atomics until its stores pause. That ends with the
   burst (nothing waits on the lock to be able to stop storing), so it is a delay, not a livelock.
-- Formal covers the data caches and `rv32i_coh` with word accesses. The datapath's lock FSM and
-  the `lr` reservation, byte stores and the I-cache snoop are checked in simulation only
-  (smptest `lrsc`, `mix`, `bytes`, `code`).
+- Formal covers the data caches and `rv32i_coh` with word accesses (its harness drives the
+  caches directly, with no datapath, which is why it couldn't see the lock FSM bug above). The
+  datapath's lock FSM and the `lr` reservation, byte stores and the I-cache snoop are checked in
+  simulation only (smptest `lrsc`, `mix`, `bytes`, `code`; `make sys-coh-test` for the lock FSM
+  in every privilege mode and through the MMU).

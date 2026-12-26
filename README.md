@@ -244,6 +244,8 @@ to catch.
 `make sys-test` builds a core with `MMU=1 A_EXT=1` and caches (`tb/tb_sys.cpp`, an ELF loader
 and a DDR-like memory model) and runs riscv-tests (fetched at a pinned commit; the `p` and `v`
 environments) and the directed `tests/sys/*.S`. `docs/mmu.md` lists what is skipped and why.
+`make sys-coh-test` runs the same on the core built as one of two harts (`HARTS=2`, the
+bus lock granted by `tb_sys`; `docs/smp.md`).
 
 ## Not done
 

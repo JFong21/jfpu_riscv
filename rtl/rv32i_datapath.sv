@@ -828,7 +828,13 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 end
             end
             assign dr_ok  = wt_idle && !ex_mem_q.MemWrite;
-            assign x_hold = ((x_rmw || x_sc) && !(lk_s == L_REQ && lk_gnt && lk_gnt_q && dr_ok)) ||
+            // L_HOLD in X_LOOK: the lookup missed in the TLB after the lock was taken, and the
+            // walker filled it (X_WALK went back to X_LOOK). The lock is still held (lk_req never
+            // dropped) and nothing of this hart's went down the pipe since, so it goes on at once.
+            // (Waiting for L_REQ here, as before, held the lock forever: an S-mode amo on a
+            // page not in the TLB froze both harts. tests: make sys-coh-test in the core)
+            assign x_hold = ((x_rmw || x_sc) &&
+                             !(((lk_s == L_REQ && lk_gnt && lk_gnt_q) || lk_s == L_HOLD) && dr_ok)) ||
                             (x_lr && !dr_ok);
             assign lk_req = lk_s != L_IDLE;
         end else begin : g_no_lk
