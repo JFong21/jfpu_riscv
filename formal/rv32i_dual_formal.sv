@@ -248,7 +248,8 @@ module rv32i_dual_formal #(
     logic        wb_trap [2], wb_irq, wb_mwe, wb_mre, wb_ml;
     logic [3:0]  wb_cause;
     logic [2:0]  wb_mf3, wb_mip;
-    initial begin wb_trap[0] = 1'b0; wb_trap[1] = 1'b0; end
+    // no access recorded before reset ends (else a held bus in reset could keep a made-up one)
+    initial begin wb_trap[0] = 1'b0; wb_trap[1] = 1'b0; wb_mwe = 1'b0; wb_mre = 1'b0; end
     always @(posedge clk) if (!stall) begin
         for (int k = 0; k < 2; k++) begin
             wb_insn[k] <= mem_insn[k];
@@ -263,8 +264,8 @@ module rv32i_dual_formal #(
         wb_mip    <= mem_mip;
         wb_maddr  <= dmem_addr;
         wb_mwdata <= dmem_wdata;
-        wb_mwe    <= dmem_we;
-        wb_mre    <= dmem_re;
+        wb_mwe    <= rst_n && dmem_we;
+        wb_mre    <= rst_n && dmem_re;
         wb_mf3    <= funct3;
         wb_ml     <= mem_ml;
     end
