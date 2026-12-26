@@ -345,6 +345,12 @@ module rv32i_csr import rv32i_pkg::*; #(
     assign w_mcen      = MMU && wr_a && wa == CSR_MCOUNTEREN;
     assign w_mip       = MMU && wr_a && wa == CSR_MIP;      // M-mode's SSIP, STIP, SEIP
 
+    // both increments ready from the flop, so the late retire signals only pick one (ISSUE = 2:
+    // otherwise the 64-bit carry chain would follow them; with retire2 tied low this is + 1)
+    logic [63:0] minstret_p1, minstret_p2;
+    assign minstret_p1 = minstret + 64'd1;
+    assign minstret_p2 = minstret + 64'd2;
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             mstatus_mie  <= 1'b0;
@@ -403,7 +409,7 @@ module rv32i_csr import rv32i_pkg::*; #(
 
             if (w_minstret)       minstret[31:0]  <= wd;
             else if (w_minstreth) minstret[63:32] <= wd;
-            else if (retire)      minstret        <= minstret + (retire2 ? 64'd2 : 64'd1);
+            else if (retire)      minstret        <= retire2 ? minstret_p2 : minstret_p1;
         end
     end
 
