@@ -127,6 +127,15 @@ snoop is tested only in simulation; the formal check below covers the data cache
   held. `formal/mutate.py` has 9 `coh_*` mutants (no invalidate, no fill kill, kill checked a
   cycle late, fill kill missing in `S_RWAIT`, lr not draining, snooping its own writes, wrong
   line, no lock, read answer to the wrong hart); all are caught.
+- `formal/lock.sby`: the datapath as one hart of several (MMU, A, debug) against a bounded
+  environment (grant within 2 cycles, walker reads within 1, the locked store taken within 3),
+  any program, data, interrupts and debug halts. `lock_bmc` (BMC to depth 64, ABC, about 20 s):
+  the lock is never asked for or held 40 cycles in a row (the longest legal run found is 24-27,
+  an amo walking under the lock), never by a halted hart, an amo leaves `X_LOOK` only after two
+  cycles of grant, `L_HOLD` always has the grant, and the lock is kept until the locked store's
+  write is taken. 4 `lock_*` mutants, including the walk bug above (caught by `lk_live` alone).
+  `lock_cover` reaches a walk under the lock followed by the store, a trap with the lock held and
+  a halt after a locked access.
 - SoC `make smp-test` (fw/smptest.c on two harts in the full SoC model): mhartid, both harts
   running, message passing (data, then a release flag), 2 x 2,000 `amoadd.w`, 2 x 2,000 `lr`/`sc`
   increments, `lr`/`sc` on one hart against `amoadd.w` on the other (same word, varying gaps,
@@ -159,6 +168,9 @@ snoop is tested only in simulation; the formal check below covers the data cache
   burst (nothing waits on the lock to be able to stop storing), so it is a delay, not a livelock.
 - Formal covers the data caches and `rv32i_coh` with word accesses (its harness drives the
   caches directly, with no datapath, which is why it couldn't see the lock FSM bug above). The
-  datapath's lock FSM and the `lr` reservation, byte stores and the I-cache snoop are checked in
-  simulation only (smptest `lrsc`, `mix`, `bytes`, `code`; `make sys-coh-test` for the lock FSM
-  in every privilege mode and through the MMU).
+  datapath's lock FSM has its own BMC check, `formal/lock.sby` (one hart against a bounded
+  environment: the lock is never held 40 cycles in a row, never held while halted, kept from the
+  check to the store's write, through walks, traps and interrupts; it fails on the old
+  `L_HOLD`-after-walk rule). The `lr` reservation, byte stores and the I-cache snoop are checked
+  in simulation only (smptest `lrsc`, `mix`, `bytes`, `code`; `make sys-coh-test` for the lock
+  FSM in every privilege mode and through the MMU).

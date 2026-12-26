@@ -120,8 +120,8 @@ static uint32_t exit_code = 0;
 static bool quiet = false;
 static bool dbg_req = false;
 static uint32_t dbg_satp = 0;
-static bool flop_fail = false;
-static bool lk_gnt = false;        // the bus lock's grant (HARTS > 1)      // the datapath's flop forms disagreed with the direct ones
+static bool flop_fail = false;      // the datapath's flop forms disagreed with the direct ones
+static bool lk_gnt = false;         // the bus lock's grant (HARTS > 1)
 
 static void tick(Vrv32i_core* dut) {
     // the datapath's flop forms of the multi-cycle path's decisions (xm_q, xb_q) must agree

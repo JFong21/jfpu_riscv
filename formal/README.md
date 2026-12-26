@@ -103,6 +103,39 @@ FSM, fences, reservation) are tested in the SoC (`make smp-test`, `make xv6-smp-
 
     sby -f coh.sby coh_prove      # also coh_bmc, coh_cover
 
+## The bus lock of one hart (HARTS > 1): `lock.sby`
+
+`coh.sby` drives the caches with no datapath, so it couldn't see the lock FSM in
+`rv32i_datapath` (the 2026-12 two-hart xv6 hang: an amo that missed in the TLB with the lock
+held came back from the walker and waited for the lock it already had). `rv32i_lock_formal.sv`
+builds the datapath as one hart of several (`COH=1`, `MMU=1` with 1-entry TLBs, `A_EXT=1`,
+`DEBUG=1`) and makes the other harts and the rest of the core the environment: the grant comes
+0-2 cycles after the request (a flop, dropped the cycle after the request, as `rv32i_coh` does),
+walker reads are acked within a cycle, the locked store is taken for memory 1-3 cycles after
+`lk_st`, and this hart's earlier stores drain within 2 cycles. Instruction words, data, page
+table entries, interrupt lines, snoops and debug halt/resume are free, so the solver writes the
+program itself (`satp`, `mstatus.MPRV`, then an amo that walks).
+
+| check | property |
+|---|---|
+| `lk_live` | `lk_req` is never high N = 40 cycles in a row: with every answer bounded, a hart holding the lock longer is stuck |
+| `lk_halt` | a halted hart neither holds nor asks for the lock |
+| `lk_look` | an amo or sc leaves `X_LOOK` only with the lock granted this cycle and the last (writes taken as it was given are snooped by then) |
+| `lk_held`, `lk_mop` | in `L_HOLD` the lock is granted (the walk never loses it); an amo's read / sc's store decision only in `L_HOLD` with the lock |
+| `lk_store`, `lk_wait` | the locked store goes down the pipe only with the lock, which is kept until the data cache has taken it |
+
+`lock_bmc` is BMC from reset to depth 64 in ABC (about 20 s). The longest legal run of `lk_req`
+it finds is 24-27 cycles (an amo walking the page table under the lock; `lock_cover` reaches 24),
+and the first request comes about 12 cycles in, so a stuck hart reaches 40 well inside the
+bound. It is BMC, not a proof: a hang that needs a longer setup isn't covered, and k-induction
+over the whole datapath would need many more invariants. Mutants `lock_rewait_after_walk` (the
+bug above; fails only `lk_live`), `lock_one_grant_cycle`, `lock_kept_after_trap`,
+`lock_no_wdone_wait`. `lock_cover` reaches an amo that walks under the lock and stores, a trap
+with the lock held, a halt after a locked access, and a 24-cycle run. Two harts together, and
+the starvation rules in `rv32i_coh`, stay with `coh.sby` and the SoC tests.
+
+    sby -f lock.sby lock_bmc      # also lock_cover
+
 ## The F unit: `fpu.sby`
 
 `rv32i_fpu_formal.sv` drives `rv32i_fpu` alone with any operands, operation and rounding mode,

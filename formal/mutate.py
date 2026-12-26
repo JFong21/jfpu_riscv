@@ -271,6 +271,19 @@ MUTANTS = {
     "coh_snoop_line": ("rv32i_coh.sv", "if (take && m_we) snp_line[h] <= m_addr;", "if (take && m_we) snp_line[h] <= c_addr[h];", "coh_bmc"),
     "coh_no_lock": ("rv32i_coh.sv", "(c_we[h] ? (!lk_v || lk_own == HW'(h)) : !rq_full)", "(c_we[h] ? 1'b1 : !rq_full)", "coh_bmc"),
     "coh_route": ("rv32i_coh.sv", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_rd] == HW'(h);", "c_rvalid[h] = m_rvalid && rq_n != '0 && rq[rq_wr] == HW'(h);", "coh_bmc"),
+    # the bus lock of one hart (COH), against lock.sby's lock_bmc. lock_rewait_after_walk is the
+    # 2026-12 two-hart xv6 hang: an amo back from the walker in L_HOLD waits for L_REQ for ever
+    "lock_rewait_after_walk": ("rv32i_datapath.sv",
+        "!(((lk_s == L_REQ && lk_gnt && lk_gnt_q) || lk_s == L_HOLD) && dr_ok)",
+        "!((lk_s == L_REQ && lk_gnt && lk_gnt_q) && dr_ok)", "lock_bmc"),
+    "lock_one_grant_cycle": ("rv32i_datapath.sv",
+        "(lk_s == L_REQ && lk_gnt && lk_gnt_q)", "(lk_s == L_REQ && lk_gnt)", "lock_bmc"),
+    "lock_kept_after_trap": ("rv32i_datapath.sv",
+        "else if (x_adv || !x_atom)                   lk_s <= L_IDLE;",
+        "else if (1'b0)                               lk_s <= L_IDLE;", "lock_bmc"),
+    "lock_no_wdone_wait": ("rv32i_datapath.sv",
+        "L_HOLD: if (lk_st)                                   lk_s <= L_PEND;",
+        "L_HOLD: if (lk_st)                                   lk_s <= L_IDLE;", "lock_bmc"),
     # F extension (F_EXT=1, docs/f_extension.md): the core's F tasks in isa.sby, the unit in fpu.sby
     "f_pend_wb": ("rv32i_datapath.sv", "pend_wb_q  <= emf_q && id_names(ex_mem_q.rd);", "pend_wb_q  <= 1'b0;", "f_insn_i0d0"),
     "f_no_bypass": ("rv32i_datapath.sv", "return (fw_v && fw_rd == r) ? fw_d : fregs[r];", "return fregs[r];", "f_reg_i0d0"),
@@ -292,14 +305,15 @@ def run(name):
     shutil.copytree(os.path.join(ROOT, "rtl"), os.path.join(tmp, "rtl"))
     os.mkdir(os.path.join(tmp, "formal"))
     for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
-              "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv"):
+              "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv", "lock.sby",
+              "rv32i_lock_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
     sby = ("mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
-           "fpu.sby" if task.startswith("fpu_") else "isa.sby")
+           "fpu.sby" if task.startswith("fpu_") else "lock.sby" if task.startswith("lock_") else "isa.sby")
     r = subprocess.run(["sby", "-f", sby, task], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
