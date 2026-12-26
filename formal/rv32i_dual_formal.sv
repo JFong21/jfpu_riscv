@@ -14,6 +14,11 @@
 //          lane 1 retired (or trapped) says its next pc is lane 1's pc, so insn_next on lane 0
 //          is the check that lane 1 was the right instruction to pair with it
 //   live   something retires at least every LIVE cycles
+//   imem   (CHK_IMEM) the word that retires (or traps) with a pc is the word the block RAM
+//          holds at that pc. The other checks let every fetch return any word, so on their
+//          own they can't see the fetch queue or the second port pair a word with the wrong
+//          pc (fb taking port 1's word, imem_addr2 not pc + 4, an entry written to the wrong
+//          slot). One watched address with one word, as riscv-formal's imem check does
 //   mem    the one data-bus access a pair makes belongs to its load/store lane, only a
 //          retiring load or store reaches the bus, and an instruction with no access has none
 //   trap   (TRAPS, CHK_TRAP) precise traps against a CSR shadow, as in rv32i_isa_formal:
@@ -40,7 +45,8 @@ module rv32i_dual_formal #(
     parameter bit CHK_PC        = 1,
     parameter bit TRAPS         = 0,
     parameter bit STALLS        = 0,
-    parameter bit CHK_TRAP      = 0
+    parameter bit CHK_TRAP      = 0,
+    parameter bit CHK_IMEM      = 0
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
@@ -248,7 +254,8 @@ module rv32i_dual_formal #(
     logic        wb_trap [2], wb_irq, wb_mwe, wb_mre, wb_ml;
     logic [3:0]  wb_cause;
     logic [2:0]  wb_mf3, wb_mip;
-    // no access recorded before reset ends (else a held bus in reset could keep a made-up one)
+    // (the bus record starts empty too: with STALLS the bus may hold from the first cycle, while
+    // the core is still in reset, and would otherwise keep whatever these flops started with)
     initial begin wb_trap[0] = 1'b0; wb_trap[1] = 1'b0; wb_mwe = 1'b0; wb_mre = 1'b0; end
     always @(posedge clk) if (!stall) begin
         for (int k = 0; k < 2; k++) begin
@@ -264,8 +271,8 @@ module rv32i_dual_formal #(
         wb_mip    <= mem_mip;
         wb_maddr  <= dmem_addr;
         wb_mwdata <= dmem_wdata;
-        wb_mwe    <= rst_n && dmem_we;
-        wb_mre    <= rst_n && dmem_re;
+        wb_mwe    <= dmem_we;
+        wb_mre    <= dmem_re;
         wb_mf3    <= funct3;
         wb_ml     <= mem_ml;
     end
@@ -368,6 +375,24 @@ module rv32i_dual_formal #(
         q_avail: assert(dut.av_q == dut.qc + dut.arr_n);
         q_room:  assert(dut.qc <= 4'(dut.QN));
         q_heads: assert(dut.hs0 == (8'd1 << dut.qh) && dut.hs1 == {dut.hs0[6:0], dut.hs0[7]});
+    end
+
+    // ---- imem: one watched address ia_c holding the word iw_c ----------------------------------
+    // (free constants: flops with no reset that reload themselves; read_slang drops anyconst)
+    logic [31:0] ia_c, iw_c, ia1_q, ia2_q;
+    always @(posedge clk) begin
+        ia_c  <= ia_c;
+        iw_c  <= iw_c;
+        ia1_q <= imem_addr;       // the block RAM's word comes a cycle after its address
+        ia2_q <= imem_addr2;
+    end
+    always @(*) if (CHK_IMEM) begin
+        if (ia1_q[31:2] == ia_c[31:2]) assume(imem_rdata  == iw_c);
+        if (ia2_q[31:2] == ia_c[31:2]) assume(imem_rdata2 == iw_c);
+    end
+    for (genvar k = 0; k < 2; k++) begin : g_imem
+        always @(*) if (CHK_IMEM && (rv[k] || tv[k]) && wb_pc[k][31:2] == ia_c[31:2])
+            imem_word: assert(wb_insn[k] == iw_c);
     end
 
     // ---- reg: one watched register, lane 0's write before lane 1's ----------------------------

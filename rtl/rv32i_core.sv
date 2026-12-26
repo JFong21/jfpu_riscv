@@ -162,6 +162,16 @@ module rv32i_core import rv32i_pkg::*; #(
         if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || COH))
             $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT or HARTS > 1");
     end
+    // the same ISSUE checks again at elaboration: a $fatal in an initial block only stops a
+    // simulation when it starts, while synthesis may skip it, so these stop the build itself
+    // (Verilator reports them as USERFATAL, which -Wno-fatal turns into a warning: the initial
+    // block above still stops its simulations)
+    if (ISSUE != 1 && ISSUE != 2) begin : g_issue_bad
+        $fatal(1, "rv32i_core: ISSUE must be 1 or 2");
+    end
+    if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || COH)) begin : g_dual_bad
+        $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT or HARTS > 1");
+    end
 
     logic  [31:0]   imem_addr;
     logic  [31:0]   imem_rdata;     // what fetch gets: the instruction memory's, or the cache's
