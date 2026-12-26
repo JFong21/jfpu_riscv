@@ -35,6 +35,9 @@ while read -r name dir; do
 done < <(join -v 2 <(ports "$W/gold.il") <(ports "$W/gate.il"))
 if [ -n "$TIE" ]; then echo "new ports in gate:$TIE"; synth gate "$TIE"; fi
 cd "$W"
+# the single-issue datapath sits in a generate block since the dual-issue option (g_single.dp, was
+# dp): the same names on both sides, so commits from before and after compare
+sed -i "s/g_single\.dp\./dp./g" gold.il gate.il
 yowasp-yosys -q -l eq.log -p "read_rtlil gold.il; read_rtlil gate.il; async2sync; opt -fast; memory; opt_clean; \
     equiv_make gold gate equiv; hierarchy -top equiv; equiv_simple -seq 3; equiv_induct -seq 3; equiv_status" > /dev/null
 grep -A2 "EQUIV_STATUS" eq.log | tail -1 || true

@@ -416,14 +416,16 @@ module rv32i_dual_formal #(
                                    (mbusy == 4'hf ? mbusy : mbusy + 4'd1);
     always @(posedge clk) nbusy <= (!rst_n || !dut.nnu_busy) ? 4'd0 : (stall || dut.load_use) ? nbusy :
                                    (nbusy == 4'hf ? nbusy : nbusy + 4'd1);
+    // (red, not redirect_any: rv32i_dual builds redirect_any from EX's contents and masks it with
+    // hold where it is used, so the effective redirect is red)
     always @(*) if ((CHK_PC || CHK_TRAP) && rst_n) begin
         if (dut.mdu_busy) begin
             mdu_live: assert(mbusy < 4'd5);
-            mdu_hold: assert(!dut.retire0 && !dut.retire1 && !dut.trap && !dut.redirect_any);
+            mdu_hold: assert(!dut.retire0 && !dut.retire1 && !dut.trap && !dut.red);
         end
         if (dut.nnu_busy) begin
             nn_live: assert(nbusy < 4'd6);
-            nn_hold: assert(!dut.retire0 && !dut.retire1 && !dut.trap && !dut.redirect_any);
+            nn_hold: assert(!dut.retire0 && !dut.retire1 && !dut.trap && !dut.red);
         end
     end
 

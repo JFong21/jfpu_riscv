@@ -63,8 +63,8 @@ In order, with a small branch predictor.
   two harts. See `docs/smp.md`
 
 - dual issue (`ISSUE = 2`, off by default): two lanes, two instructions fetched, issued and
-  retired a cycle, in order, with precise traps. 1.19x fewer cycles on CoreMark, 1.09x to 1.35x on
-  the SoC firmware. See `docs/dual_issue.md`
+  retired a cycle, in order, with precise traps. 1.23x fewer cycles on CoreMark, 1.06x to 1.43x on
+  the SoC firmware, at a slower clock (roughly the same run time, by open-source estimates). See `docs/dual_issue.md`
 
 ## Using it
 
