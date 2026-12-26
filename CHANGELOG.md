@@ -5,6 +5,14 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- dual issue (docs/dual_issue.md): **new parameter `ISSUE`** (default 1: the core as before,
+  proven by `formal/equiv.sh`, which now maps the datapath's `g_single` generate name). `ISSUE = 2`
+  builds `rv32i_dual`: two lanes, in order, a fetch queue (`QDEPTH`), pairing rules, precise traps
+  with two lanes, minstret +2 (`rv32i_csr` input `retire2`). New blocks `rv32i_regfile2`; new
+  `PORTS` on `rv32i_btb`, second read port on the instruction memory. `$fatal` for `ISSUE = 2` with
+  `IMEM_SYNC = 0`, `DEBUG`, caches, MMU, A, F or `HARTS > 1`. New `formal/dual.sby` (21 tasks,
+  `run_all.sh N dual`), `make -C dv dual-regress`. CoreMark 1.23x fewer cycles at a slower clock
+
 - fix, several harts (docs/smp.md): a translated amo or sc that missed in the data TLB after
   taking the bus lock came back from the walker and waited for the lock it already held, forever,
   keeping it from the other hart too (two-hart xv6 froze before its shell). It now goes on.
