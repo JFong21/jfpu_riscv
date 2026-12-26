@@ -218,6 +218,9 @@ module rv32i_dual import rv32i_pkg::*; #(
     // the queue: the arriving pair is written at the tail (fetch made sure it fits), and ID's
     // slots leave from the head. A redirect empties it
     assign n_pop = (hold || red || !sl_v[0]) ? 2'd0 : pair_ok ? 2'd2 : 2'd1;
+    // the new count, picked among precomputed ones (n_pop comes late, from pair_ok and hold)
+    logic [2:0] av_next;
+    assign av_next = (hold || !sl_v[0]) ? avail : pair_ok ? avail - 3'd2 : avail - 3'd1;
     logic [1:0] qt, qt1;
     assign qt  = qh + qc[1:0];
     assign qt1 = qt + 2'd1;
@@ -233,7 +236,7 @@ module rv32i_dual import rv32i_pkg::*; #(
             qc <= 3'd0;
         end else begin
             qh <= qh + n_pop;
-            qc <= avail - {1'b0, n_pop};
+            qc <= av_next;
         end
     end
 
@@ -530,11 +533,22 @@ module rv32i_dual import rv32i_pkg::*; #(
 
     // the redirect. Its selects are all early or flops: lane 1's trap and lane 0's redirect never
     // happen together, and ct_q (a flop) says whose branch or jump target it is
-    logic sys_redirect;
-    assign sys_redirect = irq_take || early_take0 || mret_take || replay0 || early_take1;
+    // They are built from EX's contents alone, without ex_go: a held EX redirects nothing
+    // (red = redirect_any && !hold in IF), so the bus wait, the busy units and load-use come in
+    // once, at the end, instead of through every trap term (they were the dual core's longest
+    // path: bus address -> stall -> ex_go -> trap -> redirect -> pc). Without a hold, each _e term
+    // is the _take one
+    logic sys_redirect, irq_e, early0_e, mret_e, replay_e, early1_e, l0_ok_e;
+    assign l0_ok_e  = x_q[0].v && !irq_pending && !x_q[0].bp_rp;
+    assign irq_e    = x_q[0].v && irq_pending;
+    assign early0_e = l0_ok_e && early0;
+    assign mret_e   = l0_ok_e && x_q[0].Mret;
+    assign replay_e = x_q[0].v && !irq_pending && x_q[0].bp_rp;
+    assign early1_e = l0_ok_e && !early0 && x_q[1].v && early1;
+    assign sys_redirect = irq_e || early0_e || mret_e || replay_e || early1_e;
     assign redirect_any = sys_redirect || bred[0] || bred[1];
     assign redirect_any_target =
-        (irq_take || early_take0 || mret_take || early_take1) ? (mret_take ? mepc : trap_vector) :
+        (irq_e || early0_e || mret_e || early1_e) ? (mret_e ? mepc : trap_vector) :
         x_q[0].bp_rp                                          ? x_q[0].pc :
         (ct_q ? br_mis[1] : br_mis[0])                        ? trap_vector :
         (ct_q ? x_q[1].bp_pt : x_q[0].bp_pt)                  ? (ct_q ? x_q[1].pc_plus_4 : x_q[0].pc_plus_4) :
