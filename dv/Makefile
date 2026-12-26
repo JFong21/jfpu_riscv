@@ -32,7 +32,10 @@ ifeq ($(CACHE),1)
 CACHE_CFG := _c$(ICACHE_SETS)x$(DCACHE_SETS)$(if $(filter 0,$(DC_WB)),wt,wb)
 CACHE_ARGS := -GICACHE_SETS=$(ICACHE_SETS) -GDCACHE_SETS=$(DCACHE_SETS) -GDC_WB=$(DC_WB)
 endif
-export CACHE CACHE_CFG
+# ISSUE=2: the dual-issue core (docs/dual_issue.md). Needs IMEM_SYNC=1; make -C dv dual-regress runs
+# both DMEM_SYNC settings
+ISSUE       ?= 1
+export CACHE CACHE_CFG ISSUE
 export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES DEBUG DBG_EPISODES
 
 REPO := $(abspath ..)
@@ -43,8 +46,8 @@ TOPLEVEL        := rv32i_tb_top
 MODULE          := test_core
 VERILOG_SOURCES := $(addprefix $(REPO)/,$(shell cat $(REPO)/rv32i_core.f)) \
                    $(abspath tb/cache_mem.sv) $(abspath tb/rv32i_tb_top.sv)
-CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(CACHE_CFG)$(if $(filter 1,$(DEBUG)),_dbg)
-EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) $(CACHE_ARGS) -Wno-fatal -Wno-lint -Wno-style
+CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(CACHE_CFG)$(if $(filter 1,$(DEBUG)),_dbg)$(if $(filter 2,$(ISSUE)),_dual)
+EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) -GISSUE=$(ISSUE) $(CACHE_ARGS) -Wno-fatal -Wno-lint -Wno-style
 EXTRA_ARGS      += $(VFLAGS)
 ifeq ($(VCOV),1)
 # line + toggle, and the branch points --coverage-line adds. Verilator 5.020 always
@@ -104,6 +107,13 @@ cache-regress: fw
 		DEBUG=1 TESTCASE=DebugTest || exit 1; \
 	$(call no_fail,i1d1_c8x4wb_dbg)
 
+# the dual-issue core (ISSUE=2): block-RAM fetch, both data memory styles
+dual-regress: fw
+	@for d in 0 1; do \
+		$(MAKE) --no-print-directory sim ISSUE=2 IMEM_SYNC=1 DMEM_SYNC=$$d || exit 1; \
+		$(call no_fail,i1d$${d}_dual); \
+	done
+
 cov-regress: fw
 	@rm -f build/cov/*.dat build/coverage_*.json; mkdir -p build/cov
 	@for cfg in "0 0" "0 1" "1 0" "1 1"; do set -- $$cfg; \
@@ -120,4 +130,4 @@ cov-report:
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: run fw dbg-regress cache-regress regress cov-regress cov-report
+.PHONY: run fw dbg-regress cache-regress dual-regress regress cov-regress cov-report

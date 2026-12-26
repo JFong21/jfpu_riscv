@@ -314,11 +314,17 @@ class RetireMonitor(uvm_component):
             if not self.active or not int(d.rst_n.value):
                 continue
             self._timer_check(d)
+            # (ISSUE=2: the second lane of a pair commits in the same EX cycle, and retires
+            # after the first)
             if int(d.tr_ex_ret.value):
+                self.ex_cycles.append(self.cycle)
+            if int(d.tr_ex_ret2.value):
                 self.ex_cycles.append(self.cycle)
             if int(d.tr_exc.value):
                 self.exc_cycles.append(self.cycle)
             if int(d.tr_ret.value):
+                self.retired += 1
+            if int(d.tr_ret2.value):
                 self.retired += 1
             if self.cov:
                 ev = int(d.cov_ev.value)
@@ -326,12 +332,16 @@ class RetireMonitor(uvm_component):
                     self.cov.sample_pipe(ev)
             if int(d.tr_irq.value) and self.sb:
                 # what retires ahead of it: everything through WB this cycle, plus MEM's
-                self.sb.interrupt(self.retired + int(d.tr_mem_v.value), int(d.tr_irq_pc.value),
+                self.sb.interrupt(self.retired + int(d.tr_mem_v.value) + int(d.tr_mem_v2.value),
+                                  int(d.tr_irq_pc.value),
                                   int(d.tr_irq_code.value), self.cycle)
             # WB before MEM: the register write is the older instruction, and a volatile
             # read has to be settled before the ISS steps anything that uses it
             if int(d.tr_rf_we.value):
                 self.ap.write(Event("rf", int(d.tr_rf_rd.value), int(d.tr_rf_data.value),
+                                    None, self.cycle))
+            if int(d.tr_rf_we2.value):
+                self.ap.write(Event("rf", int(d.tr_rf_rd2.value), int(d.tr_rf_data2.value),
                                     None, self.cycle))
             if int(d.tr_st_we.value):
                 self.ap.write(Event("st", int(d.tr_st_addr.value), int(d.tr_st_data.value),

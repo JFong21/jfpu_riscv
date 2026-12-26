@@ -89,6 +89,7 @@ module rv32i_csr import rv32i_pkg::*; #(
     input  logic        mret,
     input  logic        sret,          // MMU
     input  logic        retire,        // an instruction leaves EX for MEM: minstret counts it
+    input  logic        retire2,       // ... and a second one with it (ISSUE = 2; only with retire)
 
     input  logic        irq_soft,
     input  logic        irq_timer,
@@ -402,7 +403,7 @@ module rv32i_csr import rv32i_pkg::*; #(
 
             if (w_minstret)       minstret[31:0]  <= wd;
             else if (w_minstreth) minstret[63:32] <= wd;
-            else if (retire)      minstret        <= minstret + 64'd1;
+            else if (retire)      minstret        <= minstret + (retire2 ? 64'd2 : 64'd1);
         end
     end
 

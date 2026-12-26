@@ -49,6 +49,7 @@ def irq_rate(seed):
     return r / 10 if (os.environ.get("CACHE") or "0") == "1" else r
 WORDS = 1024
 CACHED = (os.environ.get("CACHE") or "0") == "1"
+DUAL = (os.environ.get("ISSUE") or "1") == "2"
 # firmware checks on exact cycle counts (mcycle deltas, a timer due in N ticks, the multiplier's
 # latency) don't hold when a cache miss can land between two instructions. In the cached configs
 # every program gets a non-zero word at SLOW_FLAG (tests/env/test.h), and those checks
@@ -71,7 +72,7 @@ class BaseTest(uvm_test):
         self.env = RV32IEnv("env", self)
         self.failures = []
         self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}" \
-                   + (os.environ.get("CACHE_CFG") or "")
+                   + (os.environ.get("CACHE_CFG") or "") + ("_dual" if DUAL else "")
         self.cov = Coverage(self.cfg)
         self.ran = 0
 
@@ -106,8 +107,8 @@ class BaseTest(uvm_test):
         for i, stage in enumerate(("IF/ID", "ID/EX", "EX/MEM", "MEM/WB")):
             if v >> i & 1:
                 why.append(f"{stage} valid during reset")
-        if int(u.dp.pc.value):
-            why.append(f"pc {int(u.dp.pc.value):#x} during reset")
+        if int(cocotb.top.tb_pc.value):
+            why.append(f"pc {int(cocotb.top.tb_pc.value):#x} during reset")
         return why
 
     async def reset_core(self, image, phase_ns=0, irq_rate=0.0, seed=0, wait=None):
@@ -127,7 +128,7 @@ class BaseTest(uvm_test):
             bad += self.reset_errors()
             await FallingEdge(d.clk)
         bad += self.reset_errors()
-        rf = d.u_core.dp.u_regfile.reg_list
+        rf = d.tb_rf
         dirty = [r for r in range(1, 32) if int(rf[r].value)]
         if dirty:
             bad.append(f"registers not cleared by reset: {['x%d' % r for r in dirty[:6]]}")
@@ -156,7 +157,7 @@ class BaseTest(uvm_test):
         why = list(sb.errors)
         if sb.tohost is None:
             why.append(f"timed out after {cycles} cycles, no tohost write")
-            why.append(f"at the end: pc {int(d.u_core.dp.pc.value):#x}, EX {int(d.tr_irq_pc.value):#x}, "
+            why.append(f"at the end: pc {int(d.tb_pc.value):#x}, EX {int(d.tr_irq_pc.value):#x}, "
                        f"valid (WB MEM EX ID) {int(d.tr_valid.value):04b}, "
                        f"mem_stall {int(d.tr_stall.value)}, {sb.iss.retired} retired, {sb.n_irq} interrupts")
         elif sb.tohost != 1 and not why:
@@ -166,7 +167,7 @@ class BaseTest(uvm_test):
         if leftover and not why:
             why.append(f"ISS events the core never produced: {leftover[:4]}")
         if not why:
-            rf = d.u_core.dp.u_regfile.reg_list
+            rf = d.tb_rf
             for r in range(1, 32):
                 got = int(rf[r].value)
                 if got != sb.iss.x[r]:
@@ -255,9 +256,9 @@ class ResetTest(BaseTest):
         if tgt == "during_wb_ack":
             return int(cocotb.top.wb_cyc_o.value) == 1 and int(cocotb.top.wb_stb_o.value) == 0
         if tgt == "during_stall":
-            return int(u.dp.load_use.value) == 1
+            return int(cocotb.top.tb_load_use.value) == 1
         if tgt == "during_redirect":
-            return int(u.dp.redirect_taken.value) == 1
+            return int(cocotb.top.tb_redirect.value) == 1
         if tgt == "during_bus_wait":
             return int(u.mem_stall.value) == 1
         return True
@@ -316,7 +317,7 @@ class DebugTest(BaseTest):
 
     async def debugger(self, dbg, rng, name):
         d, u, mon = cocotb.top, cocotb.top.u_core, self.env.mon
-        rf = u.dp.u_regfile.reg_list
+        rf = cocotb.top.tb_rf
         dmem = u.dm.u_base_mem.mem
         while True:
             await ClockCycles(d.clk, rng.choice([1, 5, 20, 60, 150, rng.randint(1, 600)]))

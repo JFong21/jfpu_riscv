@@ -86,7 +86,8 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter int          ITLB_ENTRIES = 8,              // instruction TLB, fully associative
     parameter int          DTLB_ENTRIES = 8,              // data TLB
     parameter int          HART_ID      = 0,              // mhartid
-    parameter int          HARTS        = 1               // > 1: coherent caches, bus lock, outside CLINT
+    parameter int          HARTS        = 1,              // > 1: coherent caches, bus lock, outside CLINT
+    parameter int          ISSUE        = 1               // 2: dual issue, rv32i_dual (docs/dual_issue.md)
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -154,6 +155,12 @@ module rv32i_core import rv32i_pkg::*; #(
         // several harts share memory through the caches: write-through, snooped (docs/smp.md)
         if (COH && (DCACHE_SETS == 0 || DC_WB || TIMER_EN))
             $fatal(1, "rv32i_core: HARTS > 1 needs the caches, DC_WB = 0 and TIMER_EN = 0 (rv32i_clint)");
+        // the dual-issue datapath (docs/dual_issue.md) fetches two words a cycle from a block-RAM
+        // instruction memory, and has none of the options below
+        if (ISSUE != 1 && ISSUE != 2)
+            $fatal(1, "rv32i_core: ISSUE must be 1 or 2");
+        if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || COH))
+            $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT or HARTS > 1");
     end
 
     logic  [31:0]   imem_addr;
@@ -256,11 +263,15 @@ module rv32i_core import rv32i_pkg::*; #(
         .read_data(ram_rdata)
     );
 
+    logic  [31:0]   imem_addr2, imem_rdata2;   // the second fetch slot (ISSUE = 2)
+
     rv32i_instr_mem #(.DEPTH(IMEM_WORDS), .SYNCHRONOUS(IMEM_SYNC), .HEXFILE(IMEM_HEXFILE),
-                      .WRITABLE(DEBUG))  u_instr_mem (
+                      .WRITABLE(DEBUG), .RD2(ISSUE == 2))  u_instr_mem (
         .clk       (clk       ),
         .addr      (imem_addr ),
         .instr     (tcm_rdata ),
+        .addr2     (imem_addr2),
+        .instr2    (imem_rdata2),
         .wr_addr   (imem_wr_addr),
         .wr_be     (imem_wr_be  ),
         .wr_data   (imem_wr_data)
@@ -444,60 +455,104 @@ module rv32i_core import rv32i_pkg::*; #(
         .wt_idle    (wt_idle    )
     );
 
-    rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
-                     .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
-                     .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED), .MMU(MMU), .A_EXT(A_EXT),
-                     .ITLB_ENTRIES(ITLB_ENTRIES), .DTLB_ENTRIES(DTLB_ENTRIES),
-                     .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
-                     .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
-                     .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
-                     .F_EXT(F_EXT)) dp (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .imem_addr  (imem_addr),
-        .imem_rdata (imem_rdata),
-        .dmem_addr  (dp_addr),
-        .dmem_wdata (dp_wdata),
-        .dmem_re    (dp_re),
-        .dmem_we    (dp_we),
-        .dmem_rdata (dmem_rdata),
-        .funct3     (dp_funct3),
-        .mem_stall  (mem_stall),
-        .irq_soft   (irq_soft),
-        .irq_timer  (irq_timer),
-        .irq_ext    (irq_ext_i),
-        .mtime      (mtime),
-        .dbg_halt_req   (d_halt_req  ),
-        .dbg_resume_req (dp_resume_req),
-        .dbg_halted     (d_halted    ),
-        .dbg_resume_ack (d_resume_ack),
-        .dbg_reg_req    (d_reg_req   ),
-        .dbg_reg_wr     (d_reg_wr    ),
-        .dbg_reg_addr   (d_reg_addr  ),
-        .dbg_reg_wdata  (d_reg_wdata ),
-        .dbg_reg_ack    (d_reg_ack   ),
-        .dbg_reg_err    (d_reg_err   ),
-        .dbg_reg_rdata  (d_reg_rdata ),
-        .if_miss        (if_miss     ),
-        .if_fill_req    (if_fill_req ),
-        .if_fill_addr   (if_fill_addr),
-        .if_issue       (if_issue    ),
-        .fence_mem      (fence_mem   ),
-        .if_xl          (if_xl       ),
-        .if_pa          (if_pa       ),
-        .w_req          (w_req       ),
-        .w_addr         (w_addr      ),
-        .w_ack          (w_ack       ),
-        .w_slot         (w_slot      ),
-        .w_rdata        (dmem_rdata  ),
-        .lk_req         (dp_lk_req   ),
-        .lk_gnt         (lk_gnt_i    ),
-        .lk_st          (dp_lk_st    ),
-        .lk_wdone       (dc_valid && dc_we && dc_ready),
-        .snp_v          (snp_v       ),
-        .snp_line       (snp_line_i  ),
-        .wt_idle        (wt_idle     )
-    );
+    generate
+        if (ISSUE == 2) begin : g_dual
+            // two instructions a cycle (docs/dual_issue.md). None of the options it lacks is
+            // built (checked above), so their datapath outputs are constants
+            rv32i_dual #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
+                         .BTB_ENTRIES(BTB_ENTRIES), .HART_ID(HART_ID)) dp (
+                .clk        (clk),
+                .rst_n      (rst_n),
+                .imem_addr  (imem_addr),
+                .imem_rdata (imem_rdata),
+                .imem_addr2 (imem_addr2),
+                .imem_rdata2(imem_rdata2),
+                .dmem_addr  (dp_addr),
+                .dmem_wdata (dp_wdata),
+                .dmem_re    (dp_re),
+                .dmem_we    (dp_we),
+                .dmem_rdata (dmem_rdata),
+                .funct3     (dp_funct3),
+                .mem_stall  (mem_stall),
+                .irq_soft   (irq_soft),
+                .irq_timer  (irq_timer),
+                .irq_ext    (irq_ext_i),
+                .mtime      (mtime)
+            );
+            assign d_halted     = 1'b0;
+            assign d_resume_ack = 1'b0;
+            assign d_reg_ack    = 1'b0;
+            assign d_reg_err    = 1'b0;
+            assign d_reg_rdata  = '0;
+            assign if_fill_req  = 1'b0;
+            assign if_fill_addr = '0;
+            assign if_issue     = 1'b0;
+            assign fence_mem    = 1'b0;
+            assign if_xl        = 1'b0;
+            assign if_pa        = '0;
+            assign w_req        = 1'b0;
+            assign w_addr       = '0;
+            assign w_slot       = 1'b0;
+            assign dp_lk_req    = 1'b0;
+            assign dp_lk_st     = 1'b0;
+        end else begin : g_single
+            assign imem_addr2 = '0;
+        rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
+                         .BTB_ENTRIES(BTB_ENTRIES), .DEBUG(DEBUG),
+                         .ICACHE(ICACHE_SETS > 0), .FENCEI(CACHED), .MMU(MMU), .A_EXT(A_EXT),
+                         .ITLB_ENTRIES(ITLB_ENTRIES), .DTLB_ENTRIES(DTLB_ENTRIES),
+                         .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
+                         .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
+                         .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
+                         .F_EXT(F_EXT)) dp (
+            .clk        (clk),
+            .rst_n      (rst_n),
+            .imem_addr  (imem_addr),
+            .imem_rdata (imem_rdata),
+            .dmem_addr  (dp_addr),
+            .dmem_wdata (dp_wdata),
+            .dmem_re    (dp_re),
+            .dmem_we    (dp_we),
+            .dmem_rdata (dmem_rdata),
+            .funct3     (dp_funct3),
+            .mem_stall  (mem_stall),
+            .irq_soft   (irq_soft),
+            .irq_timer  (irq_timer),
+            .irq_ext    (irq_ext_i),
+            .mtime      (mtime),
+            .dbg_halt_req   (d_halt_req  ),
+            .dbg_resume_req (dp_resume_req),
+            .dbg_halted     (d_halted    ),
+            .dbg_resume_ack (d_resume_ack),
+            .dbg_reg_req    (d_reg_req   ),
+            .dbg_reg_wr     (d_reg_wr    ),
+            .dbg_reg_addr   (d_reg_addr  ),
+            .dbg_reg_wdata  (d_reg_wdata ),
+            .dbg_reg_ack    (d_reg_ack   ),
+            .dbg_reg_err    (d_reg_err   ),
+            .dbg_reg_rdata  (d_reg_rdata ),
+            .if_miss        (if_miss     ),
+            .if_fill_req    (if_fill_req ),
+            .if_fill_addr   (if_fill_addr),
+            .if_issue       (if_issue    ),
+            .fence_mem      (fence_mem   ),
+            .if_xl          (if_xl       ),
+            .if_pa          (if_pa       ),
+            .w_req          (w_req       ),
+            .w_addr         (w_addr      ),
+            .w_ack          (w_ack       ),
+            .w_slot         (w_slot      ),
+            .w_rdata        (dmem_rdata  ),
+            .lk_req         (dp_lk_req   ),
+            .lk_gnt         (lk_gnt_i    ),
+            .lk_st          (dp_lk_st    ),
+            .lk_wdone       (dc_valid && dc_we && dc_ready),
+            .snp_v          (snp_v       ),
+            .snp_line       (snp_line_i  ),
+            .wt_idle        (wt_idle     )
+        );
+        end
+    endgenerate
 
     // ---- several harts (docs/smp.md): the datapath keeps the lock after the locked amo's or
     // sc's store has gone down the pipe until the data cache's write of it is taken for memory.
