@@ -208,9 +208,12 @@ module rv32i_dual import rv32i_pkg::*; #(
     logic sl_v [2];
     logic [1:0] qh1;
     assign qh1 = qh + 2'd1;
+    // (the selects are flops of their own, set with qc, so the instruction words reach decode
+    // through the fewest levels)
+    logic s0_q, s1_q, s1_fa;        // slot 0 from the queue; slot 1 from the queue / from fa
     always_comb begin
-        sl[0]   = qc != 3'd0 ? q[qh] : fa;
-        sl[1]   = qc >= 3'd2 ? q[qh1] : qc == 3'd1 ? fa : fb;
+        sl[0]   = s0_q ? q[qh] : fa;
+        sl[1]   = s1_q ? q[qh1] : s1_fa ? fa : fb;
         sl_v[0] = avail >= 3'd1;
         sl_v[1] = avail >= 3'd2;
     end
@@ -232,11 +235,16 @@ module rv32i_dual import rv32i_pkg::*; #(
         if (!rst_n) begin
             qh <= 2'd0;
             qc <= 3'd0;
+            {s0_q, s1_q, s1_fa} <= 3'b000;
         end else if (red) begin
             qc <= 3'd0;
+            {s0_q, s1_q, s1_fa} <= 3'b000;
         end else begin
             qh <= qh + n_pop;
             qc <= av_next;
+            s0_q  <= av_next != 3'd0;
+            s1_q  <= av_next >= 3'd2;
+            s1_fa <= av_next == 3'd1;
         end
     end
 
@@ -391,7 +399,17 @@ module rv32i_dual import rv32i_pkg::*; #(
                 ct_q   <= 1'b0;
             end else begin
                 x_q[0] <= x_d[0];
-                x_q[1] <= pair_ok ? x_d[1] : '0;
+                // lane 1 takes slot 1's fields whatever happens; only the bits that make it do
+                // something are cleared when it doesn't issue (pair_ok comes late: a narrow mux)
+                x_q[1]          <= x_d[1];
+                x_q[1].v        <= pair_ok;
+                x_q[1].RegWrite <= pair_ok && x_d[1].RegWrite;
+                x_q[1].MemRead  <= pair_ok && x_d[1].MemRead;
+                x_q[1].MemWrite <= pair_ok && x_d[1].MemWrite;
+                x_q[1].Branch   <= pair_ok && x_d[1].Branch;
+                x_q[1].Jump     <= pair_ok && x_d[1].Jump;
+                x_q[1].Mdu      <= pair_ok && x_d[1].Mdu;
+                x_q[1].bp_pt    <= pair_ok && x_d[1].bp_pt;
                 ml_q   <= pair_ok && is_mem[1];
                 md_q   <= pair_ok && Mdu[1];
                 ct_q   <= pair_ok && is_ct[1];
