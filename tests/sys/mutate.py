@@ -91,11 +91,21 @@ MUTANTS = {
         "(fetch || !sum)", "(!sum)", 30),
     "u_counters_free": ("rv32i_control_unit.sv",
         "(is_m || cnt_ok)", "1'b1", 31),
+    # built as one of two harts (COH below): an amo or sc that took the bus lock, missed in the
+    # TLB and came back from the walker waits for the lock again, which it already holds (the
+    # bug that froze two-hart xv6: docs/smp.md)
+    "lk_rewait_after_walk": ("rv32i_datapath.sv",
+        "!(((lk_s == L_REQ && lk_gnt && lk_gnt_q) || lk_s == L_HOLD) && dr_ok)",
+        "!((lk_s == L_REQ && lk_gnt && lk_gnt_q) && dr_ok)", 14, "coh"),
 }
+
+# a mutant marked "coh" is built as hart 0 of two (the core's sys-coh-test model): tb_sys grants
+# the bus lock itself
+COH = ["-GHARTS=2", "-GDC_WB=0", "-GTIMER_EN=0"]
 
 
 def run(name):
-    f, old, new, sub = MUTANTS[name]
+    f, old, new, sub, *kind = MUTANTS[name]
     tmp = tempfile.mkdtemp(prefix=f"sysmut_{name}_")
     try:
         shutil.copytree(os.path.join(ROOT, "rtl"), os.path.join(tmp, "rtl"))
@@ -110,14 +120,14 @@ def run(name):
              "--public-flat-rw", "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module",
              "rv32i_core", "-Mdir", os.path.join(tmp, "obj"), "+define+RV_TRACE",
              "-GIMEM_SYNC=1", "-GDMEM_SYNC=1", "-GICACHE_SETS=256", "-GDCACHE_SETS=256",
-             "-GMMU=1", "-GA_EXT=1", *files, os.path.join(ROOT, "tb", "tb_sys.cpp"),
+             "-GMMU=1", "-GA_EXT=1", *(COH if kind == ["coh"] else []), *files, os.path.join(ROOT, "tb", "tb_sys.cpp"),
              "-o", "sys_sim"], capture_output=True, text=True)
         if b.returncode:
             return name, sub, "BUILD FAILED", ""
         sim = os.path.join(tmp, "obj", "sys_sim")
         out = []
         for args in ([], ["+rand"]):
-            r = subprocess.run([sim, "+quiet", *args, ELF], capture_output=True, text=True,
+            r = subprocess.run([sim, "+quiet", "+timeout=5000000", *args, ELF], capture_output=True, text=True,
                                timeout=600)
             out.append((r.returncode, (r.stdout + r.stderr).strip().splitlines()[-1:]))
         caught = all(rc != 0 for rc, _ in out)

@@ -1,0 +1,53 @@
+# The bus lock of one hart (COH = 1) through translation, traps, interrupts and debug halts,
+# against an environment that answers within bounds (rv32i_lock_formal.sv, docs/smp.md).
+#   lock_bmc    BMC from reset to depth 64, bit-level (ABC, ~20 s): every lock check, including
+#               lk_live, the lock never held or asked for N = 40 cycles in a row. What mutate.py
+#               runs (lock_* mutants). The longest legal run BMC finds is 24-27 cycles (an amo
+#               that walks the page table with the lock held); the first lock request comes
+#               about 12 cycles after reset, so a stuck hart reaches 40 well inside depth 64
+#   lock_cover  an amo walks with the lock held and then stores, a trap while it is held, a
+#               halt after the lock was used, a 24-cycle run (yices, ~1 min)
+# BMC, not a proof: a hart stuck only after a longer prefix (more than ~12 cycles of setup)
+# isn't covered. k-induction on the whole datapath isn't practical without many more invariants.
+[tasks]
+lock_bmc
+lock_cover
+
+[options]
+lock_bmc: mode bmc
+lock_bmc: depth 64
+lock_cover: mode cover
+lock_cover: depth 40
+
+[engines]
+lock_bmc: abc bmc3
+lock_cover: smtbmc yices
+[script]
+read_slang -j 1 -D FORMAL rv32i_pkg.sv rv32i_pipe_if_id.sv rv32i_pipe_id_ex.sv rv32i_pipe_ex_mem.sv rv32i_pipe_mem_wb.sv rv32i_csr.sv rv32i_control_unit.sv rv32i_pc_reg.sv rv32i_regfile.sv rv32i_imm_gen.sv rv32i_target_adder.sv rv32i_pc_mux.sv rv32i_alu.sv rv32i_wb_mux.sv rv32i_branch_unit.sv rv32i_forwarding_unit.sv rv32i_hazard_unit.sv rv32i_mdu.sv rv32i_nnu.sv rv32i_btb.sv rv32i_fpu.sv rv32i_mmu.sv rv32i_datapath.sv rv32i_lock_formal.sv --top rv32i_lock_formal
+prep -top rv32i_lock_formal
+
+[files]
+rv32i_lock_formal.sv
+../rtl/rv32i_pkg.sv
+../rtl/rv32i_pipe_if_id.sv
+../rtl/rv32i_pipe_id_ex.sv
+../rtl/rv32i_pipe_ex_mem.sv
+../rtl/rv32i_pipe_mem_wb.sv
+../rtl/rv32i_csr.sv
+../rtl/rv32i_control_unit.sv
+../rtl/rv32i_pc_reg.sv
+../rtl/rv32i_regfile.sv
+../rtl/rv32i_imm_gen.sv
+../rtl/rv32i_target_adder.sv
+../rtl/rv32i_pc_mux.sv
+../rtl/rv32i_alu.sv
+../rtl/rv32i_wb_mux.sv
+../rtl/rv32i_branch_unit.sv
+../rtl/rv32i_forwarding_unit.sv
+../rtl/rv32i_hazard_unit.sv
+../rtl/rv32i_mdu.sv
+../rtl/rv32i_nnu.sv
+../rtl/rv32i_btb.sv
+../rtl/rv32i_fpu.sv
+../rtl/rv32i_mmu.sv
+../rtl/rv32i_datapath.sv

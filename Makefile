@@ -22,6 +22,7 @@
 #   make test                 # every module testbench, then rv32i_datapath,
 #                              # rv32i_core and the firmware suite under all
 #                              # four memory configs; non-zero exit on any fail
+#   make sys-coh-test         # sys-test on the core built as one of two harts (bus lock)
 #   make sys-ftest            # riscv-tests with the F extension (rv32uf p and v too)
 #   make debug-test           # JTAG debug: stock OpenOCD + GDB debug the core in
 #                              # simulation (tests/debug, docs/debug.md); takes
@@ -297,6 +298,15 @@ sys-test: sys-sim
 sys-ftest:
 	$(MAKE) sys-sim VARIANT=_f SYS_PARAMS='-GF_EXT=1 $(SYS_PARAMS)'
 	RVF=1 tests/sys/riscv_tests.sh $(SIM_DIR)/sys_obj_f/sys_sim $(SYS_ARGS)
+
+# the same core as one hart of a multi-hart build (HARTS=2: write-through data cache, the bus lock
+# for amo/sc, rv32i_clint's timer inputs; docs/smp.md), alone on tb_sys, which grants the lock
+# itself (+rand: after a random delay). Everything sys-test runs: the v environment's amos and
+# mmu.S's atomics in S and U mode take TLB misses with the lock held
+.PHONY: sys-coh-test
+sys-coh-test:
+	$(MAKE) sys-sim VARIANT=_coh SYS_PARAMS='-GHARTS=2 -GDC_WB=0 -GTIMER_EN=0 $(SYS_PARAMS)'
+	tests/sys/riscv_tests.sh $(SIM_DIR)/sys_obj_coh/sys_sim $(SYS_ARGS)
 
 # the same core with DEBUG=1, and tb_sys's own JTAG debugger: tests/sys/debug/*.S (a debugger's
 # satp write flushes the TLBs)

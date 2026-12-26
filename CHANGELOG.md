@@ -5,6 +5,16 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- fix, several harts (docs/smp.md): a translated amo or sc that missed in the data TLB after
+  taking the bus lock came back from the walker and waited for the lock it already held, forever,
+  keeping it from the other hart too (two-hart xv6 froze before its shell). It now goes on.
+  `HARTS = 1` was never affected. New `make sys-coh-test` (sys-test on a `HARTS=2` core, the lock
+  granted by `tb_sys`) and mutant `lk_rewait_after_walk` in `tests/sys/mutate.py`; `tb_sys`
+  prints `gp` (the subtest) when a test gives no result. New `formal/lock.sby`: BMC of one
+  hart's lock FSM (with the MMU, traps, interrupts, debug halts) against a bounded environment;
+  the lock is never held 40 cycles in a row, nor while halted, and is kept from the check to the
+  store's write. Fails on the old rule; 4 `lock_*` mutants in `formal/mutate.py`
+
 - single-precision floating point (docs/f_extension.md): **new parameter `F_EXT`** (default 0:
   the core as before, proven by `formal/equiv.sh`). New block `rv32i_fpu` (every F instruction,
   IEEE 754 with all rounding modes, flags, subnormals and fused multiply-add; multi-cycle in
