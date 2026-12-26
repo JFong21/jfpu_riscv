@@ -375,9 +375,11 @@ module rv32i_dual import rv32i_pkg::*; #(
     // lane. While EX holds, both lanes take what WB writes to their sources (operand refresh,
     // as rv32i_datapath does for a load; here for every hold, since the other instruction of a
     // pair may sit in EX while an M instruction works and the forwarding paths drain meanwhile)
-    logic id_ex_en, id_ex_bub;
+    logic id_ex_en, id_ex_bub, go0, go1;
     assign id_ex_en  = !hold;
     assign id_ex_bub = redirect_any;
+    assign go0       = !id_ex_bub;
+    assign go1       = !id_ex_bub && pair_ok;
 
     function automatic lane_t refresh(input lane_t l, input wl_t w0, input logic [31:0] d0,
                                       input wl_t w1, input logic [31:0] d1);
@@ -397,29 +399,35 @@ module rv32i_dual import rv32i_pkg::*; #(
             md_q   <= 1'b0;
             ct_q   <= 1'b0;
         end else if (id_ex_en) begin
-            if (id_ex_bub) begin
-                x_q[0] <= '0;
-                x_q[1] <= '0;
-                ml_q   <= 1'b0;
-                md_q   <= 1'b0;
-                ct_q   <= 1'b0;
-            end else begin
-                x_q[0] <= x_d[0];
-                // lane 1 takes slot 1's fields whatever happens; only the bits that make it do
-                // something are cleared when it doesn't issue (pair_ok comes late: a narrow mux)
-                x_q[1]          <= x_d[1];
-                x_q[1].v        <= pair_ok;
-                x_q[1].RegWrite <= pair_ok && x_d[1].RegWrite;
-                x_q[1].MemRead  <= pair_ok && x_d[1].MemRead;
-                x_q[1].MemWrite <= pair_ok && x_d[1].MemWrite;
-                x_q[1].Branch   <= pair_ok && x_d[1].Branch;
-                x_q[1].Jump     <= pair_ok && x_d[1].Jump;
-                x_q[1].Mdu      <= pair_ok && x_d[1].Mdu;
-                x_q[1].bp_pt    <= pair_ok && x_d[1].bp_pt;
-                ml_q   <= pair_ok && is_mem[1];
-                md_q   <= pair_ok && Mdu[1];
-                ct_q   <= pair_ok && is_ct[1];
-            end
+            // each lane takes its slot's fields whatever happens; only the bits that make it do
+            // something are cleared for a bubble (a redirect) or a lane 1 that doesn't issue.
+            // Both come late (the branch compare, pair_ok), so they drive a narrow mux
+            x_q[0]           <= x_d[0];
+            x_q[0].v         <= go0 && x_d[0].v;
+            x_q[0].RegWrite  <= go0 && x_d[0].RegWrite;
+            x_q[0].MemRead   <= go0 && x_d[0].MemRead;
+            x_q[0].MemWrite  <= go0 && x_d[0].MemWrite;
+            x_q[0].Branch    <= go0 && x_d[0].Branch;
+            x_q[0].Jump      <= go0 && x_d[0].Jump;
+            x_q[0].Mdu       <= go0 && x_d[0].Mdu;
+            x_q[0].Nn        <= go0 && x_d[0].Nn;
+            x_q[0].Csr       <= go0 && x_d[0].Csr;
+            x_q[0].Mret      <= go0 && x_d[0].Mret;
+            x_q[0].Trap      <= go0 && x_d[0].Trap;
+            x_q[0].bp_pt     <= go0 && x_d[0].bp_pt;
+            x_q[0].bp_rp     <= go0 && x_d[0].bp_rp;
+            x_q[1]           <= x_d[1];
+            x_q[1].v         <= go1;
+            x_q[1].RegWrite  <= go1 && x_d[1].RegWrite;
+            x_q[1].MemRead   <= go1 && x_d[1].MemRead;
+            x_q[1].MemWrite  <= go1 && x_d[1].MemWrite;
+            x_q[1].Branch    <= go1 && x_d[1].Branch;
+            x_q[1].Jump      <= go1 && x_d[1].Jump;
+            x_q[1].Mdu       <= go1 && x_d[1].Mdu;
+            x_q[1].bp_pt     <= go1 && x_d[1].bp_pt;
+            ml_q             <= go1 && is_mem[1];
+            md_q             <= go1 && Mdu[1];
+            ct_q             <= go1 && is_ct[1];
         end else if (!mem_stall) begin
             x_q[0] <= refresh(x_q[0], w_q[0], wb_data[0], w_q[1], wb_data[1]);
             x_q[1] <= refresh(x_q[1], w_q[0], wb_data[0], w_q[1], wb_data[1]);
