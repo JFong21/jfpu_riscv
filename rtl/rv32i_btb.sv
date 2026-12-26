@@ -20,7 +20,9 @@
 // what is about to change.
 
 module rv32i_btb #(
-    parameter int ENTRIES = 32          // a power of two, at least 2
+    parameter int ENTRIES = 32,         // a power of two, at least 2
+    parameter int PORTS   = 1           // 2: a second lookup (pc2), for the dual-issue core's
+                                        // second fetch slot. Same table, another read of it
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -32,6 +34,14 @@ module rv32i_btb #(
     output logic [1:0]  ctr,
     output logic [18:0] off,            // imm[20:2]
     output logic [31:0] target,         // pc + imm
+
+    // the second lookup (PORTS = 2), the same outputs for pc2
+    input  logic [31:0] pc2,
+    output logic        hit2,
+    output logic        taken2,
+    output logic [1:0]  ctr2,
+    output logic [18:0] off2,
+    output logic [31:0] target2,
 
     // update, from EX (registered here)
     input  logic        upd_en,         // write an entry, or drop one
@@ -92,5 +102,25 @@ module rv32i_btb #(
     assign ctr    = r_ent.ctr;
     assign off    = r_ent.off;
     assign target = pc + {{11{r_ent.off[18]}}, r_ent.off, 2'b00};
+
+    generate
+        if (PORTS > 1) begin : g_port2
+            logic [IDX-1:0] r_idx2;
+            entry_t         r_ent2;
+            assign r_idx2  = pc2[IDX+1:2];
+            assign r_ent2  = mem[r_idx2];
+            assign hit2    = valid[r_idx2] && (r_ent2.tag == pc2[31:IDX+2]) && !(w_en && w_idx == r_idx2);
+            assign taken2  = hit2 && r_ent2.ctr[1];
+            assign ctr2    = r_ent2.ctr;
+            assign off2    = r_ent2.off;
+            assign target2 = pc2 + {{11{r_ent2.off[18]}}, r_ent2.off, 2'b00};
+        end else begin : g_no_port2
+            assign hit2    = 1'b0;
+            assign taken2  = 1'b0;
+            assign ctr2    = 2'b00;
+            assign off2    = '0;
+            assign target2 = '0;
+        end
+    endgenerate
 
 endmodule

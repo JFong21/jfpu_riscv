@@ -5,14 +5,17 @@ module rv32i_base_mem #(
     parameter DEPTH       = 1024,
     parameter SYNCHRONOUS = 0,
     parameter HEXFILE     = "",
-    parameter WR_PORT     = 0
+    parameter WR_PORT     = 0,
+    parameter RD2         = 0     // a second read port (the dual-issue core fetches two words)
 )(
     input  logic                      clk,
     input  logic [$clog2(DEPTH)-1:0]  word_addr,
     input  logic [$clog2(DEPTH)-1:0]  wr_word_addr,    // WR_PORT only
     input  logic [3:0]                byte_we,     // one bit per byte lane
     input  logic [31:0]               write_data,
-    output logic [31:0]               read_data
+    output logic [31:0]               read_data,
+    input  logic [$clog2(DEPTH)-1:0]  word_addr2,      // RD2 only
+    output logic [31:0]               read_data2
 );
 
     logic [31:0] mem [0:DEPTH-1] /* verilator public */;
@@ -40,6 +43,15 @@ module rv32i_base_mem #(
             end
         end else begin : g_async
             assign read_data = mem[word_addr];
+        end
+        if (RD2 && SYNCHRONOUS) begin : g_sync2
+            always_ff @(posedge clk) begin
+                read_data2 <= mem[word_addr2];
+            end
+        end else if (RD2) begin : g_async2
+            assign read_data2 = mem[word_addr2];
+        end else begin : g_no_rd2
+            assign read_data2 = '0;
         end
     endgenerate
 

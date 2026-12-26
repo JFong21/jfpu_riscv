@@ -36,7 +36,7 @@ static void check(uint32_t got, uint32_t expected, const char* name) {
 
 // reg_list is [1:31] in Verilog, but C++ storage is 0-based - xN is at index N-1.
 static uint32_t reg(Vrv32i_core* dut, int n) {
-    return n == 0 ? 0 : dut->rootp->rv32i_core->dp->u_regfile->reg_list[n - 1];
+    return n == 0 ? 0 : dut->rootp->rv32i_core->g_single__DOT__dp->u_regfile->reg_list[n - 1];
 }
 
 static void load_program(Vrv32i_core* dut, const char* path) {

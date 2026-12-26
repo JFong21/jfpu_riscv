@@ -27,7 +27,9 @@ module rv32i_data_mem import rv32i_pkg::*; #(
         .wr_word_addr(word_addr),
         .byte_we    (MemWrite ? store_lanes(funct3, byte_offset) : 4'b0000),
         .write_data (store_align(funct3, byte_offset, write_data)),
-        .read_data  (current_word)
+        .read_data  (current_word),
+        .word_addr2 ('0),
+        .read_data2 ()
     );
 
     // the extend has to use the funct3/offset that went in with the address

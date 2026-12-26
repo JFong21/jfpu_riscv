@@ -126,7 +126,7 @@ static bool lk_gnt = false;         // the bus lock's grant (HARTS > 1)
 static void tick(Vrv32i_core* dut) {
     // the datapath's flop forms of the multi-cycle path's decisions (xm_q, xb_q) must agree
     // with the direct ones every cycle
-    auto* dp = dut->rootp->rv32i_core->dp;
+    auto* dp = dut->rootp->rv32i_core->g_single__DOT__dp;
     if (!flop_fail && (dp->xmem != dp->xmem_ref || dp->xm_busy != dp->xm_busy_ref)) {
         printf("  cycle %llu: xmem %d/%d xm_busy %d/%d (flop/direct)\n", (unsigned long long)cycles,
                dp->xmem, dp->xmem_ref, dp->xm_busy, dp->xm_busy_ref);
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
         rc = 1;
         // gp: the subtest number, in tests/sys and riscv-tests alike
         printf("  FAIL  %-28s no result after %llu cycles (gp %u)\n", name, (unsigned long long)cycles,
-               core->dp->u_regfile->reg_list[3 - 1]);   // reg_list is [1:31]
+               core->g_single__DOT__dp->u_regfile->reg_list[3 - 1]);   // reg_list is [1:31]
     }
     if (tfp) { tfp->close(); delete tfp; }
     delete dut;
