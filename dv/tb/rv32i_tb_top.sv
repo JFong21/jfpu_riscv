@@ -180,7 +180,7 @@ module rv32i_tb_top #(
         assign tr_st_data  = u_core.g_dual.dp.mm_wdata;
         assign tr_st_funct3 = u_core.g_dual.dp.mm_f3;
         assign tr_valid    = {u_core.g_dual.dp.w_q[0].v, u_core.g_dual.dp.m_q[0].v,
-                              u_core.g_dual.dp.x_q[0].v, u_core.g_dual.dp.s_q[0].v};
+                              u_core.g_dual.dp.x_q[0].v, u_core.g_dual.dp.sl_v[0]};
         assign tr_irq      = u_core.g_dual.dp.irq_take;
         assign tr_irq_code = u_core.g_dual.dp.irq_code;
         assign tr_irq_pc   = u_core.g_dual.dp.x_q[0].pc;

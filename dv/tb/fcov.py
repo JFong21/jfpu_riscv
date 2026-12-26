@@ -338,7 +338,7 @@ class Coverage:
     # ------------------------------------------------------------ bin list
     @staticmethod
     def all_bins(cfg="i0d0"):
-        dsync = "d1" if cfg.endswith("d1") else "d0"
+        dsync = "d1" if cfg.replace("_dual", "").endswith("d1") else "d0"
         b = [f"op:{n}" for n in ALL_OPS]
         for n in R_NAMES:
             b += [f"{n}:rd_x0", f"{n}:rs1_x0", f"{n}:rs2_x0", f"{n}:rd_eq_rs1", f"{n}:rs1_eq_rs2"]
@@ -856,7 +856,7 @@ class Coverage:
             low = v & -v
             e = PIPE_EVENTS[low.bit_length() - 1]
             H[f"pipe:{e}"] += 1
-            why = ILLEGAL.get(e) or ILLEGAL_CFG.get(self.cfg[-2:], {}).get(e)
+            why = ILLEGAL.get(e) or ILLEGAL_CFG.get(self.cfg.replace("_dual", "")[-2:], {}).get(e)
             if why and len(self.illegal) < 10:
                 self.illegal.append(f"pipe:{e}: {why}")
             v ^= low

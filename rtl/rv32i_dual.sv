@@ -3,7 +3,7 @@
 // (docs/dual_issue.md). Same five stages, same rules for traps, interrupts, load-use, the M
 // unit, the branch predictor and the bus; this header only says what is different.
 //
-// Two slots, two lanes. IF/ID holds a pair of instructions, slot 0 the older. ID decides how
+// Two slots, two lanes. ID takes a pair of instructions from the fetch queue, slot 0 the older. ID decides how
 // many leave this cycle (n, 0 to 2): slot 0 goes to lane 0, and slot 1 to lane 1 if the pair may
 // issue together. Each lane has its own ALU, branch compare and jump-target adder, forwarding
 // muxes and pipeline registers (lane0_*/lane1_* in ID/EX, EX/MEM, MEM/WB). The things there is
@@ -20,14 +20,16 @@
 //   - if slot 1 is a load or store, slot 0 is not a branch or jump: so whenever lane 1 can trap,
 //     lane 0 is not something that redirects, and the redirect select stays early (see "traps")
 //   - slot 1's branch prediction is usable (no replay in lane 1)
-// and a predicted-taken slot 0 has no slot 1 at all: what follows it in fetch order isn't next.
+// The queue holds the predicted path, so a branch predicted taken can pair with the instruction
+// at its target.
 //
 // Fetch: the instruction memory has two read ports (rv32i_instr_mem RD2). IF reads pc and
-// pc + 4, and the branch predictor looks both up (rv32i_btb PORTS = 2). When only slot 0 issues,
-// slot 1 has to become the next slot 0: the ports then read slot 1's pc and pc (the address
-// after the pair) instead ("re-steer"), so the next pair is the old slot 1 and the one after it.
-// With a block-RAM instruction memory the read register is IF/ID's instruction field, as on the
-// single-issue core, and a hold re-reads the pair's own pcs.
+// pc + 4, and the branch predictor looks both up (rv32i_btb PORTS = 2). The words go into a
+// 4-entry fetch queue, and ID takes its slots from the queue's head (or straight from the block
+// RAM when the queue is short). So the fetch address depends only on flops and on EX's
+// redirect, never on how many instructions ID issues: that decision comes late in the cycle,
+// from decoding two raw instruction words, and steering fetch with it was the dual core's
+// longest path (guide 48).
 //
 // Traps stay precise. An interrupt goes on the pair as a whole (both killed, mepc = lane 0's pc),
 // like the single-issue core takes it on the instruction in EX. An exception in lane 0 kills
@@ -71,13 +73,6 @@ module rv32i_dual import rv32i_pkg::*; #(
     localparam logic [31:0] NOP = 32'h0000_0013;
 
     // ------------------------------------------------------------------ pipeline records
-    typedef struct packed {
-        logic        v;
-        logic [31:0] pc;
-        logic        bp_hit, bp_taken;
-        logic [1:0]  bp_ctr;
-        logic [18:0] bp_off;
-    } slot_t;                       // IF/ID, one slot (the instruction is the BRAM's register)
 
     typedef struct packed {
         logic        v;
@@ -101,9 +96,8 @@ module rv32i_dual import rv32i_pkg::*; #(
         logic [31:0] res;
     } wl_t;                         // EX/MEM and MEM/WB, one lane (ld: a load, data in WB)
 
-    slot_t       s_q [2], s_d [2];
     lane_t       x_q [2], x_d [2];
-    wl_t         m_q [2], m_d [2], w_q [2], w_d [2];
+    wl_t         m_q [2], m_d [2], w_q [2];
     logic        ml_q, md_q, ct_q;  // which lane holds the load/store, M op, branch/jump
     // EX/MEM's memory access (the load/store lane's)
     logic        mm_re, mm_we;
@@ -113,7 +107,7 @@ module rv32i_dual import rv32i_pkg::*; #(
     // ------------------------------------------------------------------ control signals
     logic        hold, load_use, ex_busy, mdu_busy, nnu_busy, redirect_any;
     logic [31:0] redirect_any_target;
-    logic        pair_ok, resteer;
+    logic        pair_ok;
     logic [31:0] wb_data [2];
 
     // ------------------------------------------------------------------ IF
@@ -147,53 +141,99 @@ module rv32i_dual import rv32i_pkg::*; #(
         end
     endgenerate
 
-    // the next pc and the IF/ID slots, by what ID does this cycle:
-    //   hold      nothing moves: re-read the pair (the BRAM's register is the instruction)
-    //   redirect  EX sends fetch elsewhere; IF/ID empties
-    //   resteer   only slot 0 issues and slot 1 is valid: slot 1 becomes slot 0, and the word at
-    //             pc (what follows it) slot 1, unless slot 1 was predicted taken (then pc already
-    //             holds its target, and slot 1 stays empty this time)
-    //   otherwise the pair at pc, pc + 4, as predicted
+    // Fetch runs ahead of ID through a small queue (QN entries), so the address fetch sends to
+    // the block RAM never waits on ID's pairing decision: that decision only moves the queue's
+    // head. Each cycle fetch reads pc and pc + 4 if the queue is sure to have room for both
+    // (counting the pair arriving from last cycle's fetch, and assuming ID takes nothing), and
+    // goes on at the predicted next pc. A word predicted taken ends its fetch: the one after it
+    // is dropped and the next fetch is at the target, so the queue holds the predicted path
+    // and a taken branch can pair with the instruction at its target.
+    // ID takes its two slots from the head of the queue, or straight from the arriving pair
+    // when the queue has fewer than two (so a redirect still costs two cycles, as before).
+    localparam int QN = 4;
+    typedef struct packed {
+        logic [31:0] pc, instr;
+        logic        bp_hit, bp_taken;
+        logic [1:0]  bp_ctr;
+        logic [18:0] bp_off;
+    } fe_t;
+    fe_t         q [QN];
+    logic [1:0]  qh;                // head
+    logic [2:0]  qc;                // entries held
+    logic        f_v;               // a fetch from last cycle arrives now
+    fe_t         fa, fb;            // the arriving pair (fb only when fa wasn't predicted taken)
+    logic [31:0] f_pc;
+    logic        fa_hit, fa_taken, fb_hit, fb_taken;
+    logic [1:0]  fa_ctr, fb_ctr;
+    logic [18:0] fa_off, fb_off;
+    logic [2:0]  arr_n, avail;
+    logic        fetch_en, red;
+    logic [1:0]  n_pop;
+
+    assign red      = redirect_any && !hold;              // a held EX redirects nothing
+    assign arr_n    = !f_v ? 3'd0 : fa_taken ? 3'd1 : 3'd2;
+    assign avail    = qc + arr_n;
+    assign fetch_en = qc + arr_n <= 3'(QN - 2);
+
     logic [31:0] pc_next;
     always_comb begin
-        if (hold)               pc_next = pc;
-        else if (redirect_any)  pc_next = redirect_any_target;
-        else if (resteer)       pc_next = s_q[1].bp_taken ? pc : la_taken ? la_target : pc4;
-        else                    pc_next = la_taken ? la_target : lb_taken ? lb_target : pc8;
+        if (red)            pc_next = redirect_any_target;
+        else if (!fetch_en) pc_next = pc;
+        else                pc_next = la_taken ? la_target : lb_taken ? lb_target : pc8;
     end
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) pc <= 32'd0;
         else        pc <= pc_next;
 
-    // the read addresses don't care about a redirect (IF/ID is flushed then)
-    assign imem_addr  = hold ? s_q[0].pc : resteer ? s_q[1].pc : pc;
-    assign imem_addr2 = hold ? s_q[1].pc : resteer ? pc        : pc4;
+    assign imem_addr  = pc;
+    assign imem_addr2 = pc4;
 
+    // what fetch looked up, a cycle later with its words
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) f_v <= 1'b0;
+        else        f_v <= fetch_en && !red;
+    end
+    always_ff @(posedge clk) begin
+        f_pc <= pc;
+        {fa_hit, fa_taken, fa_ctr, fa_off} <= {la_hit, la_taken, la_ctr, la_off};
+        {fb_hit, fb_taken, fb_ctr, fb_off} <= {lb_hit, lb_taken, lb_ctr, lb_off};
+    end
+    assign fa = '{pc: f_pc,         instr: imem_rdata,  bp_hit: fa_hit, bp_taken: fa_taken,
+                  bp_ctr: fa_ctr, bp_off: fa_off};
+    assign fb = '{pc: f_pc + 32'd4, instr: imem_rdata2, bp_hit: fb_hit, bp_taken: fb_taken,
+                  bp_ctr: fb_ctr, bp_off: fb_off};
+
+    // ID's two slots: the queue's head, then the arriving pair
+    fe_t  sl [2];
+    logic sl_v [2];
+    logic [1:0] qh1;
+    assign qh1 = qh + 2'd1;
     always_comb begin
-        s_d = s_q;
-        if (hold) begin
-            s_d = s_q;
-        end else if (redirect_any) begin
-            s_d[0].v = 1'b0;
-            s_d[1].v = 1'b0;
-        end else if (resteer) begin
-            s_d[0]   = s_q[1];
-            s_d[1]   = '{v: !s_q[1].bp_taken, pc: pc, bp_hit: la_hit, bp_taken: la_taken,
-                         bp_ctr: la_ctr, bp_off: la_off};
-        end else begin
-            s_d[0]   = '{v: 1'b1, pc: pc, bp_hit: la_hit, bp_taken: la_taken,
-                         bp_ctr: la_ctr, bp_off: la_off};
-            s_d[1]   = '{v: !la_taken, pc: pc4, bp_hit: lb_hit, bp_taken: lb_taken,
-                         bp_ctr: lb_ctr, bp_off: lb_off};
-        end
+        sl[0]   = qc != 3'd0 ? q[qh] : fa;
+        sl[1]   = qc >= 3'd2 ? q[qh1] : qc == 3'd1 ? fa : fb;
+        sl_v[0] = avail >= 3'd1;
+        sl_v[1] = avail >= 3'd2;
+    end
+
+    // the queue: the arriving pair is written at the tail (fetch made sure it fits), and ID's
+    // slots leave from the head. A redirect empties it
+    assign n_pop = (hold || red || !sl_v[0]) ? 2'd0 : pair_ok ? 2'd2 : 2'd1;
+    logic [1:0] qt, qt1;
+    assign qt  = qh + qc[1:0];
+    assign qt1 = qt + 2'd1;
+    always_ff @(posedge clk) begin
+        if (arr_n != 3'd0) q[qt]  <= fa;
+        if (arr_n == 3'd2) q[qt1] <= fb;
     end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            s_q[0] <= '0;
-            s_q[1] <= '0;
+            qh <= 2'd0;
+            qc <= 3'd0;
+        end else if (red) begin
+            qc <= 3'd0;
         end else begin
-            s_q[0] <= s_d[0];
-            s_q[1] <= s_d[1];
+            qh <= qh + n_pop;
+            qc <= avail - {1'b0, n_pop};
         end
     end
 
@@ -210,10 +250,10 @@ module rv32i_dual import rv32i_pkg::*; #(
     logic [1:0]  priv;
     logic [2:0]  cnt_en;
 
-    assign id_raw[0]   = imem_rdata;
-    assign id_raw[1]   = imem_rdata2;
-    assign id_instr[0] = s_q[0].v ? imem_rdata  : NOP;
-    assign id_instr[1] = s_q[1].v ? imem_rdata2 : NOP;
+    assign id_raw[0]   = sl[0].instr;
+    assign id_raw[1]   = sl[1].instr;
+    assign id_instr[0] = sl_v[0] ? sl[0].instr : NOP;
+    assign id_instr[1] = sl_v[1] ? sl[1].instr : NOP;
 
     for (genvar k = 0; k < 2; k++) begin : g_dec
         logic Sret_u, Sfence_u, CsrFl_u, Amo_u, Fpu_u, FpWr_u, FpLd_u, FpSt_u, FpAny_u, FpDyn_u;
@@ -244,8 +284,8 @@ module rv32i_dual import rv32i_pkg::*; #(
         assign isj  = id_instr[k][6:0] == OP_JAL;
         assign bimm = {{9{id_instr[k][31]}}, id_instr[k][7], id_instr[k][30:25], id_instr[k][11:8]};
         assign jimm = {id_instr[k][31], id_instr[k][19:12], id_instr[k][20], id_instr[k][30:21]};
-        assign bp_ok[k] = (isb && bimm[20:2] == s_q[k].bp_off && !bimm[1]) ||
-                          (isj && jimm[20:2] == s_q[k].bp_off && !jimm[1]);
+        assign bp_ok[k] = (isb && bimm[20:2] == sl[k].bp_off && !bimm[1]) ||
+                          (isj && jimm[20:2] == sl[k].bp_off && !jimm[1]);
 
         assign solo[k]   = id_instr[k][6:0] == OP_SYSTEM || id_instr[k][6:0] == OP_FENCE ||
                            id_instr[k][6:0] == OP_CUSTOM0 || Illegal[k];
@@ -257,9 +297,9 @@ module rv32i_dual import rv32i_pkg::*; #(
 
         // what this slot puts into its ID/EX lane
         assign x_d[k] = '{
-            v:         s_q[k].v,
-            pc:        s_q[k].pc,
-            pc_plus_4: s_q[k].pc + 32'd4,
+            v:         sl_v[k],
+            pc:        sl[k].pc,
+            pc_plus_4: sl[k].pc + 32'd4,
             rs1_val:   rv[2*k],
             rs2_val:   rv[2*k+1],
             imm:       imm[k],
@@ -287,11 +327,11 @@ module rv32i_dual import rv32i_pkg::*; #(
             Mret:      k == 0 && Mret[k],
             Trap:      k == 0 && (Illegal[k] || Ecall[k] || Ebreak[k]),
             TrapCause: Illegal[k] ? EXC_ILLEGAL : Ebreak[k] ? EXC_EBREAK : EXC_ECALL,
-            bp_hit:    s_q[k].bp_hit,
-            bp_pt:     s_q[k].bp_taken &&  bp_ok[k],
-            bp_rp:     k == 0 && s_q[k].bp_taken && !bp_ok[k],
+            bp_hit:    sl[k].bp_hit,
+            bp_pt:     sl[k].bp_taken &&  bp_ok[k],
+            bp_rp:     k == 0 && sl[k].bp_taken && !bp_ok[k],
             bp_ok:     bp_ok[k],
-            bp_ctr:    s_q[k].bp_ctr
+            bp_ctr:    sl[k].bp_ctr
         };
     end
 
@@ -302,12 +342,10 @@ module rv32i_dual import rv32i_pkg::*; #(
                   (uses_rs2[1] && id_raw[1][24:20] == id_instr[0][11:7]));
     assign waw = RegWrite[0] && RegWrite[1] && id_instr[0][11:7] != 5'd0 &&
                  id_instr[0][11:7] == id_instr[1][11:7];
-    assign pair_ok = s_q[1].v && !solo[0] && !solo[1] &&
+    assign pair_ok = sl_v[1] && !solo[0] && !solo[1] &&
                      !(is_mem[0] && is_mem[1]) && !(Mdu[0] && Mdu[1]) && !(is_ct[0] && is_ct[1]) &&
                      !(is_mem[1] && is_ct[0]) && !raw && !waw &&
-                     !(s_q[1].bp_taken && !bp_ok[1]);
-    // slot 1 waits for the next cycle, as slot 0
-    assign resteer = s_q[1].v && !pair_ok;
+                     !(sl[1].bp_taken && !bp_ok[1]);
 
     rv32i_regfile2 u_regfile (
         .clk (clk), .rst_n (rst_n),
@@ -386,7 +424,7 @@ module rv32i_dual import rv32i_pkg::*; #(
                ((l.uses_rs1 && w.rd == l.rs1) || (l.uses_rs2 && w.rd == l.rs2));
     endfunction
 
-    logic [31:0] op_a [2], op_b [2], alu_y [2], tgt [2], ex_res [2], ea_sum [2];
+    logic [31:0] op_a [2], op_b [2], alu_y [2], tgt [2], ex_res [2];
     logic        bred [2], rtaken [2], ls_mis [2], jmp_mis [2], br_mis [2];
     logic [1:0]  ea [2];
     logic [31:0] csr_rdata, mdu_result, nnu_result;
@@ -681,6 +719,47 @@ module rv32i_dual import rv32i_pkg::*; #(
     end
     assign wb_data[0] = w_q[0].WBSel == 2'b01 ? dmem_rdata : w_q[0].res;
     assign wb_data[1] = w_q[1].WBSel == 2'b01 ? dmem_rdata : w_q[1].res;
+
+`ifdef DUAL_STATS
+    // simulation only: where the issue slots go, printed at the end (docs/dual_issue.md). Each
+    // cycle ID either holds (and why), issues 0 (empty), 1 (and why not 2) or 2
+    longint st_cyc, st_n2, st_n1, st_n0, st_hold_lu, st_hold_busy, st_hold_stall, st_red, st_ret;
+    longint st_solo, st_mem2, st_md2, st_ct2, st_memct, st_raw, st_waw, st_rp, st_nos1, st_empty;
+    initial begin
+        st_cyc = 0; st_n2 = 0; st_n1 = 0; st_n0 = 0; st_hold_lu = 0; st_hold_busy = 0; st_ret = 0;
+        st_hold_stall = 0; st_red = 0; st_solo = 0; st_mem2 = 0; st_md2 = 0; st_ct2 = 0;
+        st_memct = 0; st_raw = 0; st_waw = 0; st_rp = 0; st_nos1 = 0; st_empty = 0;
+    end
+    always_ff @(posedge clk) if (rst_n) begin
+        st_cyc <= st_cyc + 1;
+        st_ret <= st_ret + longint'(retire0) + longint'(retire1);
+        if (mem_stall)                 st_hold_stall <= st_hold_stall + 1;
+        else if (ex_busy)              st_hold_busy  <= st_hold_busy + 1;
+        else if (load_use)             st_hold_lu    <= st_hold_lu + 1;
+        else if (redirect_any)         st_red        <= st_red + 1;
+        else if (!sl_v[0])             st_empty      <= st_empty + 1;
+        else if (pair_ok)              st_n2         <= st_n2 + 1;
+        else begin
+            st_n1 <= st_n1 + 1;
+            if (!sl_v[1])                               st_nos1  <= st_nos1 + 1;
+            else if (solo[0] || solo[1])                st_solo  <= st_solo + 1;
+            else if (raw)                               st_raw   <= st_raw + 1;
+            else if (is_mem[0] && is_mem[1])            st_mem2  <= st_mem2 + 1;
+            else if (is_ct[0] && is_ct[1])              st_ct2   <= st_ct2 + 1;
+            else if (is_mem[1] && is_ct[0])             st_memct <= st_memct + 1;
+            else if (Mdu[0] && Mdu[1])                  st_md2   <= st_md2 + 1;
+            else if (waw)                               st_waw   <= st_waw + 1;
+            else                                        st_rp    <= st_rp + 1;
+        end
+    end
+    final begin
+        $display("DUAL_STATS cycles %0d retired %0d (IPC %0.3f)", st_cyc, st_ret, real'(st_ret) / real'(st_cyc));
+        $display("DUAL_STATS ID: issued 2 %0d, issued 1 %0d, empty %0d, redirect %0d, held: load-use %0d, busy %0d, bus %0d",
+                 st_n2, st_n1, st_empty, st_red, st_hold_lu, st_hold_busy, st_hold_stall);
+        $display("DUAL_STATS issued 1 because: no slot 1 %0d, solo %0d, RAW %0d, two mem %0d, two branch %0d, branch+mem %0d, two M %0d, WAW %0d, replay %0d",
+                 st_nos1, st_solo, st_raw, st_mem2, st_ct2, st_memct, st_md2, st_waw, st_rp);
+    end
+`endif
 
 `ifdef RV_TRACE
     // simulation only: every instruction that retires (lane 0 first: program order), every trap

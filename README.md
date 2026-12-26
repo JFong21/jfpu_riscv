@@ -62,6 +62,10 @@ In order, with a small branch predictor.
   CLINT (`rv32i_clint`) for per-hart timers and inter-processor interrupts. The SoC boots xv6 on
   two harts. See `docs/smp.md`
 
+- dual issue (`ISSUE = 2`, off by default): two lanes, two instructions fetched, issued and
+  retired a cycle, in order, with precise traps. 1.19x fewer cycles on CoreMark, 1.09x to 1.35x on
+  the SoC firmware. See `docs/dual_issue.md`
+
 ## Using it
 
 `rv32i_core` is the block. Ports are `clk`, `rst_n`, `irq_ext_i` (the machine external
@@ -81,6 +85,7 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `NN_EXT` | 1 | the neural-network instructions (custom-0, `rv32i_nnu`), `docs/nn_extension.md` |
 | `F_EXT` | 0 | the F extension (single-precision floating point, `rv32i_fpu`), `docs/f_extension.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
+| `ISSUE` | 1 | 2 = dual-issue (`rv32i_dual`: two instructions a cycle, in order). Needs `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = 0`, `HARTS = 1`, `docs/dual_issue.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
 | `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |

@@ -5,3 +5,6 @@ mmu_*/
 mmu/
 fpu_*/
 fpu/
+dual_*/
+dual/
+results_dual.txt
