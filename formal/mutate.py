@@ -355,6 +355,23 @@ MUTANTS = {
     "dual_fb_word": ("rv32i_dual.sv",
         "instr: imem_rdata2, bp_hit: fb_hit",
         "instr: imem_rdata,  bp_hit: fb_hit", "dual:imem_d0"),
+    # vector loads and stores (rv32i_vec), against vls.sby's instruction shapes (prefix vls:)
+    # the review's VS rule bug class: a segment load killed on field 1 of element vstart
+    "vls_no_wrote": ("rv32i_vec.sv", "if (l_issue && !stall && !l_store) wrote_q <= 1'b1;",
+        "if (1'b0) wrote_q <= 1'b1;", "vls:ld_seg2_xl"),
+    # an interrupt with a full slot reports the element being prepared, not the slot's
+    "vls_stop_vk": ("rv32i_vec.sv", "vk_q   <= s_v ? s_ei[6:0] : li_q[6:0];",
+        "vk_q   <= li_q[6:0];", "vls:ld_e32"),
+    # masked-off elements accessed anyway (element by element)
+    "vls_no_mask": ("rv32i_vec.sv", "        l_act    = vm_q[0];", "        l_act    = 1'b1;", "vls:ld_str_m"),
+    # a misaligned element reports the physical address in mtval
+    "vls_tval_pa": ("rv32i_vec.sv", "fault(l_store ? EXC_SMISALIGN : EXC_LMISALIGN, s_ei, s_pva);",
+        "fault(l_store ? EXC_SMISALIGN : EXC_LMISALIGN, s_ei, s_pa);", "vls:st_str_xl"),
+    # segment fields: the second field's register is the first one's
+    "vls_field_reg": ("rv32i_vec.sv", "l_rf     = dq.vd + 5'(lf_q << dq.fl);", "l_rf     = dq.vd;", "vls:ld_seg2_m"),
+    # a page fault reported for the element after the one translated
+    "vls_pf_elem": ("rv32i_vec.sv", "else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei, l_pva);",
+        "else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei + 8'd1, l_pva);", "vls:ld_ff_m"),
 }
 
 
@@ -365,15 +382,16 @@ def run(name):
     os.mkdir(os.path.join(tmp, "formal"))
     for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
               "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv", "lock.sby",
-              "rv32i_lock_formal.sv", "dual.sby", "files_dual.f", "rv32i_dual_formal.sv"):
+              "rv32i_lock_formal.sv", "dual.sby", "files_dual.f", "rv32i_dual_formal.sv",
+              "vls.sby", "rv32i_vls_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    sby = ("dual.sby" if task.startswith("dual:") else "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
+    sby = ("vls.sby" if task.startswith("vls:") else "dual.sby" if task.startswith("dual:") else "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
            "fpu.sby" if task.startswith("fpu_") else "lock.sby" if task.startswith("lock_") else "isa.sby")
-    r = subprocess.run(["sby", "-f", sby, task.removeprefix("dual:")], cwd=os.path.join(tmp, "formal"),
+    r = subprocess.run(["sby", "-f", sby, task.removeprefix("dual:").removeprefix("vls:")], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
     if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby

@@ -130,6 +130,7 @@ module rv32i_csr import rv32i_pkg::*; #(
     input  logic        v_retire,      // a vector instruction retires: vstart = 0, VS Dirty
     input  logic        v_kill,        // a vector instruction is killed (trap, debug, replay): vstart = v_vk
     input  logic [6:0]  v_vk,
+    input  logic        v_wrote,       // ... after one of its load micro-ops went down
     input  logic        v_setvl,       // with v_retire: vl, vtype, vill take these
     input  logic [7:0]  v_nvl,
     input  logic [7:0]  v_nvtype,
@@ -672,11 +673,13 @@ module rv32i_csr import rv32i_pkg::*; #(
                         end
                     end
                     // a load or store killed part way (trap, interrupt, debug halt) has
-                    // written the elements before v_vk: the state changed, so VS is Dirty
-                    // (otherwise an OS that skips saving Clean state would lose them)
+                    // written the elements before v_vk, and a load maybe some fields of
+                    // element v_vk (a segment load whose field 1 faults): the state changed,
+                    // so VS is Dirty (otherwise an OS that skips saving Clean state would
+                    // lose them)
                     if (v_kill) begin
                         vstart_r <= v_vk;
-                        if (v_vk != vstart_r) vs_r <= 2'b11;
+                        if (v_vk != vstart_r || v_wrote) vs_r <= 2'b11;
                     end
                     if (v_sat)  vxsat_r  <= 1'b1;     // (CSR accesses wait for the engine)
                     if (w_vstart) vstart_r <= wd[6:0];

@@ -5,6 +5,14 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- vector unit timing (docs/vector.md "Size and timing"): `V_EXT = 1` core ~23 -> ~13.5 ns
+  estimated (Yosys 0.60), 21.7k LUTs, 26 DSPs. Costs one cycle per load/store and reduction, one
+  at the start of an indexed access and one per divide element (`tests/vec/vcycles.sh`).
+  **Fix**: a segment load that wrote field 0 of element `vstart` and faulted on field 1 left VS
+  Clean; `rv32i_vec` has a new output `wrote` and `rv32i_csr` a new input `v_wrote` (VS Dirty if
+  `vstart` moved or the unit wrote). New `formal/vls.sby` (15 load/store shapes + cover) and six
+  `vls_` mutants. `V_EXT = 0` unchanged (`formal/equiv.sh`).
+
 - dual issue (docs/dual_issue.md): **new parameter `ISSUE`** (default 1: the core as before,
   proven by `formal/equiv.sh`, which now maps the datapath's `g_single` generate name). `ISSUE = 2`
   builds `rv32i_dual`: two lanes, in order, a fetch queue (`QDEPTH`), pairing rules, precise traps

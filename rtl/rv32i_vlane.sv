@@ -59,41 +59,57 @@ module rv32i_vlane import rv32i_pkg::*; #(
         return r[X-1:0];
     endfunction
 
-    // the rounding increment for shifting v right by d (d < width of v)
-    function automatic logic rnd(input logic [P2-1:0] v, input int unsigned d, input logic [1:0] mode);
-        logic hi, below, any;
+    // the rounding increment for shifting v right by d (d < width of v). The bits below d (and
+    // below d-1) come from a thermometer of d, not from (1 << d) - 1, which is a carry chain the
+    // width of v
+    function automatic logic rnd(input logic [P2-1:0] v, input logic [6:0] d, input logic [1:0] mode);
+        logic hi, below, any, vd;
         logic [P2-1:0] mlow, mall;
-        if (d == 0) return 1'b0;
-        mall  = (P2'(1) << d) - P2'(1);          // bits below d
-        mlow  = (P2'(1) << (d - 1)) - P2'(1);    // bits below d-1
-        hi    = v[d-1];
+        if (d == 7'd0) return 1'b0;
+        for (int i = 0; i < P2; i++) begin
+            mall[i] = 7'(i) < d;                 // bits below d
+            mlow[i] = 7'(i) + 7'd1 < d;          // bits below d-1
+        end
+        hi    = v[d - 7'd1];
+        vd    = d < 7'(P2) ? v[d] : 1'b0;
         below = |(v & mlow);
         any   = |(v & mall);
         case (mode)
             2'd0:    return hi;                                // rnu
-            2'd1:    return hi && (below || v[d]);             // rne
+            2'd1:    return hi && (below || vd);               // rne
             2'd2:    return 1'b0;                              // rdn
-            default: return !v[d] && any;                      // rod
+            default: return !vd && any;                        // rod
         endcase
     endfunction
 
-    // clip a value to EEW e, signed or not; sat says it had to
+    // clip a value to N bits (N a constant at each call), signed or not; sat says it had to.
+    // The bounds are tests on the bits above N, not compares against shifted constants
+    function automatic logic [X:0] clipn(input logic signed [X:0] v, input int N, input logic s,
+                                         output logic sat_o);
+        logic [X:0] u, hi, lo;
+        logic       over, under;
+        u = v;
+        if (s) begin
+            over  = !u[X] && ((u >> (N - 1)) != '0);      // v >= 2^(N-1)
+            under =  u[X] && ((~u >> (N - 1)) != '0);     // v < -2^(N-1)
+            hi    = (X+1)'((64'd1 << (N - 1)) - 64'd1);
+            lo    = (X+1)'(-(64'sd1 <<< (N - 1)));
+        end else begin
+            over  = !u[X] && ((u >> N) != '0);            // v >= 2^N
+            under =  u[X];                                // v < 0
+            hi    = (X+1)'((64'd1 << N) - 64'd1);
+            lo    = '0;
+        end
+        sat_o = over || under;
+        return over ? hi : under ? lo : u;
+    endfunction
     function automatic logic [X:0] clip(input logic signed [X:0] v, input logic [1:0] e,
                                         input logic s, output logic sat_o);
-        logic signed [X:0] lo, hi;
-        int unsigned n;
-        n  = 8 << e;
-        if (s) begin
-            hi = (X+1)'((64'sd1 <<< (n - 1)) - 1);
-            lo = -(X+1)'(64'sd1 <<< (n - 1));
-        end else begin
-            hi = (X+1)'((64'd1 << n) - 1);
-            lo = '0;
-        end
-        sat_o = 1'b0;
-        if (v > hi) begin sat_o = 1'b1; return hi; end
-        if (v < lo) begin sat_o = 1'b1; return lo; end
-        return v;
+        case (e)
+            2'd0:    return clipn(v, 8, s, sat_o);
+            2'd1:    return clipn(v, 16, s, sat_o);
+            default: return clipn(v, 32, s, sat_o);
+        endcase
     endfunction
 
     // ---- stage A
@@ -112,9 +128,16 @@ module rv32i_vlane import rv32i_pkg::*; #(
     assign xc = ext(c, ed, 1'b1);
     assign nsew = 8 << es;
 
+    // vadc's carry and vsbc's borrow go in as the adders' carry-in (not a second adder after)
+    logic          cin, bin;
+    logic [X+1:0]  sum_t, dif_t;
+    assign cin   = (op == VL_ADC || op == VL_MADC) && m;
+    assign bin   = (op == VL_SBC || op == VL_MSBC) && m;
+    assign sum_t = {(X+1)'(xa), 1'b1} + {(X+1)'(xb), cin};      // xa + xb + cin
+    assign dif_t = {(X+1)'(xa), 1'b1} + {~(X+1)'(xb), !bin};    // xa - xb - bin
     always_comb begin
-        sum   = (X+1)'(xa) + (X+1)'(xb);
-        dif   = (X+1)'(xa) - (X+1)'(xb);
+        sum   = sum_t[X+1:1];
+        dif   = dif_t[X+1:1];
         lt    = dif[X];                 // exact on the extended values: signed or unsigned
         eq    = xa == xb;
         // narrowing shifts (a is 2 x SEW wide) use log2(2 x SEW) bits of the amount
@@ -144,11 +167,11 @@ module rv32i_vlane import rv32i_pkg::*; #(
             VL_MV:    ra = (X+1)'(xb);
             VL_EXT:   ra = (X+1)'(xa);
             VL_VID:   ra = (X+1)'(idx);
-            VL_ADC:   ra = sum + (X+1)'(m);
-            VL_SBC:   ra = dif - (X+1)'(m);
+            VL_ADC:   ra = sum;
+            VL_SBC:   ra = dif;
             // carry/borrow out of SEW bits: a and b are zero-extended for these
-            VL_MADC:  begin ra = sum + (X+1)'(m); rm = ra[nsew]; end
-            VL_MSBC:  begin ra = dif - (X+1)'(m); rm = ra[X]; end
+            VL_MADC:  begin ra = sum; rm = ra[nsew]; end
+            VL_MSBC:  begin ra = dif; rm = ra[X]; end
             VL_SEQ:   rm = eq;
             VL_SNE:   rm = !eq;
             VL_SLT:   rm = lt;
@@ -159,13 +182,13 @@ module rv32i_vlane import rv32i_pkg::*; #(
             // averaging add/subtract: (a +- b) >> 1, rounded by vxrm
             VL_AADD, VL_ASUB: begin
                 shv   = P2'($signed(op == VL_AADD ? sum : dif));
-                r_inc = rnd(shv, 1, vxrm);
+                r_inc = rnd(shv, 7'd1, vxrm);
                 ra    = (X+1)'($signed(shv) >>> 1);
             end
             // scaling shifts and narrowing clips: a >> shamt, rounded (stage B adds r_inc)
             VL_SSR, VL_NCLIP: begin
                 shv   = P2'(xa);
-                r_inc = rnd(shv, shamt, vxrm);
+                r_inc = rnd(shv, 7'(shamt), vxrm);
                 ra    = (X+1)'(xa) >>> shamt;
             end
             default:  ra = sum;
@@ -221,7 +244,7 @@ module rv32i_vlane import rv32i_pkg::*; #(
             VL_NMSAC, VL_NMSUB: begin acc = (P2+1)'(add_q) - (P2+1)'(prod_q); rb = (X+1)'(acc); end
             // vsmul: (a * b) >> (SEW-1), rounded, clipped (only -2^(SEW-1) squared overflows)
             VL_SMUL: begin
-                sm_inc = rnd(P2'(prod_q), nb - 1, vxrm_q);
+                sm_inc = rnd(P2'(prod_q), 7'(nb - 1), vxrm_q);
                 sm_sh  = prod_q >>> (nb - 1);
                 rclip  = clip((X+1)'(sm_sh) + (X+1)'(sm_inc), es_q, 1'b1, csat);
                 rb     = rclip;
