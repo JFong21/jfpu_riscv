@@ -118,7 +118,7 @@ and which makes a context switch safe without the kernel doing anything.
   and the instruction right behind the fence fetched from a remapped page), a `satp`
   switch seen by the very next load, LR/SC (a trap kills the reservation), AMO faults, atomics
   to IO, a delegated page fault, delegated software and timer interrupts in S and U (and not in
-  M), the S/U privilege rules; and, added by the AI review: `medeleg` ignored in M (20), the
+  M), the S/U privilege rules; and, added in review: `medeleg` ignored in M (20), the
   walker sharing the data bus with MEM (21: an ITLB miss on every page boundary right behind
   loads and stores that take data walks of their own, 13 code and 24 data pages), a `satp`
   write while the walker reads under the old root (22: the walk for the instruction behind

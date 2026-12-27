@@ -319,18 +319,17 @@ Things that bite:
   synthesis runs**, which is usually not your repo root, so use an absolute path. If
   it fails, memory is all zeros, which decodes as inert instructions: the core runs
   and does nothing at all. Check the synthesis log for the `$readmemh` message.
-- **Fmax**: on an XC7A100T with LUTRAM, the worst path was the EX-stage branch
-  resolution into the ID/EX flush, missing 100 MHz by 0.195 ns before the dedicated
-  branch comparator landed. The block RAM configurations haven't been through Vivado
-  yet. Budget for something under 100 MHz until you've run your own timing report,
-  and use a slower clock from an MMCM if it doesn't close.
+- **Fmax**: the RV32I core closed 100 MHz post-route on an XC7A100T-1 in all four memory
+  configs (out of context; numbers in the README). That was before traps, the M extension and the
+  later options, so check your own timing report, and use a slower clock from an MMCM if it
+  doesn't close.
 - Two 1024×32 memories are two block RAMs with `*_SYNC=1`, or a few thousand LUTs
   with 0.
 
 ## 9. What you don't get
 
-Only machine mode: no S/U modes, PMP or PLIC. No hardware misaligned accesses (they trap).
-No caches or MMU. Branch prediction is a 32-entry branch target buffer for branches and `jal`
+By default, only machine mode and no caches; S/U modes, paging and caches are options
+(`docs/mmu.md`, `docs/caches.md`). No PMP or PLIC. No hardware misaligned accesses (they trap). Branch prediction is a 32-entry branch target buffer for branches and `jal`
 (`docs/branch_prediction.md`): `jalr`/`ret` is not predicted, and a mispredicted or unknown taken
 branch costs two flushed slots. Busy-wait delay loops run faster with it: time anything that
 must be exact with `mtime`. One bus access in flight at a time, and no bus timeout or error. The JTAG debug module (`DEBUG = 1`, docs/debug.md) has no program buffer and two hardware triggers.

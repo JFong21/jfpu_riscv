@@ -1,70 +1,55 @@
 # riscv-core
 
-A 5-stage in-order RV32IM core in SystemVerilog, packaged as a block with a Wishbone
-MMIO port so it can drop into other designs. Verified with Verilator, runs assembly
-and C built with `riscv64-unknown-elf-gcc`. Board designs live in their own projects
-that pull this in as a submodule - see `docs/integration.md`.
+A 5-stage in-order RV32IM core in SystemVerilog, with a Wishbone port so it can drop into other
+designs. It runs assembly and C built with `riscv64-unknown-elf-gcc`.
 
-Started out single-cycle and got split into IF/ID/EX/MEM/WB later.
-`docs/pipeline_5stage_spec.md` is the design it follows.
+It started out single-cycle and got split into IF/ID/EX/MEM/WB later;
+`docs/pipeline_5stage_spec.md` is the design it follows. Board designs live in their own projects
+and pull this in as a submodule. [jfpu-cnn-soc](https://github.com/JFong21/jfpu-cnn-soc) is the
+main one.
 
 ## The pipeline
 
-In order, with a small branch predictor.
+- Results forward into EX from EX/MEM and MEM/WB. A load followed by its consumer costs one
+  bubble, or two with block RAM data memory (`DMEM_SYNC=1`).
+- Branches resolve in EX. A 32-entry branch target buffer predicts branches and `jal`, and a wrong
+  guess costs two slots.
+- Traps and interrupts are precise and taken in EX, machine mode by default.
+- A slow Wishbone slave stalls the whole pipeline until it acks.
 
-- forwarding into EX from EX/MEM and MEM/WB, EX/MEM wins when both hit
-- load-use is the only pipeline stall - one bubble, since there's deliberately no MEM->EX bypass
-  (a slow Wishbone slave can also freeze the whole pipeline, see below).
-  With `DMEM_SYNC=1` a load's data is never forwarded out of WB either, so the consumer
-  right behind a load waits two cycles and the one two behind waits one. That keeps the
-  block RAM's read off the EX paths, and that path was what stopped 100 MHz.
-  The consumer waits in EX, not ID: the check uses only pipeline flops, so a block-RAM
-  instruction memory's read never reaches the PC enable (same bubbles as checking in ID)
-- branches and jumps resolve in EX with their own comparator. A 32-entry branch target buffer
-  (`rv32i_btb`) predicts taken branches and `jal` in IF, so a correctly predicted one costs
-  nothing; a wrong guess, or a taken branch it doesn't know yet, costs two flushed slots. EX checks
-  every prediction. 9-18% fewer cycles on the SoC firmware. See `docs/branch_prediction.md`
-- `lui`/`jal`/`jalr`/`auipc` writeback values get folded into the EX result, so
-  forwarding them works like anything else
-- the register file reads write-first, which is what covers a producer and consumer three apart
-- machine-mode traps and interrupts, taken in EX: Zicsr, the M-mode CSRs and counters,
-  illegal-instruction/`ecall`/`ebreak` and misaligned load/store/jump exceptions, `mret`,
-  software/timer/external interrupts, and a CLINT-style timer. See `docs/interrupts.md`
-- the M extension in EX (`rv32i_mdu`): multiply in 4 extra cycles on four DSP-sized partial
-  products, divide/remainder in 35 (restoring, one bit a cycle). IF/ID/EX wait for it while
-  MEM and WB drain. `M_EXT=0` leaves it out. See `docs/m_extension.md`
-- JTAG debug (`DEBUG=1`): a RISC-V External Debug 0.13.2 debug module and JTAG port, so stock
-  OpenOCD + GDB halt, step, set breakpoints and watchpoints (2 hardware triggers), read and
-  write registers and memory, and load programs. `make debug-test` runs a GDB session against
-  the simulation. See `docs/debug.md`
-- instruction and data caches (`ICACHE_SETS`, `DCACHE_SETS`) in front of a big slow memory on
-  a 128-bit line port (DDR2 in the SoC): direct mapped, 16-byte lines, a hit costs nothing, an
-  instruction miss refetches like a predicted branch, a data miss holds the pipeline from WB.
-  Write-back or write-through (`DC_WB`). `fence.i` (Zifencei) cleans the data cache and
-  invalidates the instruction cache. See `docs/caches.md`
-- neural-network instructions (Xjfnn, custom-0): `nn.mac` adds four int8 x int8 products into
-  one of four accumulators inside `rv32i_nnu`, one per cycle; `nn.acc` and `nn.rq` read an
-  accumulator back (raw, or requantized to int8 like the CNN accelerator) and load the next
-  value. The SoC's software MNIST CNN runs 18x faster with them. `NN_EXT=0` leaves them out.
-  See `docs/nn_extension.md`
-- single-precision floating point, the F extension (`F_EXT`, off by default): `rv32i_fpu`
-  does every F instruction in hardware with full IEEE 754 (five rounding modes, flags,
-  subnormals, fused multiply-add with one rounding), 32 f registers, `fcsr` and `mstatus.FS`
-  for lazy context switching, f registers in the debugger. The SoC's float benchmark runs
-  10.5x faster than soft-float with bit-identical results. See `docs/f_extension.md`
-- supervisor and user modes, Sv32 virtual memory and atomics (`MMU`, `A_EXT`): trap and
-  interrupt delegation, the S CSRs, `satp`, 8-entry instruction and data TLBs with megapages and
-  a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and
-  the AMOs. Enough for a Unix-like kernel: the SoC boots xv6 on it. riscv-tests (including the
-  `v` environment, user mode under paging) pass with `make sys-test`. See `docs/mmu.md`
-- several harts (`HARTS`, `HART_ID`): coherent write-through data caches with snoop
-  invalidation through `rv32i_coh`, a bus lock for `lr`/`sc` and the AMOs, fences, and a shared
-  CLINT (`rv32i_clint`) for per-hart timers and inter-processor interrupts. The SoC boots xv6 on
-  two harts. See `docs/smp.md`
+With `DMEM_SYNC=1`, load data is never forwarded out of WB. The path from the block RAM through the
+forwarding mux was what kept those builds under 100 MHz, and the extra bubble costs about 1% on
+the firmware suite.
 
-- dual issue (`ISSUE = 2`, off by default): two lanes, two instructions fetched, issued and
-  retired a cycle, in order, with precise traps. 1.23x fewer cycles on CoreMark, 1.06x to 1.43x on
-  the SoC firmware, at a slower clock (roughly the same run time, by open-source estimates). See `docs/dual_issue.md`
+## Options
+
+Each has its own page with the design, the tests and what isn't confirmed.
+
+| | default | |
+|---|---|---|
+| M extension | on | 4 extra cycles to multiply, 35 to divide ([docs](docs/m_extension.md)) |
+| int8 dot-product instructions | on | custom opcodes for small neural networks ([docs](docs/nn_extension.md)) |
+| branch predictor | on | 9-18% fewer cycles on the SoC firmware ([docs](docs/branch_prediction.md)) |
+| JTAG debug | off | works with stock OpenOCD and GDB ([docs](docs/debug.md)) |
+| caches | off | direct mapped, for running out of DDR2 ([docs](docs/caches.md)) |
+| S/U modes, Sv32, atomics | off | enough to boot xv6 ([docs](docs/mmu.md)) |
+| F extension | off | single precision, checked against SoftFloat ([docs](docs/f_extension.md)) |
+| two harts | off | snooping write-through caches ([docs](docs/smp.md)) |
+| dual issue | off | 1.23x fewer CoreMark cycles, but a slower clock, so about the same run time ([docs](docs/dual_issue.md)) |
+
+## Timing
+
+Vivado 2023.2, post-route, out of context, XC7A100T-1 at 100 MHz. Worst register-to-register slack:
+
+| instruction / data memory | slack | LUTs / FFs / BRAM |
+|---|---|---|
+| LUTRAM / LUTRAM | +0.256 ns | 2562 / 1483 / 0 |
+| block RAM / LUTRAM | +0.110 ns | 2387 / 1451 / 1 |
+| LUTRAM / block RAM | +0.404 ns | 1805 / 1435 / 1 |
+| block RAM / block RAM | +0.175 ns | 1677 / 1403 / 2 |
+
+That's the RV32I core before traps, the M extension and everything after it went in. The current
+core hasn't been through this sweep again. `IMPL=1 bash scripts/ooc_sweep.sh` reruns it.
 
 ## Using it
 
@@ -136,7 +121,7 @@ script with no test hooks, and `sw/README.md` has the compile line. `tests/env` 
 the other environment in the repo, and it only suits programs running under
 `tb_firmware`.
 
-Everything the core exports is prefixed `rv32i_` - all 21 modules and the
+Everything the core exports is prefixed `rv32i_` - every module and the
 `rv32i_pkg` package - so it will not collide with an `alu` or `regfile` of your own.
 There are no global `` `define ``s; the encodings live in the package.
 
@@ -146,30 +131,15 @@ version bump and a line in the changelog.
 ## Layout
 
 ```
-rtl/              the CPU block, no board knowledge. every module is rv32i_ prefixed
-  rv32i_core.sv           datapath + memories + dbus, Wishbone port out
-  rv32i_dbus.sv           MEM-stage access -> data memory or Wishbone, read back in WB
-  rv32i_datapath.sv       IF/ID/EX/MEM/WB wired together
-  rv32i_pkg.sv            pipeline payloads, opcode/ALU encodings, load-store lane helpers
-  rv32i_pipe_*.sv         the four stage boundaries
-  rv32i_forwarding_unit.sv  EX operand select
-  rv32i_hazard_unit.sv    load-use stall, redirect flush
-  rv32i_branch_unit.sv    taken/not-taken, in EX
-  rv32i_base_mem.sv       byte-write-enable memory; data_mem and instr_mem wrap it
-  rv32i_alu rv32i_control_unit rv32i_imm_gen rv32i_regfile rv32i_pc_reg
-  rv32i_pc_mux rv32i_wb_mux rv32i_target_adder
-sw/               crt0 + linker script for programs on the core, no test hooks
-rv32i_core.f      the rtl file list, dependency order - what a consumer compiles
-rv32i_core.tcl    sources that list into a Vivado design
-tb/               verilator C++ testbenches, one per module, plus reference models
-tests/asm/        assembly tests
-tests/c/          C tests
-tests/env/        crt0, linker script, test.h
-tests/hand_asm/   hand-encoded hex, from before the toolchain existed
-docs/             integration guide, control unit and pipeline specs
-formal/           ISA-level formal checks (SymbiYosys), riscv-formal style, see formal/README.md
-tools/            bin2hex.py
-sim/ waves/       build output and VCDs (gitignored)
+rtl/          the core, no board knowledge
+sw/           crt0 and linker script for programs on the core
+tb/           Verilator C++ testbenches, one per module, with reference models
+tests/        assembly and C programs that run on the core and check themselves
+dv/           cocotb/pyuvm testbench with an instruction set simulator as scoreboard
+formal/       SymbiYosys checks, riscv-formal style
+docs/         integration guide, pipeline spec, one page per option
+scripts/      Vivado out-of-context builds
+rv32i_core.f, rv32i_core.tcl    the file list, for Verilator and Vivado
 ```
 
 ## Running it
@@ -254,13 +224,11 @@ bus lock granted by `tb_sys`; `docs/smp.md`).
 
 ## Not done
 
-- the block RAM configs haven't been through Vivado yet. The LUTRAM one has, and
-  missed 100 MHz by 0.195 ns before the branch comparator went in
-- a PLIC, debug mode, a Wishbone timeout/err
-- Vivado timing and utilization with the M extension (`rv32i_mdu`) and the bus-wait stall
+- Vivado timing for the current core, with traps and the M extension in
+- a PLIC, and a Wishbone timeout or error response
 
 ## References
 
-- [RV32I unprivileged ISA spec](https://github.com/riscv/riscv-isa-manual)
+- [RISC-V ISA manual](https://github.com/riscv/riscv-isa-manual)
 - [riscv-tests](https://github.com/riscv-software-src/riscv-tests)
 - [Verilator docs](https://verilator.org)
