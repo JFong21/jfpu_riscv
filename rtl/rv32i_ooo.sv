@@ -965,14 +965,16 @@ module rv32i_ooo import rv32i_pkg::*; #(
         return ahi ? hi : lo;
     endfunction
 
-    // the address unit: the oldest entry without an address whose operands are here
+    // the address unit: an entry without an address whose operands are here, the lowest-numbered
+    // (not the oldest: the order addresses are worked out in doesn't matter, and age would put
+    // the head pointer in front of the address adder)
     logic [LQ_N-1:0] ag_c;
     logic            ag_v;
     logic [LB-1:0]   ag_i;
     always_comb begin
         for (int i = 0; i < LQ_N; i++)
             ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt));
-        ag_i = lq_first(ag_c, lq_up, ag_v);
+        ag_i = lq_first(ag_c, '0, ag_v);
     end
     logic [31:0] ag_base, ag_addr, ag_data;
     logic        ag_mis, ag_io, ag_tm, ag_go;
@@ -1172,7 +1174,16 @@ module rv32i_ooo import rv32i_pkg::*; #(
 
     assign irq_take = any0 && irq_pending && !io_pend;
     assign exc_take = any0 && !irq_take && rob_done[h0] && rob_exc[h0];
-    assign ser_go   = any0 && !irq_take && rob_ser[h0];
+    // A serial instruction also waits for committed stores to reach the bus: an interrupt
+    // handler's acknowledging store must be done before its mret enables interrupts again (as
+    // on the in-order cores, where the store is done before the mret leaves EX). CSR, mret and
+    // Xjfnn instructions are rare, so the wait costs little
+    logic st_pend;
+    always_comb begin
+        st_pend = (m_v && !m_ld) || (w_v && !w_ld);
+        for (int i = 0; i < LQ_N; i++) st_pend = st_pend || (lq[i].v && lq[i].st && lq[i].cm);
+    end
+    assign ser_go   = any0 && !irq_take && rob_ser[h0] && !st_pend;
     assign ser_nn   = ser_go && rob_sk[h0] == 2'd2;
     // a serial instruction commits as it runs, except nn.acc / nn.rq, which wait for the unit
     assign ser_c    = ser_go && (!ser_nn || !nnu_busy);
