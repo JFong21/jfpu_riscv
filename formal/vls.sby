@@ -3,7 +3,8 @@
 # vstart, stalls, interrupts and the TLB's answers symbolic). BMC from reset, ABC bmc3:
 # the instruction starts at cycle 3, so depth 24 covers ~19 cycles of it (every shape here
 # can finish in that with a few stalls or a page walk; the covers show it).
-# Run: sby -f vls.sby (all) or sby -f vls.sby <task>; the cover_* tasks (tag cover) run with yices.
+# Run: sby -f vls.sby (all) or sby -f vls.sby <task>; the cover_* and fin_* tasks (tag cover)
+# run with yices.
 [tasks]
 ld_e8_m
 ld_e32
@@ -24,6 +25,22 @@ cover_seg cover
 cover_word cover
 cover_ff cover
 cover_whole cover
+# every shape can run to the end with every active pair done (its asserts aren't vacuous)
+fin_ld_e8_m cover
+fin_ld_e32 cover
+fin_ld_seg2_m cover
+fin_ld_seg2_xl cover
+fin_ld_e8_xl cover
+fin_ld_str_m cover
+fin_ld_idx_m cover
+fin_ld_whole2 cover
+fin_ld_mask cover
+fin_ld_ff_m cover
+fin_st_e8_m cover
+fin_st_seg3 cover
+fin_st_str_xl cover
+fin_st_idx cover
+fin_st_whole1 cover
 
 [options]
 mode bmc
@@ -51,6 +68,36 @@ cover_ff: mode cover
 cover_ff: depth 24
 cover_whole: mode cover
 cover_whole: depth 24
+fin_ld_e8_m: mode cover
+fin_ld_e8_m: depth 24
+fin_ld_e32: mode cover
+fin_ld_e32: depth 24
+fin_ld_seg2_m: mode cover
+fin_ld_seg2_m: depth 24
+fin_ld_seg2_xl: mode cover
+fin_ld_seg2_xl: depth 24
+fin_ld_e8_xl: mode cover
+fin_ld_e8_xl: depth 24
+fin_ld_str_m: mode cover
+fin_ld_str_m: depth 24
+fin_ld_idx_m: mode cover
+fin_ld_idx_m: depth 24
+fin_ld_whole2: mode cover
+fin_ld_whole2: depth 24
+fin_ld_mask: mode cover
+fin_ld_mask: depth 24
+fin_ld_ff_m: mode cover
+fin_ld_ff_m: depth 24
+fin_st_e8_m: mode cover
+fin_st_e8_m: depth 24
+fin_st_seg3: mode cover
+fin_st_seg3: depth 24
+fin_st_str_xl: mode cover
+fin_st_str_xl: depth 24
+fin_st_idx: mode cover
+fin_st_idx: depth 24
+fin_st_whole1: mode cover
+fin_st_whole1: depth 24
 
 [engines]
 ~cover: abc bmc3
@@ -58,6 +105,21 @@ cover_seg: smtbmc yices
 cover_word: smtbmc yices
 cover_ff: smtbmc yices
 cover_whole: smtbmc yices
+fin_ld_e8_m: smtbmc yices
+fin_ld_e32: smtbmc yices
+fin_ld_seg2_m: smtbmc yices
+fin_ld_seg2_xl: smtbmc yices
+fin_ld_e8_xl: smtbmc yices
+fin_ld_str_m: smtbmc yices
+fin_ld_idx_m: smtbmc yices
+fin_ld_whole2: smtbmc yices
+fin_ld_mask: smtbmc yices
+fin_ld_ff_m: smtbmc yices
+fin_st_e8_m: smtbmc yices
+fin_st_seg3: smtbmc yices
+fin_st_str_xl: smtbmc yices
+fin_st_idx: smtbmc yices
+fin_st_whole1: smtbmc yices
 
 [script]
 # ld_e8_m: vle8.v v8,(x1),v0.t: merged words, masks
@@ -94,6 +156,21 @@ cover_seg: read_slang -j 1 -D FORMAL -G P_INSTR=32'h2000d407 -G P_VT=8'h08 -G P_
 cover_word: read_slang -j 1 -D FORMAL -G P_INSTR=32'h00008407 -G P_VT=8'h00 -G P_VL=8'd7 -G XLOK=1'b0 -G P_COV=5'b00100 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
 cover_ff: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0100d407 -G P_VT=8'h08 -G P_VL=8'd6 -G XLOK=1'b1 -G P_COV=5'b01000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
 cover_whole: read_slang -j 1 -D FORMAL -G P_INSTR=32'h2280e407 -G P_VT=8'h00 -G P_VL=8'd1 -G XLOK=1'b0 -G P_COV=5'b10000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_e8_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h00008407 -G P_VT=8'h00 -G P_VL=8'd7 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_e32: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0200e407 -G P_VT=8'h10 -G P_VL=8'd4 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_seg2_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h2000d407 -G P_VT=8'h08 -G P_VL=8'd5 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_seg2_xl: read_slang -j 1 -D FORMAL -G P_INSTR=32'h2000d407 -G P_VT=8'h08 -G P_VL=8'd4 -G XLOK=1'b1 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_e8_xl: read_slang -j 1 -D FORMAL -G P_INSTR=32'h00008407 -G P_VT=8'h00 -G P_VL=8'd7 -G XLOK=1'b1 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_str_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0820d407 -G P_VT=8'h08 -G P_VL=8'd5 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_idx_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h05008407 -G P_VT=8'h08 -G P_VL=8'd5 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_whole2: read_slang -j 1 -D FORMAL -G P_INSTR=32'h2280e407 -G P_VT=8'h00 -G P_VL=8'd1 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_mask: read_slang -j 1 -D FORMAL -G P_INSTR=32'h02b08407 -G P_VT=8'h00 -G P_VL=8'd13 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_ld_ff_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0100d407 -G P_VT=8'h08 -G P_VL=8'd6 -G XLOK=1'b1 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_st_e8_m: read_slang -j 1 -D FORMAL -G P_INSTR=32'h00008427 -G P_VT=8'h00 -G P_VL=8'd7 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_st_seg3: read_slang -j 1 -D FORMAL -G P_INSTR=32'h42008427 -G P_VT=8'h00 -G P_VL=8'd4 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_st_str_xl: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0a20e427 -G P_VT=8'h10 -G P_VL=8'd4 -G XLOK=1'b1 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_st_idx: read_slang -j 1 -D FORMAL -G P_INSTR=32'h0700d427 -G P_VT=8'h00 -G P_VL=8'd6 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
+fin_st_whole1: read_slang -j 1 -D FORMAL -G P_INSTR=32'h02808427 -G P_VT=8'h00 -G P_VL=8'd1 -G XLOK=1'b0 -G P_COV=6'b100000 rv32i_pkg.sv rv32i_vlane.sv rv32i_vec.sv rv32i_vls_formal.sv --top rv32i_vls_formal
 hierarchy -top rv32i_vls_formal
 # (read_slang flattens the unit into the harness: its signals are u_vec.*) The lanes' results,
 # the register file's reads (the harness constrains v0 and the index register) and arithmetic

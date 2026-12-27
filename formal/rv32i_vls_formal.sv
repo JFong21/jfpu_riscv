@@ -42,7 +42,7 @@ module rv32i_vls_formal #(
     parameter logic [7:0]  P_VT    = 8'h00,
     parameter logic [7:0]  P_VL    = 8'd7,
     parameter bit          XLOK    = 1'b0,            // translated (the TLB answers freely)
-    parameter logic [4:0]  P_COV   = 5'b0             // which covers this shape can reach
+    parameter logic [5:0]  P_COV   = 6'b0             // which covers this shape can reach
 )(
     input logic        clk,
     input logic        hold_in,
@@ -353,5 +353,8 @@ module rv32i_vls_formal #(
         if (P_COV[2]) cover (iss && wordop && mbytes > 1);
         if (P_COV[3]) cover (fin && kind == K_FF && set_vl);
         if (P_COV[4]) cover (fin && !exc && !stop && kind == K_WHOLE && nf == 3'd1 && is_ld && VS == 7'd0);
+        // any shape: it can run to the end with at least one micro-op, every active pair done
+        // (so its vls_op/vls_done checks aren't vacuous)
+        if (P_COV[5]) cover (fin && !exc && !stop && cov != '0 && (act & ~cov) == '0);
     end
 endmodule

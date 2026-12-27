@@ -162,15 +162,18 @@ nothing is skipped or done twice, addresses go through the TLB when translated; 
 fault-only-first trims `vl` right; and a load killed after any of its micro-ops went down tells
 the CSRs to set VS Dirty. One task per instruction shape (instruction word, vtype and vl fixed;
 `vstart`, rs1/rs2, v0, the index register, stalls, interrupts and the TLB symbolic), BMC from
-reset with ABC, depth 24 (18 for the merged-word e8 shapes, the hardest), 5-15 min each and
-about an hour for the e8 ones. The arithmetic and the register-file reads are cut.
+reset with ABC, depth 24 (18 for the merged-word e8 shapes, the hardest), 5-40 min each and
+an hour or more for the e8 ones. The arithmetic and the register-file reads are cut. Each shape
+also has a `fin_*` cover task (yices, ~10 s): the instruction can run to the end with at least
+one micro-op and every active pair done, so none of the shape's checks passes vacuously (an
+assumption that ruled out every run, or a unit that called the shape illegal, would show here).
 
 It found one real bug when written: a segment load whose field 0 of element `vstart` was
 written and whose field 1 then faulted on the next page stopped with `vstart` unchanged, so VS
 stayed Clean though a register had changed. The unit now reports `wrote` to the CSRs.
 
     sby -f vls.sby ld_seg2_xl     # one shape
-    ./run_all.sh 1 vls            # all 15 + 4 cover tasks, one at a time (two tasks of one .sby at once
+    ./run_all.sh 1 vls            # all 15 + 19 cover tasks, one at a time (two tasks of one .sby at once
                                   # crashed sby here on its shared status database; copy the .sby per
                                   # worker to run several)
 
