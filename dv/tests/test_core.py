@@ -50,6 +50,7 @@ def irq_rate(seed):
 WORDS = 1024
 CACHED = (os.environ.get("CACHE") or "0") == "1"
 DUAL = (os.environ.get("ISSUE") or "1") == "2"
+OOO = (os.environ.get("OOO") or "0") == "1"
 # firmware checks on exact cycle counts (mcycle deltas, a timer due in N ticks, the multiplier's
 # latency) don't hold when a cache miss can land between two instructions. In the cached configs
 # every program gets a non-zero word at SLOW_FLAG (tests/env/test.h), and those checks
@@ -59,7 +60,8 @@ SLOW_FLAG = 0xFF4
 
 def flag_slow(image):
     """The program image as the core's memories and the ISS alike start with it."""
-    if not CACHED:
+    # (and on the out-of-order core, where a CSR write refetches what follows it)
+    if not CACHED and not OOO:
         return image
     return image.ljust(SLOW_FLAG, b"\0")[:SLOW_FLAG] + (1).to_bytes(4, "little") + image[SLOW_FLAG + 4:]
 # the cached configs' tiny caches with slow memory run some programs at an IPC of ~0.1
@@ -72,7 +74,8 @@ class BaseTest(uvm_test):
         self.env = RV32IEnv("env", self)
         self.failures = []
         self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}" \
-                   + (os.environ.get("CACHE_CFG") or "") + ("_dual" if DUAL else "")
+                   + (os.environ.get("CACHE_CFG") or "") + ("_dual" if DUAL else "") + ("_ooo" if OOO else "") \
+                   + ("_iom" if (os.environ.get("IOMEM") or "0") == "1" else "")
         self.cov = Coverage(self.cfg)
         self.ran = 0
 

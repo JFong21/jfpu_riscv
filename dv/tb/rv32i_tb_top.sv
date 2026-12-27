@@ -39,7 +39,12 @@ module rv32i_tb_top #(
     parameter int ICACHE_SETS = 0,
     parameter int DCACHE_SETS = 0,
     parameter bit DC_WB = 1,
-    parameter int ISSUE = 1         // 2: the dual-issue core (make -C dv ISSUE=2)
+    parameter int ISSUE = 1,        // 2: the dual-issue core (make -C dv ISSUE=2)
+    parameter bit OOO = 0,          // the out-of-order core (make -C dv OOO=1)
+    // OOO: the testbench's IO registers read like memory (no side effect on a read), so with
+    // IOMEM = 1 the core may load them early, on paths it throws away too (IOMEM_LO/HI over
+    // 0x10xx_xxxx; the timer at 0x1F00_0000 stays IO with side effects). make -C dv IOMEM=1
+    parameter bit IOMEM = 0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -121,7 +126,10 @@ module rv32i_tb_top #(
         .CACHE_BASE   (32'h0),
         .CACHE_MASK   (32'h0),
         .CACHE_ABITS  (12),
-        .ISSUE        (ISSUE)
+        .ISSUE        (ISSUE),
+        .OOO          (OOO),
+        .IOMEM_LO     (IOMEM ? 32'h1000_0000 : 32'h0),
+        .IOMEM_HI     (IOMEM ? 32'h1100_0000 : 32'h0)
     ) u_core (
         .clk        (clk),
         .rst_n      (rst_n),
@@ -157,7 +165,50 @@ module rv32i_tb_top #(
     logic [31:0] tb_pc;
     logic        tb_load_use, tb_redirect;
 
-    generate if (ISSUE == 2) begin : g_trd
+    generate if (OOO) begin : g_tro
+        // the out-of-order datapath (rtl/rv32i_ooo.sv): everything is seen at commit, up to two
+        // a cycle (tr_*2 the younger). Stores reach memory after they commit, from the store
+        // queue, in order: tr_st_* is that access (the M stage). An instruction's clock (EX on
+        // the in-order cores: where it reads CSRs and the interrupt lines) is its commit cycle,
+        // except an IO load's, which is the cycle it was sent (it can't be interrupted after
+        // that, and it reads the device in the next cycle, as an in-order load in MEM does)
+        wire stall      = u_core.mem_stall;
+        wire io_issue   = u_core.g_ooo.dp.mem_ld && !stall && (u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].io ||
+                                                     u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].tm) &&
+                          !u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].sp;
+        assign tb_rf       = u_core.g_ooo.dp.arf;
+        assign tb_pc       = u_core.g_ooo.dp.pc;
+        assign tb_load_use = u_core.g_ooo.dp.mp_q;
+        assign tb_redirect = u_core.g_ooo.dp.red;
+        assign tr_stall    = stall;
+        assign tr_dstep    = 1'b0;
+        assign tr_dhalt    = 1'b0;
+        assign tr_ret      = u_core.g_ooo.dp.c0;
+        assign tr_ret2     = u_core.g_ooo.dp.c1;
+        assign tr_rf_we    = u_core.g_ooo.dp.aw_e[0] && u_core.g_ooo.dp.aw_rd[0] != 5'd0;
+        assign tr_rf_rd    = u_core.g_ooo.dp.aw_rd[0];
+        assign tr_rf_data  = u_core.g_ooo.dp.aw_d[0];
+        assign tr_rf_we2   = u_core.g_ooo.dp.aw_e[1] && u_core.g_ooo.dp.aw_rd[1] != 5'd0;
+        assign tr_rf_rd2   = u_core.g_ooo.dp.aw_rd[1];
+        assign tr_rf_data2 = u_core.g_ooo.dp.aw_d[1];
+        assign tr_st_we    = u_core.g_ooo.dp.m_v && !u_core.g_ooo.dp.m_ld && !stall;
+        assign tr_st_addr  = u_core.g_ooo.dp.m_addr;
+        assign tr_st_data  = u_core.g_ooo.dp.m_wd;
+        assign tr_st_funct3 = u_core.g_ooo.dp.m_f3;
+        assign tr_valid    = {u_core.g_ooo.dp.cnt != '0, 1'b0, 1'b0, u_core.g_ooo.dp.r_q[0].v};
+        assign tr_irq      = u_core.g_ooo.dp.irq_take;
+        assign tr_irq_code = u_core.g_ooo.dp.irq_code;
+        assign tr_irq_pc   = u_core.g_ooo.dp.rob_pc[u_core.g_ooo.dp.head];
+        assign tr_mem_v    = 1'b0;
+        assign tr_mem_v2   = 1'b0;
+        assign tr_ex_ret   = (u_core.g_ooo.dp.c0 && !u_core.g_ooo.dp.io_pend) || io_issue;
+        assign tr_ex_ret2  = u_core.g_ooo.dp.c1;
+        assign tr_exc      = u_core.g_ooo.dp.exc_take;
+        assign tr_mtip     = u_core.irq_timer;
+        assign tr_msip     = u_core.irq_soft;
+        assign tr_mtime    = u_core.mtime;
+        assign cov_ev      = '0;
+    end else if (ISSUE == 2) begin : g_trd
         assign tb_rf       = u_core.g_dual.dp.u_regfile.reg_list;
         assign tb_pc       = u_core.g_dual.dp.pc;
         assign tb_load_use = u_core.g_dual.dp.load_use;

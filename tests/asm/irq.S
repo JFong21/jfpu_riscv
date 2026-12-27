@@ -123,17 +123,23 @@ TEST_BEGIN
         la      t0, vtable
         ori     t0, t0, 1
         csrw    mtvec, t0
+        // (each store is read back before the count: a core may still have a store on its
+        // way to the device for a few cycles after the instruction retired; the read can't
+        // pass it. The out-of-order core does that, docs/out_of_order.md)
         li      s6, 0
         sw      a4, 0(a6)               // software -> vtable + 12
+        lw      t0, 0(a6)
         nop
         nop
         CHECK(23, s6, 3)
         sw      a4, 0(a5)               // external -> vtable + 44
+        lw      t0, 0(a5)
         nop
         nop
         CHECK(24, s6, 11)
         sw      x0, 0(a7)               // timer -> vtable + 28
         sw      x0, 4(a7)
+        lw      t0, 4(a7)
         nop
         nop
         CHECK(25, s6, 7)

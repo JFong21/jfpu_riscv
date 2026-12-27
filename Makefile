@@ -53,7 +53,7 @@ DEPS_rv32i_pipe_id_ex  := rv32i_pkg
 DEPS_rv32i_pipe_ex_mem := rv32i_pkg
 DEPS_rv32i_pipe_mem_wb := rv32i_pkg
 DEPS_rv32i_datapath    := $(PIPE_REGS) $(CORE_DEPS)
-DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_dual rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus rv32i_timer rv32i_dtm rv32i_dm rv32i_coh rv32i_clint
+DEPS_rv32i_core     := $(PIPE_REGS) $(CORE_DEPS) rv32i_datapath rv32i_dual rv32i_ooo rv32i_instr_mem rv32i_data_mem rv32i_base_mem rv32i_dbus rv32i_timer rv32i_dtm rv32i_dm rv32i_coh rv32i_clint
 
 # Firmware tests: real assembly and C, built with the riscv64-unknown-elf
 # toolchain and linked flat into the 4 KiB the core can address. Each one
@@ -246,7 +246,7 @@ fwsim: $(FW_RUN)
 		$(PARAMS) $(MEM_FLAGS) \
 		$(FW_RTL) $(abspath $(TB_DIR)/tb_firmware.cpp) \
 		-o firmware_sim
-	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN)
+	$(FW_OBJ_DIR)/firmware_sim $(FW_VCD) $(FW_RUN) $(if $(findstring OOO=1,$(PARAMS)),+slow)
 
 # ---- JTAG debug (docs/debug.md): the core built with DEBUG=1, its JTAG pins on an OpenOCD
 # remote_bitbang port (tb/tb_debug.cpp). It boots recurse; the GDB script loads gdb_demo itself

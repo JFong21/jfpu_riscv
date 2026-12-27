@@ -16,7 +16,11 @@
 static const uint32_t kImemWords  = 1024;
 static const uint32_t kDmemWords  = 1024;
 static const uint32_t kTohostWord = 0xff8 / 4;
+static const uint32_t kSlowWord   = 0xff4 / 4;   // tests/env/test.h SLOW_FLAG
 static const int      kTimeout    = 100000;
+// +slow: tell the tests that exact cycle counts don't hold on this core (CYCLE_CHECK skips
+// them). The out-of-order core needs it: a CSR write refetches what follows it
+static bool slow = false;
 
 // the whole suite is ~25k cycles, which is a 40 MB vcd - only worth
 // writing when someone is actually looking at it
@@ -123,6 +127,7 @@ static bool load_image(Vrv32i_core* dut, const char* path, uint32_t* text_words)
         i++;
     }
     fclose(f);
+    if (slow) dmem[kSlowWord] = 1;
     *text_words = i;
     return true;
 }
@@ -176,6 +181,7 @@ static void run_test(Vrv32i_core* dut, VerilatedVcdC* tfp, const char* path) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
+    slow = Verilated::commandArgsPlusMatch("slow")[0] != 0;
     Verilated::traceEverOn(true);
 
     const char* vcd_path = (argc > 1) ? argv[1] : "waves/firmware.vcd";
@@ -193,7 +199,7 @@ int main(int argc, char** argv) {
         printf("usage: %s <vcd> <test.hex>...\n", argv[0]);
         return 1;
     }
-    for (int i = 2; i < argc; i++) run_test(dut, tfp, argv[i]);
+    for (int i = 2; i < argc; i++) if (argv[i][0] != '+') run_test(dut, tfp, argv[i]);
 
     if (tracing) tfp->close();
     delete tfp;
