@@ -957,6 +957,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign io_busy = (m_v && m_io) || (w_v && w_io);
 
     // which loads may go: every older store's address known, none to the same word, none to IO.
+    // "Same word" compares address bits 11:2 only: memories smaller than the address space
+    // repeat (a 4 KB RAM answers 0x0c44 and 0x4b43ec44 alike), so two addresses that differ
+    // higher up can still be one word. A false match only makes the load wait for the drain.
     // An IO load also waits for an interrupt that is due to be taken first (taking it is
     // decided in the same cycle, and the access can't be called back once on the bus)
     logic [LQ_N-1:0] ld_ok;
@@ -971,7 +974,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
             for (int j = 0; j < LQ_N; j++)
                 if (lq[j].v && lq[j].st && lpos(LB'(j)) < lpos(LB'(i))) begin
                     anyst = 1'b1;
-                    if (!lq[j].av || lq[j].io || lq[j].addr[31:2] == lq[i].addr[31:2]) blk = 1'b1;
+                    if (!lq[j].av || lq[j].io || lq[j].addr[11:2] == lq[i].addr[11:2]) blk = 1'b1;
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
                        (!lq[i].io || (!anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending));
