@@ -77,8 +77,8 @@ In order, with a small branch predictor.
 - out of order (`OOO = 1`, off by default): two instructions fetched, renamed and committed a
   cycle, run in between as soon as their operands are ready (reorder buffer, issue queue,
   load/store queue, branch checkpoints), precise traps. 1.34x fewer cycles than the
-  single-issue core on CoreMark (dual issue: 1.23x), at about the dual-issue core's clock
-  estimate and 6x the single-issue core's LUTs. See `docs/out_of_order.md`
+  single-issue core on CoreMark (dual issue: 1.23x), but at a clock about 1.4x slower
+  (open-source estimates), so no faster in seconds, for 6x the single-issue core's LUTs. See `docs/out_of_order.md`
 
 ## Using it
 

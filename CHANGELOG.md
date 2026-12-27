@@ -15,7 +15,7 @@ means a minor bump while this is still 0.x.
   `IMEM_SYNC = 0`, `DEBUG`, caches, MMU, A, F, V or `HARTS > 1`. `make -C dv ooo-regress`;
   `tb_firmware` takes `+slow` (sets the `CYCLE_CHECK` flag). `tests/asm/irq.S` subtests 23-25
   read their stores back before checking (a store may still be on its way after it retires).
-  CoreMark 1.34x fewer cycles than `OOO = 0`, ~13.1 ns raw estimate (dual issue ~13.4), ~28k LUTs
+  CoreMark 1.34x fewer cycles than `OOO = 0`, ~13.5 ns raw estimate (dual issue ~13.4), ~28k LUTs
 
 - vector unit timing (docs/vector.md "Size and timing"): `V_EXT = 1` core ~23 -> ~13.5 ns
   estimated (Yosys 0.60), 21.7k LUTs, 26 DSPs. Costs one cycle per load/store and reduction, one
