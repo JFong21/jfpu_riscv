@@ -559,29 +559,53 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
     always_ff @(posedge clk) if (r_acc && !red && sl_v[0]) dr_tgt <= dred[0] ? dtgt[0] : dtgt[1];
 
-    // return stack, kept at decode (speculative; a redirect restores the pointer)
+    // return stack, kept at decode (speculative; a redirect restores the pointer). Decode's
+    // pushes and pops are registered and done a cycle later, which keeps decode (and its
+    // redirect) off the stack's write enables; a return right behind its call would miss
+    // the push, but a call redirects fetch, so the two never decode a cycle apart
     logic [$clog2(RAS_N > 1 ? RAS_N : 2)-1:0] ras_sp_fix;     // where a redirect puts it
+    logic [$clog2(RAS_N > 1 ? RAS_N : 2)-1:0] ras_spn;        // ras_sp with the pending ops
     generate
         if (RAS_N > 0) begin : g_ras
             logic do0, do1;
+            logic pp0, pu0, pp1, pu1;           // pending: pop / push from slot 0, slot 1
+            logic [31:0] pa0, pa1;              // what the pushes write
+            logic [$bits(ras_sp)-1:0] sa0, sa1; // where they write
             assign do0 = r_acc && !red && sl_v[0] && !(fl_q || mp_q);
             assign do1 = do0 && sl_v[1] && !dred[0];
             always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) {pp0, pu0, pp1, pu1} <= '0;
+                else if (fl_q || mp_q) {pp0, pu0, pp1, pu1} <= '0;
+                else {pp0, pu0, pp1, pu1} <= {do0 && d[0].rpop, do0 && d[0].rpush,
+                                              do1 && d[1].rpop, do1 && d[1].rpush};
+            end
+            always_ff @(posedge clk) begin
+                pa0 <= d[0].pc + 32'd4;
+                pa1 <= d[1].pc + 32'd4;
+            end
+            // slot 0 then slot 1; a return pops, a call pushes (a jalr that is both: pop then push)
+            always_comb begin
+                automatic logic [$bits(ras_sp)-1:0] sp = ras_sp;
+                if (pp0) sp = sp - 1'b1;
+                sa0 = sp;
+                if (pu0) sp = sp + 1'b1;
+                if (pp1) sp = sp - 1'b1;
+                sa1 = sp;
+                if (pu1) sp = sp + 1'b1;
+                ras_spn = sp;
+            end
+            always_ff @(posedge clk or negedge rst_n) begin
                 if (!rst_n) ras_sp <= '0;
                 else if (fl_q || mp_q) ras_sp <= ras_sp_fix;
-                else begin
-                    // slot 0 then slot 1; a return pops, a call pushes (a jalr that is both:
-                    // pop then push)
-                    automatic logic [$bits(ras_sp)-1:0] sp = ras_sp;
-                    if (do0 && d[0].rpop)  sp = sp - 1'b1;
-                    if (do0 && d[0].rpush) begin ras[sp] <= d[0].pc + 32'd4; sp = sp + 1'b1; end
-                    if (do1 && d[1].rpop)  sp = sp - 1'b1;
-                    if (do1 && d[1].rpush) begin ras[sp] <= d[1].pc + 32'd4; sp = sp + 1'b1; end
-                    ras_sp <= sp;
-                end
+                else ras_sp <= ras_spn;
+            end
+            always_ff @(posedge clk) begin
+                if (!(fl_q || mp_q) && pu0) ras[sa0] <= pa0;
+                if (!(fl_q || mp_q) && pu1) ras[sa1] <= pa1;
             end
         end else begin : g_no_ras
             assign ras_sp = '0;
+            assign ras_spn = '0;
             always_comb ras[0] = '0;
         end
     endgenerate
@@ -609,6 +633,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic        ck_v [NCK];
     tag_t        ck_own [NCK];
     logic [$bits(ras_sp)-1:0] ck_sp [NCK];
+    logic [$clog2(LQ_N)+1:0]  ck_lt [NCK];     // the load/store queue tail behind the branch
     logic        ck_b [NCK][32];
     tag_t        ck_t [NCK][32];
 
@@ -656,6 +681,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
     lq_t lq [LQ_N];
     logic [LB-1:0] lh, lt;
     logic [LB:0]   lc;
+    logic [LB+1:0] lhw, ltw;        // head and tail with wrap bits: lh/lt are their low bits
+    assign lh = lhw[LB-1:0];
+    assign lt = ltw[LB-1:0];
 
     // ---- rename: operands of the two slots
     tag_t tg [2];
@@ -810,9 +838,11 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign sm_go = pm_v && !kill(iq[pm].tag);
 
     // ALU0/ALU1 wake their consumers as they select (result on the CDB two cycles on)
-    assign wk_v[0]   = s0_go && iq[p0].wr;
+    // (a killed producer may wake its consumers: they are younger, so killed in the same cycle.
+    // This keeps the kill compare off the select -> wakeup -> capture path)
+    assign wk_v[0]   = p0_v && iq[p0].wr;
     assign wk_tag[0] = iq[p0].tag;
-    assign wk_v[1]   = s1_go && iq[p1].wr;
+    assign wk_v[1]   = p1_v && iq[p1].wr;
     assign wk_tag[1] = iq[p1].tag;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -1295,7 +1325,10 @@ module rv32i_ooo import rv32i_pkg::*; #(
     always_ff @(posedge clk) begin
         if ((dsp0 && brn0) || (dsp1 && brn1)) begin
             ck_own[ck_f] <= (dsp0 && brn0) ? tg[0] : tg[1];
-            ck_sp[ck_f]  <= ras_sp;
+            ck_sp[ck_f]  <= ras_spn;
+            // the load/store queue's tail behind the branch (slot 0 can be a load or store when
+            // slot 1 is the branch; when slot 0 is the branch, slot 1 is younger)
+            ck_lt[ck_f]  <= ltw + (LB+2)'(dsp0 && lqn0) + (LB+2)'(dsp1 && lqn1 && !brn0);
             for (int i = 0; i < 32; i++) begin
                 automatic logic b = rat_b[i];
                 automatic tag_t t = rat_t[i];
@@ -1346,13 +1379,18 @@ module rv32i_ooo import rv32i_pkg::*; #(
     function automatic logic lq_dead(input lq_t e);
         return !e.cm && kill(e.tag);
     endfunction
-    logic [LB:0] lq_keep;           // entries left after a flush / mispredict
-    logic [1:0]  lq_pop;
+    // What stays after a flush or a mispredict is always a run from the head, so the new tail
+    // is found without counting survivors: after a flush, the committed entries at the head
+    // (commit is in order); after a mispredict, the tail the branch's checkpoint kept, or the
+    // head if the queue has already moved past it (a younger load issued and left)
+    logic [LB:0]   lq_keep;         // after a flush: committed entries at the head
+    logic [1:0]    lq_pop;
+    logic [LB+1:0] lq_hn, lq_mk;    // the head after this cycle's pops; checkpoint tail - lq_hn
     always_comb begin
-        lq_keep = '0;
-        for (int j = 0; j < LQ_N; j++) begin
+        lq_keep = (LB+1)'(LQ_N);
+        for (int j = LQ_N - 1; j >= 0; j--) begin
             automatic logic [LB-1:0] i = lh + LB'(j);
-            if ((LB+1)'(j) < lc && !lq_dead(lq[i])) lq_keep = lq_keep + 1'b1;
+            if (!((LB+1)'(j) < lc && lq[i].cm)) lq_keep = (LB+1)'(j);
         end
         // the head leaves once a load has gone to memory (or never will) or a store drained
         // (only entries that stay: a killed one is dropped by the new tail instead)
@@ -1362,12 +1400,14 @@ module rv32i_ooo import rv32i_pkg::*; #(
             if (lc > (LB+1)'(1) && !lq[LB'(lh + 1'b1)].st && lq[LB'(lh + 1'b1)].iss &&
                 !lq_dead(lq[LB'(lh + 1'b1)])) lq_pop = 2'd2;
         end
+        lq_hn = lhw + (LB+2)'(lq_pop);
+        lq_mk = ck_lt[mp_ck] - lq_hn;
     end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            lh <= '0;
-            lt <= '0;
-            lc <= '0;
+            lhw <= '0;
+            ltw <= '0;
+            lc  <= '0;
             for (int i = 0; i < LQ_N; i++) lq[i].v <= 1'b0;
         end else begin
             for (int i = 0; i < LQ_N; i++) begin
@@ -1397,7 +1437,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
             // leaving at the head
             if (lq_pop != 2'd0) lq[lh].v <= 1'b0;
             if (lq_pop == 2'd2) lq[LB'(lh + 1'b1)].v <= 1'b0;
-            lh <= lh + LB'(lq_pop);
+            lhw <= lq_hn;
             // arriving at the tail
             if (dsp0 && lqn0) begin
                 lq[lqi0]     <= '0;
@@ -1419,12 +1459,17 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 lq[lqi1].b   <= ns[2];
                 lq[lqi1].dt  <= ns[3];
             end
-            if (fl_q || mp_q) begin
-                lt <= lh + LB'(lq_keep);
-                lc <= lq_keep - (LB+1)'(lq_pop);
+            if (fl_q) begin
+                ltw <= lhw + (LB+2)'(lq_keep);
+                lc  <= lq_keep - (LB+1)'(lq_pop);
+            end else if (mp_q) begin
+                // (pops never take a surviving entry past the checkpoint's tail, so a negative
+                // difference means none of the queue survives)
+                ltw <= lq_mk[LB+1] ? lq_hn : ck_lt[mp_ck];
+                lc  <= lq_mk[LB+1] ? '0 : lq_mk[LB:0];
             end else begin
-                lt <= lt + LB'(dsp0 && lqn0) + LB'(dsp1 && lqn1);
-                lc <= lc + (LB+1)'(dsp0 && lqn0) + (LB+1)'(dsp1 && lqn1) - (LB+1)'(lq_pop);
+                ltw <= ltw + (LB+2)'(dsp0 && lqn0) + (LB+2)'(dsp1 && lqn1);
+                lc  <= lc + (LB+1)'(dsp0 && lqn0) + (LB+1)'(dsp1 && lqn1) - (LB+1)'(lq_pop);
             end
         end
     end
