@@ -76,6 +76,11 @@ module rv32i_ooo import rv32i_pkg::*; #(
     parameter int RAS_N  = 4,        // return-address stack entries (0 = none)
     parameter logic [31:0] IO_BASE    = 32'h1000_0000,
     parameter logic [31:0] IO_MASK    = 32'hF000_0000,
+    // IO addresses that read like memory (no side effect on a read, e.g. an accelerator's
+    // buffers): IOMEM_LO <= addr < IOMEM_HI, compared on bits 31:16. Loads there need not wait
+    // to be the oldest instruction. Empty (LO = HI) by default
+    parameter logic [31:0] IOMEM_LO   = 32'h0,
+    parameter logic [31:0] IOMEM_HI   = 32'h0,
     parameter bit          TIMER_EN   = 1'b1,
     parameter logic [31:0] TIMER_BASE = 32'h1F00_0000
 )(
@@ -676,6 +681,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
         logic        av;            // address known
         logic [31:0] addr;
         logic        io, tm, mis;
+        logic        sp;            // IO that reads like memory (IOMEM_LO/HI)
         logic        iss;           // a load sent to memory (or misaligned: never will be)
         logic        cm;            // committed (a load still here has gone to memory already)
     } lq_t;
@@ -977,13 +983,14 @@ module rv32i_ooo import rv32i_pkg::*; #(
         ag_i = lq_first(ag_c, '0, ag_v);
     end
     logic [31:0] ag_base, ag_addr, ag_data;
-    logic        ag_mis, ag_io, ag_tm, ag_go;
+    logic        ag_mis, ag_io, ag_tm, ag_sp, ag_go;
     assign ag_base = src_now(lq[ag_i].b, cdb_val);
     assign ag_data = src_now(lq[ag_i].dt, cdb_val);
     assign ag_addr = ag_base + {{20{lq[ag_i].imm[11]}}, lq[ag_i].imm};
     assign ag_mis  = lq[ag_i].f3[1:0] == 2'b01 ? ag_addr[0] : lq[ag_i].f3[1:0] == 2'b10 ? |ag_addr[1:0] : 1'b0;
     assign ag_io   = (ag_addr & IO_MASK) == IO_BASE;
     assign ag_tm   = TIMER_EN && ag_addr[31:16] == TIMER_BASE[31:16];
+    assign ag_sp   = ag_io && ag_addr[31:16] >= IOMEM_LO[31:16] && ag_addr[31:16] < IOMEM_HI[31:16];
     assign ag_go   = ag_v && !kill(lq[ag_i].tag);
     // to the reorder buffer: a store is finished (or misaligned); a misaligned load traps
     // (registered: the reorder buffer hears it a cycle later, which keeps the address adder
@@ -1017,7 +1024,10 @@ module rv32i_ooo import rv32i_pkg::*; #(
     // repeat (a 4 KB RAM answers 0x0c44 and 0x4b43ec44 alike), so two addresses that differ
     // higher up can still be one word. A false match only makes the load wait for the drain.
     // An IO load also waits for an interrupt that is due to be taken first (taking it is
-    // decided in the same cycle, and the access can't be called back once on the bus)
+    // decided in the same cycle, and the access can't be called back once on the bus).
+    // A load from memory-like IO (sp: IOMEM_LO/HI) goes like a RAM load but alone on the bus,
+    // and not past an older IO access with side effects; an older store there only blocks it
+    // if it is to the same word
     logic [LQ_N-1:0] ld_ok;
     logic            ld_v, dr_v;
     logic [LB-1:0]   ld_i;
@@ -1028,12 +1038,21 @@ module rv32i_ooo import rv32i_pkg::*; #(
             automatic logic blk = 1'b0;
             automatic logic anyst = 1'b0;
             for (int j = 0; j < LQ_N; j++)
-                if (lq[j].v && lq[j].st && lq_older(j, i)) begin
-                    anyst = 1'b1;
-                    if (!lq[j].av || lq[j].io || lq[j].addr[11:2] == lq[i].addr[11:2]) blk = 1'b1;
+                if (lq[j].v && lq_older(j, i)) begin
+                    if (lq[j].st) begin
+                        anyst = 1'b1;
+                        if (!lq[j].av || (lq[j].io && !lq[j].sp) || lq[j].addr[11:2] == lq[i].addr[11:2])
+                            blk = 1'b1;
+                    end else if (lq[i].sp && (!lq[j].av || (lq[j].io && !lq[j].sp)) && !lq[j].iss) begin
+                        // a memory-like IO load doesn't pass an older IO load with side effects
+                        // (a status poll: what it reads may say the buffer is ready)
+                        blk = 1'b1;
+                    end
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
-                       (!lq[i].io || (!anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending));
+                       (!lq[i].io ? 1'b1 :
+                        lq[i].sp  ? !m_v && !w_v :
+                                    !anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending);
         end
         ld_i = lq_first(ld_ok, lq_up, ld_v);
     end
@@ -1206,7 +1225,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) io_pend <= 1'b0;
-        else if (mem_ld && (lq[ld_i].io || lq[ld_i].tm)) io_pend <= 1'b1;
+        else if (mem_ld && (lq[ld_i].io || lq[ld_i].tm) && !lq[ld_i].sp) io_pend <= 1'b1;
         else if (c0) io_pend <= 1'b0;
     end
 
@@ -1455,6 +1474,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                         lq[i].mis  <= ag_mis;
                         lq[i].io   <= ag_io;
                         lq[i].tm   <= ag_tm;
+                        lq[i].sp   <= ag_sp && !ag_tm;
                         lq[i].iss  <= !lq[i].st && ag_mis;
                         if (lq[i].st) begin
                             lq[i].dt.have <= 1'b1;

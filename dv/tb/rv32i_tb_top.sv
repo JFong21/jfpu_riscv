@@ -168,7 +168,8 @@ module rv32i_tb_top #(
         // that, and it reads the device in the next cycle, as an in-order load in MEM does)
         wire stall      = u_core.mem_stall;
         wire io_issue   = u_core.g_ooo.dp.mem_ld && (u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].io ||
-                                                     u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].tm);
+                                                     u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].tm) &&
+                          !u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].sp;
         assign tb_rf       = u_core.g_ooo.dp.arf;
         assign tb_pc       = u_core.g_ooo.dp.pc;
         assign tb_load_use = u_core.g_ooo.dp.mp_q;

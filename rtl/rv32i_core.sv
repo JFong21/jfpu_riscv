@@ -90,7 +90,11 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter int          HART_ID      = 0,              // mhartid
     parameter int          HARTS        = 1,              // > 1: coherent caches, bus lock, outside CLINT
     parameter int          ISSUE        = 1,              // 2: dual issue, rv32i_dual (docs/dual_issue.md)
-    parameter bit          OOO          = 1'b0            // out of order, rv32i_ooo (docs/out_of_order.md)
+    parameter bit          OOO          = 1'b0,           // out of order, rv32i_ooo (docs/out_of_order.md)
+    // OOO = 1: IO addresses that read like memory (IOMEM_LO <= addr < IOMEM_HI, bits 31:16):
+    // loads there may go before they are the oldest instruction. Empty by default
+    parameter logic [31:0] IOMEM_LO     = 32'h0,
+    parameter logic [31:0] IOMEM_HI     = 32'h0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -485,7 +489,8 @@ module rv32i_core import rv32i_pkg::*; #(
             // options it lacks is built, so their datapath outputs are constants
             rv32i_ooo #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .M_EXT(M_EXT), .NN_EXT(NN_EXT),
                         .BTB_ENTRIES(BTB_ENTRIES), .HART_ID(HART_ID), .IO_BASE(IO_BASE),
-                        .IO_MASK(IO_MASK), .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE)) dp (
+                        .IO_MASK(IO_MASK), .TIMER_EN(TIMER_EN), .TIMER_BASE(TIMER_BASE),
+                        .IOMEM_LO(IOMEM_LO), .IOMEM_HI(IOMEM_HI)) dp (
                 .clk        (clk),
                 .rst_n      (rst_n),
                 .imem_addr  (imem_addr),
