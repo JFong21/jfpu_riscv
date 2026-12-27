@@ -8,3 +8,6 @@ fpu/
 dual_*/
 dual/
 results_dual.txt
+vls_*/
+vls/
+results_vls.txt

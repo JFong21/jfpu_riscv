@@ -84,6 +84,8 @@ module rv32i_vec import rv32i_pkg::*; #(
     output logic        new_vill,
     output logic        sat,        // vxsat |= 1 (as the background engine finishes)
     output logic        bg,         // the engine still works on a retired instruction
+    output logic        wrote,      // a load micro-op of this instruction went down: if it is killed,
+                                    // registers may have changed even with vk = vstart (VS Dirty)
 
     // micro-ops into EX/MEM, the tag a load carries down to WB, and that load in WB
     output logic        mo_re,
@@ -162,21 +164,41 @@ module rv32i_vec import rv32i_pkg::*; #(
     assign sw   = vtype[5:3] > 3'd2 ? 2'd3 : vtype[4:3];
     assign lm   = {vtype[2], vtype[2:0]};
 
-    function automatic logic al(input logic [4:0] r, input int el);   // r aligned to 2^el regs
-        if (el <= 0) return 1'b1;
-        return (int'(r) & ((1 << el) - 1)) == 0;
+    // narrow types for the static checks (wide ints made them ~20 ns of carry chains):
+    // log2 of a register count, -3..4, and register numbers / counts, 0..127
+    typedef logic signed [5:0] lg_t;
+    typedef logic [7:0]        rn_t;
+    function automatic logic al(input logic [4:0] r, input lg_t el);    // r aligned to 2^el regs
+        case (el)
+            6'sd1:   return r[0] == 1'b0;
+            6'sd2:   return r[1:0] == 2'd0;
+            6'sd3:   return r[2:0] == 3'd0;
+            6'sd4:   return r[3:0] == 4'd0;
+            default: return el <= 6'sd0;
+        endcase
     endfunction
-    function automatic int sz(input int el);                          // registers in a group
-        return el <= 0 ? 1 : (1 << el);
+    function automatic rn_t sz(input lg_t el);                           // registers in a group
+        case (el)
+            6'sd1:   return 8'd2;
+            6'sd2:   return 8'd4;
+            6'sd3:   return 8'd8;
+            6'sd4:   return 8'd16;
+            default: return el <= 6'sd0 ? 8'd1 : 8'd32;
+        endcase
     endfunction
-    function automatic logic ovl(input int a, input int as, input int b, input int bs);
-        int hi, lo;
-        hi = (a + as > b + bs) ? a + as : b + bs;
-        lo = a < b ? a : b;
-        return hi - lo < as + bs;
+    function automatic rn_t rn(input logic [4:0] r);
+        return {3'd0, r};
+    endfunction
+    // [a, a+as) and [b, b+bs) overlap. Every caller also checks that both groups are aligned
+    // to their sizes (al) in the same condition, and two aligned power-of-two blocks overlap
+    // exactly when they agree above the larger one: a masked compare, no adders
+    function automatic logic ovl(input rn_t a, input rn_t as, input rn_t b, input rn_t bs);
+        rn_t m;
+        m = (as - 8'd1) | (bs - 8'd1);       // the bits inside the larger block
+        return ((a ^ b) & ~m) == 8'd0;
     endfunction
     // a widening destination may overlap its source only in its highest-numbered part
-    function automatic logic ovlw(input int a, input int as, input int b, input int bs);
+    function automatic logic ovlw(input rn_t a, input rn_t as, input rn_t b, input rn_t bs);
         if (a < b && ovl(a, as, b, bs) && !ovl(a, as, b + bs, bs)) return 1'b0;
         return ovl(a, as, b, bs);
     endfunction
@@ -189,7 +211,7 @@ module rv32i_vec import rv32i_pkg::*; #(
     chk_t       chk;
     logic       dec_ok, need_vm1, need_vm0, alu;
     logic [2:0] nreg_l;
-    int         l, s, ewl;
+    lg_t        l, s, ewl;
 
     always_comb begin
         dn       = '0;
@@ -211,8 +233,8 @@ module rv32i_vec import rv32i_pkg::*; #(
         need_vm0 = 1'b0;
         alu      = 1'b1;
         nreg_l   = 3'd0;
-        l        = int'(lm);
-        s        = int'(sw);
+        l        = lg_t'(lm);
+        s        = lg_t'({4'd0, sw});
 
         if (instr[6:0] == OP_V) begin
             case (f3)
@@ -404,7 +426,6 @@ module rv32i_vec import rv32i_pkg::*; #(
             // ---- loads (LOAD-FP) and stores (STORE-FP): width 000/101/110 = EEW 8/16/32
             logic [1:0] e;
             logic       is_st;
-            int         el;
             is_st  = instr[6:0] == OP_STORE_FP;
             e      = f3 == 3'b000 ? 2'd0 : f3 == 3'b101 ? 2'd1 : 2'd2;
             alu    = 1'b0;
@@ -424,7 +445,7 @@ module rv32i_vec import rv32i_pkg::*; #(
         end
 
         // ---- elements a step, and the checks
-        ewl = 0;
+        ewl = '0;
         begin
             logic [1:0] emax;
             emax = dn.ea;
@@ -450,46 +471,46 @@ module rv32i_vec import rv32i_pkg::*; #(
             K_SSS, K_SSX: begin
                 if (!i_vm && !dn.mall) dn.ill = dn.ill || i_vd == 5'd0;     // require_vm
                 if (dn.mall && !i_vm && dn.op != VL_MV) dn.ill = dn.ill || i_vd == 5'd0;
-                if (l > 0) dn.ill = dn.ill || !al(i_vd, l) || !al(i_vs2, l) ||
+                if (l > 6'sd0) dn.ill = dn.ill || !al(i_vd, l) || !al(i_vs2, l) ||
                                     (chk == K_SSS && !al(i_vs1, l));
             end
             K_MSS, K_MSX: begin
-                if (i_vd != i_vs2) dn.ill = dn.ill || ovl(int'(i_vd), 1, int'(i_vs2), sz(l));
+                if (i_vd != i_vs2) dn.ill = dn.ill || ovl(rn(i_vd), 8'd1, rn(i_vs2), sz(l));
                 dn.ill = dn.ill || !al(i_vs2, l);
                 if (chk == K_MSS) begin
-                    if (i_vd != i_vs1) dn.ill = dn.ill || ovl(int'(i_vd), 1, int'(i_vs1), sz(l));
+                    if (i_vd != i_vs1) dn.ill = dn.ill || ovl(rn(i_vd), 8'd1, rn(i_vs1), sz(l));
                     dn.ill = dn.ill || !al(i_vs1, l);
                 end
             end
             K_DSS, K_DSX, K_DDS, K_DDX: begin
-                dn.ill = dn.ill || l > 2 || s > 1 || !al(i_vd, l + 1) || (!i_vm && i_vd == 5'd0);
+                dn.ill = dn.ill || l > 6'sd2 || s > 6'sd1 || !al(i_vd, l + 6'sd1) || (!i_vm && i_vd == 5'd0);
                 if (chk == K_DSS || chk == K_DSX) begin
                     dn.ill = dn.ill || !al(i_vs2, l) ||
-                             (l < 0 ? ovl(int'(i_vd), sz(l + 1), int'(i_vs2), sz(l))
-                                    : ovlw(int'(i_vd), sz(l + 1), int'(i_vs2), sz(l)));
+                             (l < 6'sd0 ? ovl(rn(i_vd), sz(l + 6'sd1), rn(i_vs2), sz(l))
+                                    : ovlw(rn(i_vd), sz(l + 6'sd1), rn(i_vs2), sz(l)));
                 end else
-                    dn.ill = dn.ill || !al(i_vs2, l + 1);
+                    dn.ill = dn.ill || !al(i_vs2, l + 6'sd1);
                 if (chk == K_DSS || chk == K_DDS)
                     dn.ill = dn.ill || !al(i_vs1, l) ||
-                             (l < 0 ? ovl(int'(i_vd), sz(l + 1), int'(i_vs1), sz(l))
-                                    : ovlw(int'(i_vd), sz(l + 1), int'(i_vs1), sz(l)));
+                             (l < 6'sd0 ? ovl(rn(i_vd), sz(l + 6'sd1), rn(i_vs1), sz(l))
+                                    : ovlw(rn(i_vd), sz(l + 6'sd1), rn(i_vs1), sz(l)));
             end
             K_SDS, K_SDX: begin
-                dn.ill = dn.ill || l > 2 || s > 1 || !al(i_vs2, l + 1) || !al(i_vd, l) ||
+                dn.ill = dn.ill || l > 6'sd2 || s > 6'sd1 || !al(i_vs2, l + 6'sd1) || !al(i_vd, l) ||
                          (!i_vm && i_vd == 5'd0);
-                if (i_vd != i_vs2) dn.ill = dn.ill || ovl(int'(i_vd), sz(l), int'(i_vs2), sz(l + 1));
+                if (i_vd != i_vs2) dn.ill = dn.ill || ovl(rn(i_vd), sz(l), rn(i_vs2), sz(l + 6'sd1));
                 if (chk == K_SDS) dn.ill = dn.ill || !al(i_vs1, l);
             end
             K_EXT2, K_EXT4: begin
-                ewl = (chk == K_EXT2) ? 1 : 2;                // log2 of the factor
-                dn.ill = dn.ill || s - ewl < 0 || l - ewl < -3 || !al(i_vd, l) ||
+                ewl = (chk == K_EXT2) ? 6'sd1 : 6'sd2;                // log2 of the factor
+                dn.ill = dn.ill || s - ewl < 6'sd0 || l - ewl < -6'sd3 || !al(i_vd, l) ||
                          !al(i_vs2, l - ewl) || (!i_vm && i_vd == 5'd0);
                 if (!dn.ill) begin
-                    if (l - ewl < 0) dn.ill = ovl(int'(i_vd), sz(l), int'(i_vs2), sz(l - ewl));
-                    else             dn.ill = ovlw(int'(i_vd), sz(l), int'(i_vs2), sz(l - ewl));
+                    if (l - ewl < 6'sd0) dn.ill = ovl(rn(i_vd), sz(l), rn(i_vs2), sz(l - ewl));
+                    else             dn.ill = ovlw(rn(i_vd), sz(l), rn(i_vs2), sz(l - ewl));
                 end
             end
-            K_RED: dn.ill = dn.ill || (dn.ed != sw && s > 1) || !al(i_vs2, l);
+            K_RED: dn.ill = dn.ill || (dn.ed != sw && s > 6'sd1) || !al(i_vs2, l);
             K_SLIDE, K_SLUP: dn.ill = dn.ill || !al(i_vs2, l) || !al(i_vd, l) ||
                                      (!i_vm && i_vd == 5'd0) || (chk == K_SLUP && i_vd == i_vs2);
             K_GATH: dn.ill = dn.ill || !al(i_vd, l) || !al(i_vs2, l) || !al(i_vs1, l) ||
@@ -497,31 +518,32 @@ module rv32i_vec import rv32i_pkg::*; #(
             K_GATHX: dn.ill = dn.ill || !al(i_vd, l) || !al(i_vs2, l) || i_vd == i_vs2 ||
                               (!i_vm && i_vd == 5'd0);
             K_GATH16: begin
-                int el16;
-                el16 = l + 1 - s;                           // EMUL of the 16-bit indexes
-                dn.ill = dn.ill || el16 < -3 || el16 > 3 || !al(i_vd, l) || !al(i_vs2, l) ||
-                         !al(i_vs1, el16) || ovl(int'(i_vd), sz(l), int'(i_vs1), sz(el16)) ||
+                lg_t el16;
+                el16 = l + 6'sd1 - s;                           // EMUL of the 16-bit indexes
+                dn.ill = dn.ill || el16 < -6'sd3 || el16 > 6'sd3 || !al(i_vd, l) || !al(i_vs2, l) ||
+                         !al(i_vs1, el16) || ovl(rn(i_vd), sz(l), rn(i_vs1), sz(el16)) ||
                          i_vd == i_vs2 || (!i_vm && i_vd == 5'd0);
             end
             K_COMP: dn.ill = dn.ill || !al(i_vd, l) || !al(i_vs2, l) || i_vd == i_vs2 ||
-                             ovl(int'(i_vd), sz(l), int'(i_vs1), 1);
+                             ovl(rn(i_vd), sz(l), rn(i_vs1), 8'd1);
             K_IOTA: dn.ill = dn.ill || (!i_vm && i_vd == 5'd0) || !al(i_vd, l) ||
-                             ovl(int'(i_vd), sz(l), int'(i_vs2), 1);
+                             ovl(rn(i_vd), sz(l), rn(i_vs2), 8'd1);
             K_VID:  dn.ill = dn.ill || !al(i_vd, l) || (!i_vm && i_vd == 5'd0);
             K_MSF:  dn.ill = dn.ill || (!i_vm && i_vd == 5'd0) || i_vd == i_vs2;
-            K_WMV:  dn.ill = dn.ill || !al(i_vd, int'(nreg_l)) || !al(i_vs2, int'(nreg_l));
+            K_WMV:  dn.ill = dn.ill || !al(i_vd, lg_t'({3'd0, nreg_l})) || !al(i_vs2, lg_t'({3'd0, nreg_l}));
             default: ;
         endcase
 
         // ---- loads/stores: EMUL, alignment, segment limits (VI_CHECK_LOAD/STORE/LD_INDEX)
         if (dn.cls == C_LD || dn.cls == C_ST) begin
-            int el, nf1, fl;
-            nf1 = int'(dn.nf) + 1;
+            lg_t el, fl;
+            rn_t nf1;
+            nf1 = rn_t'(dn.nf) + 8'd1;
             if (dn.mop == 2'b00 && i_vs2 == 5'b01000) begin          // whole registers
                 dn.ill = dn.ill || !(dn.nf == 3'd0 || dn.nf == 3'd1 || dn.nf == 3'd3 || dn.nf == 3'd7) ||
-                         !al(i_vd, (dn.nf == 3'd7) ? 3 : (dn.nf == 3'd3) ? 2 : int'(dn.nf)) ||
+                         !al(i_vd, (dn.nf == 3'd7) ? 6'sd3 : (dn.nf == 3'd3) ? 6'sd2 : lg_t'({3'd0, dn.nf})) ||
                          (dn.cls == C_ST && dn.ie != 2'd0);
-                dn.evl  = 8'((nf1 * VLENB) >> dn.le);
+                dn.evl  = 8'((9'(nf1) << 4) >> dn.le);
                 dn.word = 1'b1;
                 dn.vm   = 1'b1;
                 dn.fl   = 2'd0;
@@ -530,37 +552,37 @@ module rv32i_vec import rv32i_pkg::*; #(
                 dn.nf   = 3'd0;
             end else if (dn.mop == 2'b00 && i_vs2 == 5'b01011) begin  // vlm / vsm
                 dn.ill  = dn.ill || dn.nf != 3'd0 || dn.ie != 2'd0 || !i_vm;
-                dn.evl  = 8'((int'(vl) + 7) >> 3);
+                dn.evl  = 8'((9'(vl) + 9'd7) >> 3);
                 dn.word = 1'b1;
                 dn.vm   = 1'b1;
             end else begin
                 if (dn.mop[0]) begin                                  // indexed
-                    int ei;
-                    ei = l + int'(dn.ie) - s;                         // index EMUL
+                    lg_t ei;
+                    ei = l + lg_t'({4'd0, dn.ie}) - s;                         // index EMUL
                     el = l;
-                    fl = l < 0 ? 0 : l;
-                    dn.ill = dn.ill || ei < -3 || ei > 3 || !al(i_vd, l) || !al(i_vs2, ei) ||
-                             nf1 * sz(l) > 8 || int'(i_vd) + nf1 * sz(l) > 32;
+                    fl = l < 6'sd0 ? 6'sd0 : l;
+                    dn.ill = dn.ill || ei < -6'sd3 || ei > 6'sd3 || !al(i_vd, l) || !al(i_vs2, ei) ||
+                             (10'(nf1) << fl) > 10'd8 || 10'(rn(i_vd)) + (10'(nf1) << fl) > 10'd32;
                     // destination vs index overlap (loads)
                     if (dn.cls == C_LD) begin
-                        for (int f = 0; f < 8; f++) if (f < nf1) begin
-                            int sv;
-                            sv = int'(i_vd) + sz(l) * f;
-                            if (int'(dn.ie) > s) begin
-                                if (sv != int'(i_vs2)) dn.ill = dn.ill || ovl(sv, sz(l), int'(i_vs2), sz(ei));
-                            end else if (int'(dn.ie) < s) begin
-                                if (ei < 0) dn.ill = dn.ill || ovl(sv, sz(l), int'(i_vs2), sz(ei));
-                                else        dn.ill = dn.ill || ovlw(sv, sz(l), int'(i_vs2), sz(ei));
+                        for (int f = 0; f < 8; f++) if (8'(f) < nf1) begin
+                            rn_t sv;
+                            sv = rn(i_vd) + 8'(f) * sz(l);
+                            if (lg_t'({4'd0, dn.ie}) > s) begin
+                                if (sv != rn(i_vs2)) dn.ill = dn.ill || ovl(sv, sz(l), rn(i_vs2), sz(ei));
+                            end else if (lg_t'({4'd0, dn.ie}) < s) begin
+                                if (ei < 6'sd0) dn.ill = dn.ill || ovl(sv, sz(l), rn(i_vs2), sz(ei));
+                                else        dn.ill = dn.ill || ovlw(sv, sz(l), rn(i_vs2), sz(ei));
                             end
                             // a segment load's fields never overlap the index (any widths)
-                            if (nf1 > 1) dn.ill = dn.ill || ovl(sv, sz(l), int'(i_vs2), sz(ei));
+                            if (nf1 > 8'd1) dn.ill = dn.ill || ovl(sv, sz(l), rn(i_vs2), sz(ei));
                         end
                     end
                 end else begin
-                    el = l + int'(dn.ie) - s;                         // data EMUL
-                    fl = el < 0 ? 0 : el;
-                    dn.ill = dn.ill || el < -3 || el > 3 || !al(i_vd, el) ||
-                             nf1 * sz(el) > 8 || int'(i_vd) + nf1 * sz(el) > 32;
+                    el = l + lg_t'({4'd0, dn.ie}) - s;                         // data EMUL
+                    fl = el < 6'sd0 ? 6'sd0 : el;
+                    dn.ill = dn.ill || el < -6'sd3 || el > 6'sd3 || !al(i_vd, el) ||
+                             (10'(nf1) << fl) > 10'd8 || 10'(rn(i_vd)) + (10'(nf1) << fl) > 10'd32;
                 end
                 if (dn.cls == C_LD) dn.ill = dn.ill || (!i_vm && i_vd == 5'd0);
                 dn.fl   = 2'(fl);
@@ -577,10 +599,11 @@ module rv32i_vec import rv32i_pkg::*; #(
     // (one 32 x 8 memory per column, written through one port: LUTRAM, RAM32M on a 7-series)
     logic [127:0] v0q;
 
-    function automatic logic [4:0] colr(input logic [4:0] r, input logic [7:0] g, input int c);
-        logic [7:0] k;
-        k = 8'((c - int'(g[3:0])) & 15);
-        return r + 5'((g + k) >> 4);
+    // column c of the group at (R, G) is in register R + G / 16, or the one after when c is
+    // below G mod 16: one 5-bit add per port and a choice per column (no add per column)
+    function automatic logic [4:0] colr(input logic [4:0] rb, input logic [4:0] rb1,
+                                        input logic [3:0] g, input int c);
+        return 4'(c) < g ? rb1 : rb;
     endfunction
 
     logic [4:0]   pa_r, pb_r, pc_r;
@@ -597,6 +620,7 @@ module rv32i_vec import rv32i_pkg::*; #(
 
     // write port: wide (a whole register, byte enables) or narrow (up to 4 bytes from (R, G))
     logic         w_wide, w_nar;
+    logic [4:0]   w_b, w_b1;                // w_r + w_g / 16, and the register after
     logic [4:0]   w_r;
     logic [15:0]  w_be;
     logic [127:0] w_d;
@@ -614,21 +638,46 @@ module rv32i_vec import rv32i_pkg::*; #(
             if (w_wide) begin
                 col_we[c] = w_be[c];
             end else if (w_nar && k < 4 && w_bem[k[1:0]]) begin
-                col_we[c] = 1'b1; col_wa[c] = w_r + 5'((w_g + k) >> 4); col_wd[c] = w_d4[8*k[1:0] +: 8];
+                col_we[c] = 1'b1; col_wa[c] = colr(w_b, w_b1, w_g[3:0], c); col_wd[c] = w_d4[8*k[1:0] +: 8];
             end
         end
     end
+    logic [4:0] pa_b, pb_b, pc_b, pa_b1, pb_b1, pc_b1;
+    // (G + c) wraps at 256 bytes: a word store's offset can be -1..-3 (its unused bytes)
+    assign pa_b = pa_r + 5'(pa_g[7:4]);  assign pa_b1 = pa_r + 5'(4'(pa_g[7:4] + 4'd1));
+    assign pb_b = pb_r + 5'(pb_g[7:4]);  assign pb_b1 = pb_r + 5'(4'(pb_g[7:4] + 4'd1));
+    assign pc_b = pc_r + 5'(pc_g[7:4]);  assign pc_b1 = pc_r + 5'(4'(pc_g[7:4] + 4'd1));
+    assign w_b  = w_r  + 5'(w_g[7:4]);   assign w_b1  = w_r  + 5'(4'(w_g[7:4] + 4'd1));
+    // the write goes into flops first (cw_*) and into the columns a cycle later: whatever reads
+    // a register an instruction wrote comes at least two cycles after that write (the engine's
+    // next instruction waits for bg_q, a load's write is covered by cw_v in go)
+    logic [VLENB-1:0]  cw_we;
+    logic [4:0]        cw_wa [VLENB];
+    logic [7:0]        cw_wd [VLENB];
+    logic              cw_v;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            cw_we <= '0;
+            cw_v  <= 1'b0;
+        end else begin
+            cw_we <= col_we;
+            cw_v  <= w_wide || w_nar;
+        end
+    always_ff @(posedge clk) begin
+        cw_wa <= col_wa;
+        cw_wd <= col_wd;
+    end
     for (genvar gc = 0; gc < VLENB; gc++) begin : g_col
         logic [7:0] mem [32];
-        always_ff @(posedge clk) if (col_we[gc]) mem[col_wa[gc]] <= col_wd[gc];
-        assign pa_w[8*gc +: 8] = mem[colr(pa_r, pa_g, gc)];
-        assign pb_w[8*gc +: 8] = mem[colr(pb_r, pb_g, gc)];
-        assign pc_w[8*gc +: 8] = mem[colr(pc_r, pc_g, gc)];
+        always_ff @(posedge clk) if (cw_we[gc]) mem[cw_wa[gc]] <= cw_wd[gc];
+        assign pa_w[8*gc +: 8] = mem[colr(pa_b, pa_b1, pa_g[3:0], gc)];
+        assign pb_w[8*gc +: 8] = mem[colr(pb_b, pb_b1, pb_g[3:0], gc)];
+        assign pc_w[8*gc +: 8] = mem[colr(pc_b, pc_b1, pc_g[3:0], gc)];
         initial for (int r = 0; r < 32; r++) mem[r] = '0;
     end
     always_ff @(posedge clk)
         for (int c = 0; c < VLENB; c++)
-            if (col_we[c] && col_wa[c] == 5'd0) v0q[8*c +: 8] <= col_wd[c];
+            if (cw_we[c] && cw_wa[c] == 5'd0) v0q[8*c +: 8] <= cw_wd[c];
     initial v0q = '0;
 
     // ------------------------------------------------------------------ control
@@ -642,12 +691,13 @@ module rv32i_vec import rv32i_pkg::*; #(
     logic [31:0] nx1_q, nx2_q;
     logic [3:0]  ecode_q;
     logic [31:0] etval_q;
+    logic        wrote_q;                   // a load micro-op of this instruction went down
     logic [6:0]  vk_q;
     logic [7:0]  nvl_q, nvt_q;
     logic        go;                        // ST_GO and allowed to start
     logic        is_ls;
     assign is_ls = dq.cls == C_LD || dq.cls == C_ST;
-    assign go    = st == ST_GO && !dq.ill && !(dq.drain && pend);
+    assign go    = st == ST_GO && !dq.ill && !(dq.drain && (pend || cw_v));
 
     assign busy      = req && st != ST_DONE;
     // past ST_GO a non-memory instruction has written registers: it must retire. A load or
@@ -662,6 +712,7 @@ module rv32i_vec import rv32i_pkg::*; #(
     assign stop      = st == ST_DONE && stop_q;
     // not started (VS Off, or killed before ST_GO): vstart stays as it is
     assign vk        = st == ST_DEC ? vstart : vk_q;
+    assign wrote     = wrote_q;
     assign set_vl    = setvl_q;
     assign new_vl    = nvl_q;
     assign new_vtype = nvt_q;
@@ -708,10 +759,11 @@ module rv32i_vec import rv32i_pkg::*; #(
 
     // ------------------------------------------------------------------ single-cycle ops (ST_GO)
     // ports there: A = vs2, B = vs1, C = vd, whole registers
+    logic [127:0] mreg_q;                   // vcompress: vs1; viota, vmsbf & co., vcpop, vfirst: vs2
     logic [127:0] body, mact, mres_go, msf_v;
     logic [7:0]   popc, first;
     logic         found;
-    logic [127:0] pm, lsb, below;
+    logic [127:0] pm, pmd, lsb, below;
     logic [2:0]   pc4 [32];
     logic [3:0]   pc8 [16];
     logic [4:0]   pc16 [8];
@@ -729,11 +781,13 @@ module rv32i_vec import rv32i_pkg::*; #(
             3'b110:  mres_go = ~(pa_w | pb_w);  // vmnor
             default: mres_go = ~(pa_w ^ pb_w);  // vmxnor
         endcase
-        // the active set bits: their count (an adder tree), the lowest (m & -m: a carry chain)
-        // and its index (an OR tree), and the bits below it (lowest - 1: all ones if none)
-        pm    = pa_w & mact;
-        lsb   = pm & (~pm + 128'd1);
-        below = lsb - 128'd1;
+        // vmsbf/vmsif/vmsof, vcpop, vfirst: a cycle after ST_GO, from vs2 in mreg_q. The active
+        // set bits: their count (an adder tree), the lowest and the bits below it (both from
+        // one carry chain, pm - 1: all ones if none), and its index (an OR tree)
+        pm    = mreg_q & mact;
+        pmd   = pm - 128'd1;
+        lsb   = pm & ~pmd;
+        below = ~pm & pmd;
         found = |pm;
         for (int b = 0; b < 7; b++) begin
             logic o;
@@ -760,13 +814,29 @@ module rv32i_vec import rv32i_pkg::*; #(
     // S0 (k_q < nsteps): read whole registers -> s1_*; S1: pick elements, lane stage A; S2: lane
     // stage B and the write. Reductions: S1 reduces the step's elements (rtree -> red_q), S2
     // folds that into acc_q
-    logic [7:0]       k_q, nsteps, i0;
+    logic [7:0]       k_q, nsteps, i0, i0_q;   // i0_q: k_q x P, kept as a count
     logic             s0_go, s1_v, s2_v, red_v;
     logic [7:0]       s1_i, s2_i;
-    logic [127:0]     s1_wa, s1_wb, s1_wc;
     logic [LANES-1:0] s1_m, s1_act, s2_act;
     logic [4:0]       s2_rd;
-    logic [7:0]       s2_od;
+    logic [VLENB-1:0] s2_bwe;               // the write's bytes, and the lane byte (lane x 4 + byte)
+    logic [$clog2(4*LANES)-1:0] s2_bsel [VLENB];  // each takes
+    // (computed here, registered in S1: Verilator can't take nonblocking writes to an array
+    // inside a loop in every configuration)
+    logic [VLENB-1:0] s1_bwe;
+    logic [$clog2(4*LANES)-1:0] s1_bsel [VLENB];
+    always_comb
+        for (int c = 0; c < VLENB; c++) begin
+            s1_bwe[c]  = 1'b0;
+            s1_bsel[c] = '0;
+            for (int j = 0; j < LANES; j++)
+                for (int b = 0; b < 4; b++)
+                    if (b < (1 << dq.ed) && s1_act[j] &&
+                        (int'(grp(s1_i, dq.ed)) & 15) + (j << dq.ed) + b == c) begin
+                        s1_bwe[c]  = 1'b1;
+                        s1_bsel[c] = ($clog2(4*LANES))'(4*j + b);
+                    end
+        end
     logic [127:0]     mres_q;
     logic [32:0]      acc_q, red_q;
     assign nsteps = 8'((int'(dq.evl) + int'(dq.p) - 1) >> dq.lp);
@@ -775,35 +845,31 @@ module rv32i_vec import rv32i_pkg::*; #(
     logic [7:0] k_cur;
     assign go_eng = go && (dq.cls == C_AR || dq.cls == C_RED);
     assign k_cur  = go_eng ? 8'd0 : k_q;
-    assign i0     = 8'(k_cur << dq.lp);
+    assign i0     = go_eng ? 8'd0 : i0_q;
     assign s0_go  = ((bg_q && !fin_q) || go_eng) && (dq.cls == C_AR || dq.cls == C_RED) && k_cur < nsteps;
 
     function automatic logic [7:0] grp(input logic [7:0] i, input logic [1:0] e);  // byte of element i
         return 8'(i << e);
     endfunction
-    function automatic logic [31:0] pick(input logic [127:0] w, input logic [7:0] i,
-                                         input int j, input logic [1:0] e);
-        int byt;
+    // lane j's byte offset in a register read in S0 (the step's elements start at byte
+    // grp(i0) mod 16)
+    function automatic logic [3:0] boff(input logic [7:0] i, input int j, input logic [1:0] e);
+        return 4'((int'(grp(i, e)) & 15) + (j << e));
+    endfunction
+    function automatic logic [31:0] pick(input logic [127:0] w, input logic [3:0] o, input logic [1:0] e);
         logic [31:0] r;
-        byt = (int'(grp(i, e)) & 15) + (j << e);
         r = '0;
         case (e)
-            2'd0:    r[7:0]  = w[8*(byt & 15) +: 8];
-            2'd1:    r[15:0] = w[8*(byt & 14) +: 16];
-            default: r       = w[8*(byt & 12) +: 32];
+            2'd0:    r[7:0]  = w[8*o +: 8];
+            2'd1:    r[15:0] = w[8*{o[3:1], 1'b0} +: 16];
+            default: r       = w[8*{o[3:2], 2'b00} +: 32];
         endcase
         return r;
     endfunction
+    // each lane's operands, picked out of the registers read in S0 (S1 starts from flops)
     logic [31:0] la [LANES];
     logic [31:0] lb [LANES];
     logic [31:0] lc [LANES];
-    always_comb begin
-        for (int j = 0; j < LANES; j++) begin
-            la[j] = pick(s1_wa, s1_i, j, dq.ea);
-            lb[j] = dq.bsel == 2'd0 ? pick(s1_wb, s1_i, j, dq.eb) : bx;
-            lc[j] = pick(s1_wc, s1_i, j, dq.ed);
-        end
-    end
 
     logic [31:0]      lres [LANES];
     logic [LANES-1:0] lmb, lsat;
@@ -865,19 +931,30 @@ module rv32i_vec import rv32i_pkg::*; #(
             default: return '0;                                    // sum, or, xor, maxu
         endcase
     endfunction
+    // the step's elements, extended (inactive ones are the identity) into rl_q in S1, then reduced
+    // as a balanced tree into red_q: log2(P) compare levels instead of P in a row
+    logic [32:0] rl_q [LANES];
+    logic        rl_v;
     logic [32:0] rtree;
     always_comb begin
-        rtree = rid(dq.op[2:0], dq.es);
+        logic [32:0] t [2*LANES];
         for (int j = 0; j < LANES; j++)
-            if (s1_act[j]) rtree = rop(dq.op[2:0], rtree, rext(la[j], dq.ea, dq.sa));
+            t[LANES + j] = rl_q[j];
+        for (int n = LANES - 1; n >= 1; n--)
+            t[n] = rop(dq.op[2:0], t[2*n], t[2*n + 1]);
+        rtree = t[1];
     end
 
     // ------------------------------------------------------------------ serial engine
     // one element a cycle, the read (async) and the write in the same cycle. k_q is the
     // element (the output one, or for vcompress the input one)
     logic [31:0]  cnt_q, gidx_q;
+    logic [7:0]   sidx_q;                   // the element read (slides: k_q -+ OFFSET etc.), kept as a count
+    logic         sw_v;                     // the write, a cycle after the read
+    logic [7:0]   sw_g;
+    logic [3:0]   sw_bem;
+    logic [31:0]  sw_d;
     logic         gph_q;                    // vrgather.vv: phase 1 (gidx_q holds vs1[k])
-    logic [127:0] mreg_q;                   // vcompress: vs1; viota: vs2
     logic         ser_end, ser_next, ser_w, ser_val;
     logic [7:0]   ser_o, ser_s;
     logic [31:0]  ser_d, soff;
@@ -900,12 +977,12 @@ module rv32i_vec import rv32i_pkg::*; #(
         ser_end  = k_q >= dq.evl;
         ser_w    = act;
         ssum     = 33'(k_q) + 33'(soff);
+        ser_s    = sidx_q;
         case (dq.op)
-            S_UP:    ser_s = 8'(32'(k_q) - soff);
-            S_DOWN:  begin ser_s = ssum[7:0]; ser_val = ssum < 33'(dq.vlmax); end
-            S_UP1:   begin ser_s = k_q - 8'd1; if (k_q == 8'd0) ser_d = x1_q; end
-            S_DOWN1: begin ser_s = k_q + 8'd1; if (k_q == dq.evl - 8'd1) ser_d = x1_q; end
-            S_GATH:  begin ser_s = soff[7:0]; ser_val = soff < 32'(dq.vlmax); end
+            S_DOWN:  ser_val = ssum < 33'(dq.vlmax);
+            S_UP1:   if (k_q == 8'd0) ser_d = x1_q;
+            S_DOWN1: if (k_q == dq.evl - 8'd1) ser_d = x1_q;
+            S_GATH:  ser_val = soff < 32'(dq.vlmax);
             S_GATHV: begin ser_s = gidx_q[7:0]; ser_val = gidx_q < 32'(dq.vlmax); end
             S_COMP:  begin ser_o = cnt_q[7:0]; ser_w = mreg_q[k_q[6:0]]; end
             S_IOTA:  ser_d = cnt_q;
@@ -921,7 +998,8 @@ module rv32i_vec import rv32i_pkg::*; #(
     // one element at a time, restoring, one quotient bit a cycle (SEW cycles)
     logic        dv_busy;
     logic [5:0]  dv_n;
-    logic [31:0] dv_q, dv_r, dv_d, dv_a, dv_ra;
+    logic [31:0] dv_q, dv_r, dv_d, dv_a, dv_ra, dv_rb;
+    logic        dv_ld;
     logic        dv_qneg, dv_rneg, dv_z, dv_ovf, dv_done;
     logic [31:0] dv_res;
     assign dv_done = bg_q && dq.cls == C_DIV && dv_busy && dv_n == 6'd0;
@@ -931,16 +1009,31 @@ module rv32i_vec import rv32i_pkg::*; #(
     end
 
     // ------------------------------------------------------------------ load/store sequencer
+    // Two stages, so that no path runs from the element counter through the address arithmetic,
+    // a register read and the page check into the pipeline in one cycle:
+    //   prepare (li_q, lf_q, row_q, fld_q, cidx_q): works out the access for element li_q, field
+    //           lf_q (or, in word mode, the aligned word holding element li_q) and puts it in the
+    //           slot (s_*), physical address, byte lanes, tag and all; inactive elements are
+    //           skipped here without using the slot
+    //   issue   (the slot): hands the access to EX/MEM (mo_*) from flops, or raises the fault
+    //           the slot holds, or stops for an interrupt at an element boundary
+    // vstart, if the instruction stops now, is the slot's element, or li_q when the slot is empty:
+    // every element before it is done (or inactive), nothing from it on has gone out.
     //   L_SKIP  strided / segment: row_q = base + vstart x row stride, one add a cycle
-    //   L_ISS   one access a cycle (unless the pipeline is frozen); element li_q, field lf_q,
-    //           or in word mode the aligned word holding element li_q
-    //   L_LOOK, L_CHK, L_WALK   the page isn't the one translated last: look it up in the data
-    //           TLB (registered), walk if it misses, fault if it has to
-    typedef enum logic [2:0] {L_SKIP, L_ISS, L_LOOK, L_CHK, L_WALK} lst_t;
+    //   L_ISS   prepare and issue run
+    //   L_LOOK, L_CHK, L_WALK   li_q's page isn't the one translated last (the slot is empty by
+    //           then): look it up in the data TLB (registered), walk if it misses, fault if it
+    //           has to
+    // cidx_q is x1 + element li_q's index (indexed accesses), from craw_q (element li_q + 1's
+    // index, read a cycle before as li_q + 2), so neither the register read nor the add is in
+    // the address path. L_IDX (once, after ST_GO, which read the first index) fills them
+    typedef enum logic [2:0] {L_SKIP, L_ISS, L_LOOK, L_CHK, L_WALK, L_IDX} lst_t;
     lst_t        ls;
     logic [7:0]  li_q;
     logic [2:0]  lf_q;
-    logic [31:0] row_q, fld_q, lva_q;
+    logic [31:0] row_q, fld_q, lva_q, cidx_q, craw_q;
+    logic [7:0]  pbg_q;                     // the index read next: grp(li_q + 2), or li_q + 1 in L_IDX
+    logic [127:0] vm_q;                     // mask bits from element li_q on (v0 >> li_q, all ones unmasked)
     logic        pgv_q, hit_q, pf_q;
     logic [19:0] vpn_q, ppn_q, lpa_q;
     logic [6:0]  skip_q;
@@ -950,65 +1043,94 @@ module rv32i_vec import rv32i_pkg::*; #(
     assign ew      = 32'd1 << de;
     assign rstride = dq.mop == 2'b10 ? x2_q : ((32'(dq.nf) + 32'd1) << de);
 
-    logic        l_store, l_word, l_end, l_act, l_any, l_whole, l_mis, l_hit, l_io, l_issue, l_stop;
-    logic [31:0] l_va, l_pva, l_pa, l_idx, l_w, l_firstb;
-    logic [7:0]  l_iend, l_ei, l_g0;
+    // the slot
+    logic        s_v, s_mis, s_lf0, p_halt;
+    logic [7:0]  s_ei;
+    logic [31:0] s_pva, s_pa;
+    logic [2:0]  s_f3;
+    logic [17:0] s_tag;
+    logic [4:0]  s_pcr;
+    logic [7:0]  s_pcg;
+
+    logic        l_store, l_word, l_end, l_act, l_any, l_whole, l_mis, l_hit, l_io, l_issue, l_stop,
+                 l_done, l_take, l_fill, l_skip;
+    logic [31:0] l_va, l_pva, l_firstb, l_w, l_pa;
+    logic [7:0]  l_adv, l_ei, l_g0, l_eb;
+    logic [9:0]  l_off;                     // l_w - x1 (byte offset of the word in the group)
     logic [3:0]  l_be, l_bem;
-    logic [1:0]  l_j0;
+    logic [1:0]  l_j0, l_fb;
+    // word mode, kept as counts beside li_q (so a step's byte enables come from flops):
+    // off_q = l_off, fb_q = l_fb (element li_q's byte in its word), rem_q = body bytes from the
+    // word on (evl x EEW - off_q). l_nfb: fb after one element (l_nwr: into the next word)
+    logic [9:0]  off_q;
+    logic [31:0] wa_q;                      // x1 + off_q: the word's address
+    logic [1:0]  fb_q, l_nfb;
+    logic        l_nwr;
+    logic signed [10:0] rem_q;
     logic [4:0]  l_rf;
+    logic [2:0]  l_f3;
     logic        l_full;
     assign l_store = dq.cls == C_ST;
     assign l_word  = dq.word && (x1_q & (ew - 32'd1)) == 32'd0;
     always_comb begin
-        logic [31:0] wend;
         l_rf     = dq.vd + 5'(lf_q << dq.fl);
-        l_idx    = ezx(pb_4, dq.ie);
         l_end    = li_q >= dq.evl;
-        l_act    = dq.vm || v0q[li_q[6:0]];
-        l_firstb = x1_q + (32'(li_q) << de);
-        l_w      = l_firstb & ~32'd3;
-        wend     = x1_q + (32'(dq.evl) << de);
-        l_iend   = 8'((l_w + 32'd4 - x1_q) >> de);
-        if (l_iend > dq.evl) l_iend = dq.evl;
-        for (int j = 0; j < 4; j++) begin
-            logic [31:0] b;
-            logic [7:0]  ei;
-            b  = l_w + 32'(j);
-            ei = 8'((b - x1_q) >> de);
-            l_be[j] = b >= l_firstb && b < wend && (dq.vm || v0q[ei[6:0]]);
-        end
+        l_act    = vm_q[0];
+        l_firstb = {wa_q[31:2], fb_q};             // x1 + li_q x EEW (word mode)
+        l_w      = {wa_q[31:2], 2'b00};
+        // word mode, in group bytes (byte b of memory is group byte b - x1). x1 is EEW-aligned
+        // there, so a word holds whole elements: l_adv of them from li_q on (li_q + l_adv may
+        // pass evl at the end; l_end then)
+        l_fb     = fb_q;
+        l_off    = off_q;
+        l_adv    = 8'((3'd4 - 3'(fb_q)) >> de);
+        {l_nwr, l_nfb} = 3'(fb_q) + (3'd1 << de);
+        for (int j = 0; j < 4; j++)
+            // byte j belongs to element li_q + (j - fb) / EEW (j >= fb), inside the body
+            l_be[j] = 2'(j) >= l_fb && $signed(11'(j)) < rem_q && vm_q[2'((2'(j) - l_fb) >> de)];
         l_full = l_be == 4'b1111;
         l_j0   = l_be[0] ? 2'd0 : l_be[1] ? 2'd1 : l_be[2] ? 2'd2 : 2'd3;
         // the element access (element mode, or one element of a word that can't go whole)
         if (lf_q != 3'd0)        l_va = fld_q;
         else if (l_word)         l_va = l_firstb;
-        else if (dq.mop[0])      l_va = x1_q + l_idx;
+        else if (dq.mop[0])      l_va = cidx_q;
         else                     l_va = row_q;
         // what this step touches, and the address a fault reports: in word mode the first
         // active element of the word
         l_any  = l_word ? l_be != 4'd0 : l_act;
-        l_pva  = l_word ? l_w + 32'(l_j0) : l_va;
-        l_ei   = l_word ? 8'((l_pva - x1_q) >> de) : li_q;
-        l_mis  = (de == 2'd1 && l_pva[0]) || (de == 2'd2 && l_pva[1:0] != 2'd0);
-        l_hit  = !xl || (pgv_q && l_pva[31:12] == vpn_q);
-        l_pa   = xl ? {ppn_q, l_va[11:0]} : l_va;
+        l_pva  = l_word ? {l_w[31:2], l_j0} : l_va;
+        l_ei   = l_word ? 8'((l_off + 10'(l_j0)) >> de) : li_q;
+        // (word mode: x1 is EEW-aligned, so every element is; the page is the word's)
+        l_mis  = !l_word && ((de == 2'd1 && l_va[0]) || (de == 2'd2 && l_va[1:0] != 2'd0));
+        l_hit  = !xl || (pgv_q && (l_word ? l_firstb[31:12] : l_va[31:12]) == vpn_q);
         l_io   = ((xl ? {ppn_q, l_w[11:0]} : l_w) & IO_MASK) == IO_BASE;
         // a whole word: not in the IO window (a read there may have side effects), and a store
         // only when every byte of the word is written
         l_whole = l_word && !l_io && (!l_store || l_full);
-        l_stop  = lf_q == 3'd0 && irq_q;
-        l_issue = st == ST_RUN && is_ls && ls == L_ISS && !l_end && !l_stop && l_any &&
-                  !l_mis && l_hit && (l_whole || l_act);
-        l_g0    = l_whole ? 8'(l_w + 32'(l_j0) - x1_q) : grp(li_q, de);
+        l_g0    = l_whole ? 8'(l_off + 10'(l_j0)) : grp(li_q, de);
         l_bem   = l_whole ? (l_be >> l_j0) : (de == 2'd0 ? 4'b0001 : de == 2'd1 ? 4'b0011 : 4'b1111);
+        l_pa    = l_whole ? (xl ? {ppn_q, l_w[11:0]} : l_w) : (xl ? {ppn_q, l_va[11:0]} : l_va);
+        l_f3    = l_whole ? 3'b010 : (l_store ? {1'b0, de} : (de == 2'd2 ? 3'b010 : {1'b1, de}));
+        // issue: the slot goes down this cycle unless the pipeline holds it (stall); an
+        // interrupt stops the instruction at an element boundary
+        l_stop  = irq_q && (s_v ? s_lf0 : lf_q == 3'd0);
+        l_done  = !s_v && (l_end || p_halt);
+        l_issue = st == ST_RUN && is_ls && ls == L_ISS && s_v && !s_mis && !l_done && !l_stop;
+        // prepare: the slot is free this cycle (empty, or its access goes down)
+        l_take  = !s_v || (l_issue && !stall);
+        // nothing to access: no active byte in the word, or (element by element) an inactive
+        // element. Its page and alignment don't matter
+        l_skip  = !l_any || (!l_whole && !l_act);
+        l_fill  = st == ST_RUN && is_ls && ls == L_ISS && !l_end && !p_halt && !l_skip &&
+                  (l_mis || l_hit) && l_take;
     end
 
     assign mo_re    = l_issue && !l_store;
     assign mo_we    = l_issue &&  l_store;
-    assign mo_addr  = l_whole ? (xl ? {ppn_q, l_w[11:0]} : l_w) : l_pa;
+    assign mo_addr  = s_pa;
     assign mo_wdata = pc_4;
-    assign mo_f3    = l_whole ? 3'b010 : (l_store ? {1'b0, de} : (de == 2'd2 ? 3'b010 : {1'b1, de}));
-    assign mo_tag   = {l_whole ? dq.vd : l_rf, l_g0[6:0], l_bem, l_whole ? l_j0 : 2'd0};
+    assign mo_f3    = s_f3;
+    assign mo_tag   = s_tag;
     assign d_va     = lva_q;
     assign d_st     = l_store;
     assign d_req    = st == ST_RUN && is_ls && ls == L_WALK;
@@ -1022,9 +1144,9 @@ module rv32i_vec import rv32i_pkg::*; #(
         if (st == ST_RUN || bg_q) begin
             case (dq.cls)
                 C_AR, C_RED: begin
-                    pa_g = grp(i0, dq.ea) & 8'hF0;
-                    pb_g = grp(i0, dq.eb) & 8'hF0;
-                    pc_g = grp(i0, dq.ed) & 8'hF0;
+                    pa_g = grp(i0_q, dq.ea) & 8'hF0;
+                    pb_g = grp(i0_q, dq.eb) & 8'hF0;
+                    pc_g = grp(i0_q, dq.ed) & 8'hF0;
                 end
                 C_SER: begin
                     pa_g = grp(ser_s, dq.es);
@@ -1034,13 +1156,16 @@ module rv32i_vec import rv32i_pkg::*; #(
                     pa_g = grp(k_q, dq.es);
                     pb_g = grp(k_q, dq.es);
                 end
-                default: begin                      // loads/stores
+                default: begin                      // loads/stores: the next index, the slot's data
                     pb_r = dq.vs2;
-                    pb_g = grp(li_q, dq.ie);
-                    pc_r = l_whole ? dq.vd : l_rf;
-                    pc_g = l_whole ? 8'(l_w - x1_q) : grp(li_q, de);
+                    pb_g = pbg_q;
+                    pc_r = s_pcr;
+                    pc_g = s_pcg;
                 end
             endcase
+        end else if (st == ST_GO && is_ls) begin    // the first index (craw_q)
+            pb_r = dq.vs2;
+            pb_g = grp(8'(vstart), dq.ie);
         end
     end
 
@@ -1048,7 +1173,15 @@ module rv32i_vec import rv32i_pkg::*; #(
         w_wide = 1'b0; w_nar = 1'b0;
         w_r    = dq.vd; w_be = '0; w_d = '0;
         w_g    = '0; w_bem = '0; w_d4 = '0;
-        if (wb_we) begin
+        if (bg_q && dq.cls == C_AR && s2_v && !dq.md) begin
+            // (first: the elementwise write comes from the lanes, late) byte c from lane byte
+            // s2_bsel[c], chosen in S1
+            w_wide = 1'b1;
+            w_r    = s2_rd;
+            w_be   = s2_bwe;
+            for (int c = 0; c < VLENB; c++)
+                w_d[8*c +: 8] = lres[s2_bsel[c] >> 2][8*(s2_bsel[c] & 3) +: 8];
+        end else if (wb_we) begin
             w_nar = 1'b1;
             w_r   = wb_tag[17:13];
             w_g   = {1'b0, wb_tag[12:6]};
@@ -1057,33 +1190,20 @@ module rv32i_vec import rv32i_pkg::*; #(
         end else if (go && dq.cls == C_MASKL) begin
             w_wide = 1'b1; w_be = '1;
             w_d    = (body & mres_go) | (~body & pc_w);
-        end else if (go && dq.cls == C_MSF) begin
+        end else if (st == ST_RUN && dq.cls == C_MSF) begin
             w_wide = 1'b1; w_be = '1;
-            w_d    = (mact & msf_v) | (~mact & pc_w);
-        end else if (bg_q && dq.cls == C_AR && s2_v && !dq.md) begin
-            w_wide = 1'b1;
-            w_r    = s2_rd;
-            for (int j = 0; j < LANES; j++) begin
-                for (int b = 0; b < 4; b++) begin
-                    int pos;
-                    pos = int'(s2_od) + (j << dq.ed) + b;
-                    if (b < (1 << dq.ed) && s2_act[j] && pos < 16) begin
-                        w_be[pos]        = 1'b1;
-                        w_d[8*pos +: 8]  = lres[j][8*b +: 8];
-                    end
-                end
-            end
+            w_d    = (mact & msf_v) | (~mact & mres_q);
         end else if (fin_q && dq.md) begin
             w_wide = 1'b1; w_be = '1; w_d = mres_q;
         end else if (fin_q && dq.cls == C_RED && dq.evl != 8'd0) begin
             w_nar = 1'b1;
             w_bem = dq.ed == 2'd0 ? 4'b0001 : dq.ed == 2'd1 ? 4'b0011 : 4'b1111;
             w_d4  = acc_q[31:0];
-        end else if (ser_w) begin
+        end else if (sw_v) begin
             w_nar = 1'b1;
-            w_g   = grp(ser_o, dq.es);
-            w_bem = dq.es == 2'd0 ? 4'b0001 : dq.es == 2'd1 ? 4'b0011 : 4'b1111;
-            w_d4  = ser_d;
+            w_g   = sw_g;
+            w_bem = sw_bem;
+            w_d4  = sw_d;
         end else if (dv_done) begin
             w_nar = 1'b1;
             w_g   = grp(k_q, dq.es);
@@ -1093,18 +1213,18 @@ module rv32i_vec import rv32i_pkg::*; #(
     end
 
     // ------------------------------------------------------------------ sequencer
-    task automatic fault(input logic [3:0] code);
-        // an exception at element l_ei; a fault-only-first load past element 0 just ends there
-        if (dq.ff && l_ei != 8'd0) begin
+    task automatic fault(input logic [3:0] code, input logic [7:0] ei, input logic [31:0] va);
+        // an exception at element ei; a fault-only-first load past element 0 just ends there
+        if (dq.ff && ei != 8'd0) begin
             setvl_q <= 1'b1;
-            nvl_q   <= l_ei;
+            nvl_q   <= ei;
             nvt_q   <= vtype;
             nvill_q <= 1'b0;
         end else begin
             exc_q   <= 1'b1;
             ecode_q <= code;
-            etval_q <= l_pva;
-            vk_q    <= l_ei[6:0];
+            etval_q <= va;
+            vk_q    <= ei[6:0];
         end
         st <= ST_DONE;
     endtask
@@ -1120,19 +1240,27 @@ module rv32i_vec import rv32i_pkg::*; #(
             s1_v    <= 1'b0;
             s2_v    <= 1'b0;
             red_v   <= 1'b0;
+            rl_v    <= 1'b0;
             dv_busy <= 1'b0;
+            dv_ld   <= 1'b0;
             ls      <= L_ISS;
             pgv_q   <= 1'b0;
             irq_q   <= 1'b0;
             gph_q   <= 1'b0;
+            s_v     <= 1'b0;
+            p_halt  <= 1'b0;
             bg_q    <= 1'b0;
             bgd_q   <= 1'b0;
+            sw_v    <= 1'b0;
             got_q   <= 1'b0;
             fin_q   <= 1'b0;
+            wrote_q <= 1'b0;
             dq      <= '0;
         end else begin
             irq_q <= irq_pend;
+            if (l_issue && !stall && !l_store) wrote_q <= 1'b1;
             if (advance || !req) begin
+                wrote_q <= 1'b0;
                 st      <= ST_DEC;
                 got_q   <= 1'b0;
                 ill_q   <= 1'b0;
@@ -1184,28 +1312,48 @@ module rv32i_vec import rv32i_pkg::*; #(
                                     res_q   <= {24'd0, cfg_vl};
                                     st      <= ST_DONE;
                                 end
-                                C_MASKL, C_MSF: st <= ST_DONE;      // written this cycle
-                                C_POP: begin
-                                    res_q <= dq.op[0] ? (found ? {24'd0, first} : 32'hFFFF_FFFF)
-                                                      : {24'd0, popc};
-                                    st    <= ST_DONE;
-                                end
+                                C_MASKL: st <= ST_DONE;             // written this cycle
+                                C_MSF, C_POP: st <= ST_RUN;         // from mreg_q next cycle
                                 C_MVXS: begin
                                     res_q <= 32'(rext(pa_4, dq.es, 1'b1));
                                     st    <= ST_DONE;
                                 end
                                 C_LD, C_ST: begin
                                     li_q   <= 8'(vstart);
+                                    begin
+                                        logic [9:0] vb, o0;
+                                        logic [1:0] f0;
+                                        vb = 10'(vstart) << de;
+                                        f0 = x1_q[1:0] + vb[1:0];
+                                        o0 = vb - 10'(f0);
+                                        fb_q  <= f0;
+                                        off_q <= o0;
+                                        wa_q  <= x1_q + {{22{o0[9]}}, o0};
+                                        rem_q <= $signed(11'(10'(dq.evl) << de)) - $signed({o0[9], o0});  // o0 may be -1..-3
+                                    end
                                     lf_q   <= '0;
                                     row_q  <= x1_q;
                                     skip_q <= vstart;
-                                    ls     <= (dq.mop[0] || l_word) ? L_ISS : L_SKIP;
+                                    craw_q <= ezx(pb_4, dq.ie);
+                                    pbg_q  <= grp(8'(vstart) + 8'd1, dq.ie);
+                                    vm_q   <= dq.vm ? '1 : v0q >> vstart;
+                                    s_v    <= 1'b0;
+                                    p_halt <= 1'b0;
+                                    ls     <= dq.mop[0] ? L_IDX : l_word ? L_ISS : L_SKIP;
                                     st     <= ST_RUN;
                                 end
                                 C_SER: begin
                                     // vslideup starts at element OFFSET (below it nothing changes)
                                     if (dq.op == S_UP)
                                         k_q <= soff > 32'(dq.evl) ? dq.evl : soff[7:0];
+                                    case (dq.op)
+                                        S_UP:    sidx_q <= soff > 32'(dq.evl) ? 8'(32'(dq.evl) - soff) : 8'd0;
+                                        S_DOWN:  sidx_q <= soff[7:0];
+                                        S_UP1:   sidx_q <= 8'hFF;
+                                        S_DOWN1: sidx_q <= 8'd1;
+                                        S_GATH:  sidx_q <= soff[7:0];
+                                        default: sidx_q <= 8'd0;
+                                    endcase
                                     bg_q <= 1'b1;
                                     st   <= ST_DONE;
                                 end
@@ -1216,72 +1364,128 @@ module rv32i_vec import rv32i_pkg::*; #(
                             endcase
                         end
                     end
-                    ST_RUN: begin
-                        case (dq.cls)
-                            default: begin                       // loads and stores
-                                case (ls)
-                                    L_SKIP: begin
-                                        if (skip_q == 7'd0) ls <= L_ISS;
-                                        else begin
-                                            row_q  <= row_q + rstride;
-                                            skip_q <= skip_q - 7'd1;
-                                        end
-                                    end
-                                    L_ISS: begin
-                                        if (l_end) begin
-                                            vk_q <= '0;
-                                            st   <= ST_DONE;
-                                        end else if (l_stop) begin
-                                            stop_q <= 1'b1;
-                                            vk_q   <= li_q[6:0];
-                                            st     <= ST_DONE;
-                                        end else if (!l_any || (!l_whole && l_hit && !l_mis && !l_act)) begin
-                                            // nothing to access here: the next element (or word)
-                                            li_q  <= (l_word && !l_any) ? l_iend : li_q + 8'd1;
-                                            row_q <= row_q + rstride;
-                                            lf_q  <= '0;
-                                        end else if (l_mis) begin
-                                            fault(l_store ? EXC_SMISALIGN : EXC_LMISALIGN);
-                                        end else if (!l_hit) begin
-                                            lva_q <= l_pva;
-                                            ls    <= L_LOOK;
-                                        end else if (!stall) begin
-                                            // the access goes down this cycle (mo_*)
-                                            if (l_whole) li_q <= l_iend;
-                                            else if (!l_word && lf_q != dq.nf) begin
-                                                lf_q  <= lf_q + 3'd1;
-                                                fld_q <= l_va + ew;
-                                            end else begin
-                                                lf_q  <= '0;
-                                                li_q  <= li_q + 8'd1;
-                                                row_q <= row_q + rstride;
+                    ST_RUN: if (dq.cls == C_MSF) begin   // written this cycle
+                        st <= ST_DONE;
+                    end else if (dq.cls == C_POP) begin
+                        res_q <= dq.op[0] ? (found ? {24'd0, first} : 32'hFFFF_FFFF) : {24'd0, popc};
+                        st    <= ST_DONE;
+                    end else begin                       // loads and stores
+                        case (ls)
+                            L_SKIP: begin
+                                if (skip_q == 7'd0) ls <= L_ISS;
+                                else begin
+                                    row_q  <= row_q + rstride;
+                                    skip_q <= skip_q - 7'd1;
+                                end
+                            end
+                            L_ISS: begin
+                                // issue
+                                if (l_done) begin
+                                    vk_q <= '0;
+                                    st   <= ST_DONE;
+                                end else if (l_stop) begin
+                                    stop_q <= 1'b1;
+                                    vk_q   <= s_v ? s_ei[6:0] : li_q[6:0];
+                                    st     <= ST_DONE;
+                                end else if (s_v && s_mis) begin
+                                    fault(l_store ? EXC_SMISALIGN : EXC_LMISALIGN, s_ei, s_pva);
+                                end else if (l_issue && !stall) begin
+                                    s_v <= 1'b0;
+                                end
+                                // prepare
+                                if (!l_end && !p_halt) begin
+                                    if (l_skip) begin
+                                        // nothing to access here: the next element (or word)
+                                        if (l_word && !l_any) begin       // the whole word
+                                            li_q  <= li_q + l_adv;
+                                            vm_q  <= vm_q >> l_adv[2:0];
+                                            fb_q  <= 2'd0;
+                                            off_q <= off_q + 10'd4; wa_q <= wa_q + 32'd4;
+                                            rem_q <= rem_q - 11'sd4;
+                                        end else begin
+                                            li_q  <= li_q + 8'd1;
+                                            vm_q  <= vm_q >> 1;
+                                            fb_q  <= l_nfb;
+                                            if (l_nwr) begin
+                                                off_q <= off_q + 10'd4; wa_q <= wa_q + 32'd4;
+                                                rem_q <= rem_q - 11'sd4;
                                             end
                                         end
-                                    end
-                                    L_LOOK: begin
-                                        hit_q <= d_hit;
-                                        pf_q  <= d_pf;
-                                        lpa_q <= d_pa[31:12];
-                                        ls    <= L_CHK;
-                                    end
-                                    L_CHK: begin
-                                        if (!hit_q)    ls <= L_WALK;
-                                        else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE);
-                                        else begin
-                                            pgv_q <= 1'b1;
-                                            vpn_q <= lva_q[31:12];
-                                            ppn_q <= lpa_q;
-                                            ls    <= L_ISS;
+                                        row_q <= row_q + rstride;
+                                        lf_q  <= '0;
+                                        cidx_q <= x1_q + craw_q;
+                                        craw_q <= ezx(pb_4, dq.ie);
+                                        pbg_q  <= pbg_q + (8'd1 << dq.ie);
+                                    end else if (l_fill) begin
+                                        s_v    <= 1'b1;
+                                        s_mis  <= l_mis;
+                                        s_lf0  <= lf_q == 3'd0;
+                                        s_ei   <= l_ei;
+                                        s_pva  <= l_pva;
+                                        s_pa   <= l_pa;
+                                        s_f3   <= l_f3;
+                                        s_tag  <= {l_whole ? dq.vd : l_rf, l_g0[6:0], l_bem, l_whole ? l_j0 : 2'd0};
+                                        s_pcr  <= l_whole ? dq.vd : l_rf;
+                                        s_pcg  <= l_whole ? 8'(l_off) : grp(li_q, de);
+                                        if (l_mis) p_halt <= 1'b1;
+                                        else if (l_whole) begin
+                                            li_q  <= li_q + l_adv;
+                                            vm_q  <= vm_q >> l_adv[2:0];
+                                            fb_q  <= 2'd0;
+                                            off_q <= off_q + 10'd4; wa_q <= wa_q + 32'd4;
+                                            rem_q <= rem_q - 11'sd4;
                                         end
+                                        else if (!l_word && lf_q != dq.nf) begin
+                                            lf_q  <= lf_q + 3'd1;
+                                            fld_q <= l_va + ew;
+                                        end else begin
+                                            lf_q   <= '0;
+                                            li_q   <= li_q + 8'd1;
+                                            vm_q   <= vm_q >> 1;
+                                            fb_q   <= l_nfb;
+                                            if (l_nwr) begin
+                                                off_q <= off_q + 10'd4; wa_q <= wa_q + 32'd4;
+                                                rem_q <= rem_q - 11'sd4;
+                                            end
+                                            row_q  <= row_q + rstride;
+                                            cidx_q <= x1_q + craw_q;
+                                            craw_q <= ezx(pb_4, dq.ie);
+                                            pbg_q  <= pbg_q + (8'd1 << dq.ie);
+                                        end
+                                    end else if (!l_hit && !l_mis && !s_v) begin
+                                        lva_q <= l_pva;
+                                        ls    <= L_LOOK;
                                     end
-                                    L_WALK: if (d_done) begin
-                                        if (d_flt == 2'd0)      ls <= L_LOOK;
-                                        else if (d_flt == 2'd1) fault(l_store ? EXC_SPAGE : EXC_LPAGE);
-                                        else                    fault(l_store ? EXC_SACCESS : EXC_LACCESS);
-                                    end
-                                    default: ls <= L_ISS;
-                                endcase
+                                end
                             end
+                            L_IDX: begin
+                                cidx_q <= x1_q + craw_q;
+                                craw_q <= ezx(pb_4, dq.ie);
+                                pbg_q  <= pbg_q + (8'd1 << dq.ie);
+                                ls     <= L_ISS;
+                            end
+                            L_LOOK: begin
+                                hit_q <= d_hit;
+                                pf_q  <= d_pf;
+                                lpa_q <= d_pa[31:12];
+                                ls    <= L_CHK;
+                            end
+                            L_CHK: begin
+                                if (!hit_q)    ls <= L_WALK;
+                                else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei, l_pva);
+                                else begin
+                                    pgv_q <= 1'b1;
+                                    vpn_q <= lva_q[31:12];
+                                    ppn_q <= lpa_q;
+                                    ls    <= L_ISS;
+                                end
+                            end
+                            L_WALK: if (d_done) begin
+                                if (d_flt == 2'd0)      ls <= L_LOOK;
+                                else if (d_flt == 2'd1) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei, l_pva);
+                                else                    fault(l_store ? EXC_SACCESS : EXC_LACCESS, l_ei, l_pva);
+                            end
+                            default: ls <= L_ISS;
                         endcase
                     end
                     default: ;
@@ -1291,17 +1495,23 @@ module rv32i_vec import rv32i_pkg::*; #(
             // next vector instruction waits in ST_DEC until it is done. fin_q: the last write
             // of a mask result or reduction
             bgd_q <= bg_q;
+            sw_v   <= ser_w;
+            sw_g   <= grp(ser_o, dq.es);
+            sw_bem <= dq.es == 2'd0 ? 4'b0001 : dq.es == 2'd1 ? 4'b0011 : 4'b1111;
+            sw_d   <= ser_d;
             // the elementwise pipeline: S0 -> S1 -> S2 (from ST_GO on, see go_eng)
             s1_v  <= s0_go;
             s2_v  <= s1_v && dq.cls == C_AR;
-            red_v <= s1_v && dq.cls == C_RED;
+            rl_v  <= s1_v && dq.cls == C_RED;
+            red_v <= rl_v;
             if (s0_go) begin
                 k_q   <= k_cur + 8'd1;
+                i0_q  <= i0 + 8'(dq.p);
                 s1_i  <= i0;
-                s1_wa <= pa_w;
-                s1_wb <= pb_w;
-                s1_wc <= pc_w;
                 for (int j = 0; j < LANES; j++) begin
+                    la[j]     <= pick(pa_w, boff(i0, j, dq.ea), dq.ea);
+                    lb[j]     <= dq.bsel == 2'd0 ? pick(pb_w, boff(i0, j, dq.eb), dq.eb) : bx;
+                    lc[j]     <= pick(pc_w, boff(i0, j, dq.ed), dq.ed);
                     s1_m[j]   <= v0q[(int'(i0) + j) & 127];
                     s1_act[j] <= j < int'(dq.p) && (int'(i0) + j) < int'(dq.evl) &&
                                  (dq.vm || dq.mall || v0q[(int'(i0) + j) & 127]);
@@ -1311,9 +1521,12 @@ module rv32i_vec import rv32i_pkg::*; #(
                 s2_i   <= s1_i;
                 s2_act <= s1_act;
                 s2_rd  <= dq.vd + 5'(grp(s1_i, dq.ed) >> 4);
-                s2_od  <= grp(s1_i, dq.ed) & 8'd15;
-                red_q  <= rtree;
+                s2_bwe  <= s1_bwe;
+                s2_bsel <= s1_bsel;
+                for (int j = 0; j < LANES; j++)
+                    rl_q[j] <= s1_act[j] ? rext(la[j], dq.ea, dq.sa) : rid(dq.op[2:0], dq.es);
             end
+            if (rl_v) red_q <= rtree;
             if (s2_v) begin
                 sat_q <= sat_q || |(lsat & s2_act);
                 if (dq.md)
@@ -1328,7 +1541,7 @@ module rv32i_vec import rv32i_pkg::*; #(
                 case (dq.cls)
                             C_AR, C_RED:
                                 // done as the last step is in S2 (written this cycle)
-                                if (k_q >= nsteps && !s0_go && !s1_v) begin
+                                if (k_q >= nsteps && !s0_go && !s1_v && !rl_v) begin
                                     bg_q  <= dq.md || dq.cls == C_RED;
                                     fin_q <= dq.md || dq.cls == C_RED;
                                 end
@@ -1339,6 +1552,7 @@ module rv32i_vec import rv32i_pkg::*; #(
                                 end else begin
                                     gph_q <= 1'b0;
                                     if (ser_next) k_q <= k_q + 8'd1;
+                                    if (ser_next && dq.op != S_GATH) sidx_q <= sidx_q + 8'd1;
                                     if (dq.op == S_COMP && ser_w) cnt_q <= cnt_q + 32'd1;
                                     if (dq.op == S_IOTA && !ser_end && (dq.vm || v0q[k_q[6:0]]) &&
                                         mreg_q[k_q[6:0]]) cnt_q <= cnt_q + 32'd1;
@@ -1346,31 +1560,35 @@ module rv32i_vec import rv32i_pkg::*; #(
                                 if (ser_end) bg_q <= 1'b0;
                             end
                             C_DIV: begin
-                                if (!dv_busy) begin
+                                // an element: read (dv_ld: the raw operands in flops), set up, then
+                                // SEW steps
+                                if (!dv_busy && !dv_ld) begin
                                     if (k_q >= dq.evl) bg_q <= 1'b0;
                                     else if (!(dq.vm || v0q[k_q[6:0]])) k_q <= k_q + 8'd1;
                                     else begin
-                                        logic [31:0] a, b, am, bm;
-                                        logic [32:0] ax, bxx, mneg;
-                                        a    = ezx(pa_4, dq.es);
-                                        b    = dq.bsel == 2'd0 ? ezx(pb_4, dq.es) : bx;
-                                        ax   = rext(a, dq.es, dq.sa);
-                                        bxx  = rext(b, dq.es, dq.sb);
-                                        mneg = rext(32'd1 << ((8 << dq.es) - 1), dq.es, 1'b1);
-                                        am   = ax[32]  ? 32'(-ax)  : ax[31:0];
-                                        bm   = bxx[32] ? 32'(-bxx) : bxx[31:0];
-                                        dv_ra   <= ezx(a, dq.es);
-                                        dv_a    <= am << (32 - (8 << dq.es));   // top bit first
-                                        dv_d    <= bm;
-                                        dv_qneg <= ax[32] ^ bxx[32];
-                                        dv_rneg <= ax[32];
-                                        dv_z    <= bxx == 33'd0;
-                                        dv_ovf  <= dq.sa && ax == mneg && bxx == {33{1'b1}};
-                                        dv_q    <= '0;
-                                        dv_r    <= '0;
-                                        dv_n    <= 6'(8 << dq.es);
-                                        dv_busy <= 1'b1;
+                                        dv_ra <= ezx(pa_4, dq.es);
+                                        dv_rb <= dq.bsel == 2'd0 ? ezx(pb_4, dq.es) : bx;
+                                        dv_ld <= 1'b1;
                                     end
+                                end else if (dv_ld) begin
+                                    logic [31:0] am, bm;
+                                    logic [32:0] ax, bxx, mneg;
+                                    ax   = rext(dv_ra, dq.es, dq.sa);
+                                    bxx  = rext(dv_rb, dq.es, dq.sb);
+                                    mneg = rext(32'd1 << ((8 << dq.es) - 1), dq.es, 1'b1);
+                                    am   = ax[32]  ? 32'(-ax)  : ax[31:0];
+                                    bm   = bxx[32] ? 32'(-bxx) : bxx[31:0];
+                                    dv_a    <= am << (32 - (8 << dq.es));   // top bit first
+                                    dv_d    <= bm;
+                                    dv_qneg <= ax[32] ^ bxx[32];
+                                    dv_rneg <= ax[32];
+                                    dv_z    <= bxx == 33'd0;
+                                    dv_ovf  <= dq.sa && ax == mneg && bxx == {33{1'b1}};
+                                    dv_q    <= '0;
+                                    dv_r    <= '0;
+                                    dv_n    <= 6'(8 << dq.es);
+                                    dv_busy <= 1'b1;
+                                    dv_ld   <= 1'b0;
                                 end else if (dv_n != 6'd0) begin
                                     logic [32:0] t;
                                     t = {dv_r, dv_a[31]} - {1'b0, dv_d};

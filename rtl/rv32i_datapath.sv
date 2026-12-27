@@ -220,6 +220,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] v_exc_tval, v_result, v_mo_addr, v_mo_wdata, v_d_va;
     logic [2:0]  v_mo_f3;
     logic [6:0]  v_vk, vstart;
+    logic        v_wrote;
     logic [7:0]  vl, vtype, v_nvl, v_nvtype;
     logic        vill;
     logic [1:0]  vxrm;
@@ -1250,6 +1251,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .v_retire    (retire && idv_q[0]        ),
         .v_kill      ((trap || dbg_take || v_rep) && idv_q[0]),
         .v_vk        (v_vk                      ),
+        .v_wrote     (v_wrote                   ),
         .v_setvl     (v_setvl                   ),
         .v_nvl       (v_nvl                     ),
         .v_nvtype    (v_nvtype                  ),
@@ -1482,23 +1484,34 @@ module rv32i_datapath import rv32i_pkg::*; #(
         if (V_EXT) begin : g_vec
             logic        v_req, v_vsx;
             logic [18:0] vme_q, vmw_q;          // {load, tag}
+            // the load's write into the vector registers goes a cycle after WB, from flops
+            // (vwq_*): mem_stall, a late signal, then only decides whether vwq_v is set
+            logic        vwq_v;
+            logic [17:0] vwq_tag;
+            logic [31:0] vwq_data;
             logic [17:0] v_mo_tag;
             always_ff @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
                     idv_q <= '0;
                     vme_q <= '0;
                     vmw_q <= '0;
+                    vwq_v <= 1'b0;
                 end else begin
                     if (id_ex_en)   idv_q <= {VecAny, VecMem, Vec};
                     if (!mem_stall) vme_q <= {v_mo_re, v_mo_tag};
                     // (a debugger's register write comes down MEM/WB only while halted: no load)
                     if (!mem_stall) vmw_q <= vme_q;
+                    vwq_v <= vmw_q[18] && !mem_stall;
                 end
+            end
+            always_ff @(posedge clk) begin
+                vwq_tag  <= vmw_q[17:0];
+                vwq_data <= dmem_rdata;
             end
             assign v_vsx  = ex_v && vs_off && (idv_q[0] || idv_q[2]);
             assign v_req  = ex_v && idv_q[0] && !bp_rp && !vs_off;
             assign v_mo   = v_mo_re || v_mo_we;
-            assign v_pend = vme_q[18] || vmw_q[18];
+            assign v_pend = vme_q[18] || vmw_q[18] || vwq_v;
             rv32i_vec #(.LANES(VLANES), .IO_BASE(IO_BASE), .IO_MASK(IO_MASK)) u_vec (
                 .clk       (clk                          ),
                 .rst_n     (rst_n                        ),
@@ -1525,6 +1538,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .exc_tval  (v_exc_tval                   ),
                 .stop      (v_stop                       ),
                 .vk        (v_vk                         ),
+                .wrote     (v_wrote                      ),
                 .set_vl    (v_setvl                      ),
                 .new_vl    (v_nvl                        ),
                 .new_vtype (v_nvtype                     ),
@@ -1537,9 +1551,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .mo_wdata  (v_mo_wdata                   ),
                 .mo_f3     (v_mo_f3                      ),
                 .mo_tag    (v_mo_tag                     ),
-                .wb_we     (vmw_q[18] && !mem_stall      ),
-                .wb_tag    (vmw_q[17:0]                  ),
-                .wb_data   (dmem_rdata                   ),
+                .wb_we     (vwq_v                        ),
+                .wb_tag    (vwq_tag                      ),
+                .wb_data   (vwq_data                     ),
                 .pend      (v_pend                       ),
                 .xl        (xl_d                         ),
                 .d_va      (v_d_va                       ),
@@ -1577,6 +1591,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign v_exc_code = '0;
             assign v_exc_tval = '0;
             assign v_vk       = '0;
+            assign v_wrote    = 1'b0;
             assign v_setvl    = 1'b0;
             assign v_nvl      = '0;
             assign v_nvtype   = '0;

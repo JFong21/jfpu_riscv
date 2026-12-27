@@ -690,6 +690,7 @@ module rv32i_dual import rv32i_pkg::*; #(
         .v_retire    (1'b0),
         .v_kill      (1'b0),
         .v_vk        (7'd0),
+        .v_wrote     (1'b0),
         .v_setvl     (1'b0),
         .v_nvl       (8'd0),
         .v_nvtype    (8'd0),
