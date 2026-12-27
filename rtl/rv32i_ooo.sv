@@ -1409,16 +1409,21 @@ module rv32i_ooo import rv32i_pkg::*; #(
         // (committed entries are always a run from the head, so counting them is enough)
         lq_keep = '0;
         for (int i = 0; i < LQ_N; i++) lq_keep = lq_keep + (LB+1)'(lq[i].v && lq[i].cm);
-        // the head leaves once a load has gone to memory (or never will) or a store drained
-        // (only entries that stay: a killed one is dropped by the new tail instead)
+        // the head leaves once a load has gone to memory (or never will) or a store drained.
+        // After a flush only committed entries stay, so only those leave (the new tail drops
+        // the rest). After a mispredict a killed load may still leave: then everything left
+        // was younger than the branch, and the new tail is the new head (lq_mk < 0). That
+        // keeps the kill compare out of here
         lq_pop = 2'd0;
-        if (lc != '0 && (lq[lh].st ? mem_dr : lq[lh].iss) && !lq_dead(lq[lh])) begin
+        if (lc != '0 && (lq[lh].st ? mem_dr : lq[lh].iss) && (lq[lh].cm || !fl_q)) begin
             lq_pop = 2'd1;
             if (lc > (LB+1)'(1) && !lq[LB'(lh + 1'b1)].st && lq[LB'(lh + 1'b1)].iss &&
-                !lq_dead(lq[LB'(lh + 1'b1)])) lq_pop = 2'd2;
+                (lq[LB'(lh + 1'b1)].cm || !fl_q)) lq_pop = 2'd2;
         end
-        lq_hn = lhw + (LB+2)'(lq_pop);
-        lq_mk = ck_lt[mp_ck] - lq_hn;
+        // (each sum for every pop count, from flops, then picked)
+        lq_hn = lq_pop == 2'd0 ? lhw : lq_pop == 2'd1 ? lhw + (LB+2)'(1) : lhw + (LB+2)'(2);
+        lq_mk = lq_pop == 2'd0 ? ck_lt[mp_ck] - lhw : lq_pop == 2'd1 ? ck_lt[mp_ck] - lhw - (LB+2)'(1) :
+                                 ck_lt[mp_ck] - lhw - (LB+2)'(2);
     end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
