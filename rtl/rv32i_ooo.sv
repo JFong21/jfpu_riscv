@@ -682,7 +682,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
         logic [31:0] addr;
         logic        io, tm, mis;
         logic        sp;            // IO that reads like memory (IOMEM_LO/HI)
-        logic [NCK-1:0] bm;         // older branches not resolved yet (their checkpoints)
         logic        iss;           // a load sent to memory (or misaligned: never will be)
         logic        cm;            // committed (a load still here has gone to memory already)
     } lq_t;
@@ -1030,11 +1029,12 @@ module rv32i_ooo import rv32i_pkg::*; #(
     // higher up can still be one word. A false match only makes the load wait for the drain.
     // An IO load also waits for an interrupt that is due to be taken first (taking it is
     // decided in the same cycle, and the access can't be called back once on the bus).
-    // A load from memory-like IO (sp: IOMEM_LO/HI) goes like a RAM load but alone on the bus,
-    // not past an older IO access with side effects, and only once every older branch has
-    // resolved (bm = 0): an accelerator's buffers must not be read while it runs, and a status
-    // poll loop is a branch, so a read beyond the loop's exit would otherwise go too early.
-    // An older store there only blocks it if it is to the same word
+    // A load from memory-like IO (sp: IOMEM_LO/HI) goes like a RAM load, but never past an older
+    // IO load with side effects that hasn't gone yet (a status poll), and the bus is in order:
+    // so a load that commits read the device after every older poll did. A load on a wrong
+    // path may still read it early (past a poll loop's exit, say, while the accelerator runs):
+    // the window must not mind a read at any time. An older store there only blocks it if it
+    // is to the same word
     logic [LQ_N-1:0] ld_ok;
     logic            ld_v, dr_v;
     logic [LB-1:0]   ld_i;
@@ -1058,7 +1058,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
                        (!lq[i].io ? !io_busy :
-                        lq[i].sp  ? !ram_busy && lq[i].bm == '0 :
+                        lq[i].sp  ? !ram_busy :
                                     !anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending);
         end
         ld_i = lq_first(ld_ok, lq_up, ld_v);
@@ -1366,11 +1366,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
 
     // checkpoints
-    logic [NCK-1:0] ck_vm, bu_fm;   // valid checkpoints; the one a resolved branch frees now
-    always_comb for (int c = 0; c < NCK; c++) begin
-        ck_vm[c] = ck_v[c];
-        bu_fm[c] = bu_free && c == int'(bu_ck);
-    end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             for (int c = 0; c < NCK; c++) ck_v[c] <= 1'b0;
@@ -1478,7 +1473,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 if (!lq[i].v) ;
                 else if (lq_dead(lq[i])) lq[i].v <= 1'b0;
                 else begin
-                    lq[i].bm <= lq[i].bm & ~bu_fm;
                     lq[i].b  <= src_step(lq[i].b,  wk_v, wk_tag, cdb_val);
                     lq[i].dt <= src_step(lq[i].dt, wk_v, wk_tag, cdb_val);
                     if (ag_v && ag_i == LB'(i)) begin     // (a dead entry takes no update anyway)
@@ -1514,7 +1508,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 lq[lqi0].imm <= r_q[0].imm[11:0];
                 lq[lqi0].b   <= ns[0];
                 lq[lqi0].dt  <= ns[1];
-                lq[lqi0].bm  <= ck_vm & ~bu_fm;
             end
             if (dsp1 && lqn1) begin
                 lq[lqi1]     <= '0;
@@ -1525,7 +1518,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 lq[lqi1].imm <= r_q[1].imm[11:0];
                 lq[lqi1].b   <= ns[2];
                 lq[lqi1].dt  <= ns[3];
-                lq[lqi1].bm  <= (ck_vm & ~bu_fm) | (brn0 ? NCK'(1) << ck_f : '0);
             end
             if (fl_q) begin
                 ltw <= lhw + (LB+2)'(lq_keep);
