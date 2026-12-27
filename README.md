@@ -74,6 +74,12 @@ In order, with a small branch predictor.
   retired a cycle, in order, with precise traps. 1.23x fewer cycles on CoreMark, 1.06x to 1.43x on
   the SoC firmware, at a slower clock (roughly the same run time, by open-source estimates). See `docs/dual_issue.md`
 
+- out of order (`OOO = 1`, off by default): two instructions fetched, renamed and committed a
+  cycle, run in between as soon as their operands are ready (reorder buffer, issue queue,
+  load/store queue, branch checkpoints), precise traps. 1.34x fewer cycles than the
+  single-issue core on CoreMark (dual issue: 1.23x), at about the dual-issue core's clock
+  estimate and 6x the single-issue core's LUTs. See `docs/out_of_order.md`
+
 ## Using it
 
 `rv32i_core` is the block. Ports are `clk`, `rst_n`, `irq_ext_i` (the machine external
@@ -95,6 +101,8 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `V_EXT` / `VLANES` | 0 / 4 | vectors, RVV 1.0 Zve32x, VLEN 128 (`rv32i_vec`); `VLANES` elements a cycle (1, 2, 4, 8, 16), `docs/vector.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
 | `ISSUE` | 1 | 2 = dual-issue (`rv32i_dual`: two instructions a cycle, in order). Needs `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = V_EXT = 0`, `HARTS = 1`, `docs/dual_issue.md` |
+| `OOO` | 0 | 1 = out of order (`rv32i_ooo`). Needs `ISSUE = 1`, `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = V_EXT = 0`, `HARTS = 1`, `docs/out_of_order.md` |
+| `IOMEM_LO` / `IOMEM_HI` | 0 / 0 | `OOO = 1`: IO addresses whose reads have no side effects (bits 31:24 in `[LO, HI)`); loads there may go early |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
 | `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |

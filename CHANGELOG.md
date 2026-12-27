@@ -5,6 +5,18 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- out of order (docs/out_of_order.md): **new parameters `OOO`** (default 0: the core as before,
+  and the dual-issue core as before, both proven by `formal/equiv.sh`) **and `IOMEM_LO` /
+  `IOMEM_HI`** (IO whose reads have no side effects, default empty). `OOO = 1` builds
+  `rv32i_ooo`: 2-wide fetch/rename/commit, 16-entry reorder buffer (values in the ROB), 8-entry
+  issue queue with wake-up two cycles ahead (dependent ALU ops back to back), two ALUs and the M
+  unit, 8-entry load/store queue (stores after commit, loads past stores with known addresses),
+  4 rename checkpoints, a return stack, precise traps. `$fatal` for `OOO = 1` with `ISSUE = 2`,
+  `IMEM_SYNC = 0`, `DEBUG`, caches, MMU, A, F, V or `HARTS > 1`. `make -C dv ooo-regress`;
+  `tb_firmware` takes `+slow` (sets the `CYCLE_CHECK` flag). `tests/asm/irq.S` subtests 23-25
+  read their stores back before checking (a store may still be on its way after it retires).
+  CoreMark 1.34x fewer cycles than `OOO = 0`, ~13.1 ns raw estimate (dual issue ~13.4), ~28k LUTs
+
 - vector unit timing (docs/vector.md "Size and timing"): `V_EXT = 1` core ~23 -> ~13.5 ns
   estimated (Yosys 0.60), 21.7k LUTs, 26 DSPs. Costs one cycle per load/store and reduction, one
   at the start of an indexed access and one per divide element (`tests/vec/vcycles.sh`).

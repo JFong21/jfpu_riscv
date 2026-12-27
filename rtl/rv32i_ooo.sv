@@ -1069,12 +1069,13 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
     // a committed store at the head drains first
     assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (lq[lh].io ? !ram_busy : !io_busy);
-    // nothing enters M while the bus holds it: with IO back to back, an IO access may be ready
-    // while the one before it waits (mem_stall), and it must not leave the queue then
+    // nothing enters M while the bus holds it (M's flops keep still on mem_stall). With IO back to
+    // back, an IO access may be ready while the one before it waits, so the queue's pop and
+    // "issued" marks take mem_stall too, as a last gate on their enables (not on the pick)
     logic mem_go, mem_dr, mem_ld;
-    assign mem_dr = dr_v && !mem_stall;
-    assign mem_ld = !dr_v && ld_v && !mem_stall;
-    assign mem_go = mem_dr || mem_ld;
+    assign mem_go = dr_v || ld_v;
+    assign mem_dr = dr_v;
+    assign mem_ld = !dr_v && ld_v;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1458,7 +1459,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
         // was younger than the branch, and the new tail is the new head (lq_mk < 0). That
         // keeps the kill compare out of here
         lq_pop = 2'd0;
-        if (lc != '0 && (lq[lh].st ? mem_dr : lq[lh].iss) && (lq[lh].cm || !fl_q)) begin
+        if (lc != '0 && (lq[lh].st ? mem_dr && !mem_stall : lq[lh].iss) && (lq[lh].cm || !fl_q)) begin
             lq_pop = 2'd1;
             if (lc > (LB+1)'(1) && !lq[LB'(lh + 1'b1)].st && lq[LB'(lh + 1'b1)].iss &&
                 (lq[LB'(lh + 1'b1)].cm || !fl_q)) lq_pop = 2'd2;
@@ -1494,7 +1495,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                             lq[i].dt.val  <= ag_data;
                         end
                     end
-                    if (mem_ld && ld_i == LB'(i)) lq[i].iss <= 1'b1;
+                    if (mem_ld && !mem_stall && ld_i == LB'(i)) lq[i].iss <= 1'b1;
                     // (a load may have left already, and its entry gone to a younger one: the tag tells)
                     if (c0 && rob_mem[h0] && rob_lq[h0] == LB'(i) && lq[i].tag == h0) lq[i].cm <= 1'b1;
                     if (c1 && rob_mem[h1] && rob_lq[h1] == LB'(i) && lq[i].tag == h1) lq[i].cm <= 1'b1;
