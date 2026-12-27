@@ -22,6 +22,8 @@ rtl/rv32i_icache.sv
 rtl/rv32i_dcache.sv
 rtl/rv32i_mmu.sv
 rtl/rv32i_fpu.sv
+rtl/rv32i_vlane.sv
+rtl/rv32i_vec.sv
 rtl/rv32i_regfile2.sv
 rtl/rv32i_datapath.sv
 rtl/rv32i_dual.sv

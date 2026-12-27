@@ -327,6 +327,7 @@ module rv32i_dual import rv32i_pkg::*; #(
             .Ecall    (Ecall[k]), .Ebreak (Ebreak[k]),
             .Fpu      (Fpu_u), .FpOp (FpOp_u), .FpWr (FpWr_u), .FpLd (FpLd_u), .FpSt (FpSt_u),
             .FpAny    (FpAny_u), .FpDyn (FpDyn_u),
+            .Vec      (), .VecMem (), .VecAny (),
             .Illegal  (Illegal[k])
         );
         rv32i_imm_gen u_imm (.instr (id_instr[k]), .imm_format (imm_fmt[k]), .imm_out (imm[k]));
@@ -686,6 +687,20 @@ module rv32i_dual import rv32i_pkg::*; #(
         .fp_dirty    (1'b0),
         .fs_off      (),
         .frm         (),
+        .v_retire    (1'b0),
+        .v_kill      (1'b0),
+        .v_vk        (7'd0),
+        .v_setvl     (1'b0),
+        .v_nvl       (8'd0),
+        .v_nvtype    (8'd0),
+        .v_nvill     (1'b0),
+        .v_sat       (1'b0),
+        .vs_off      (),
+        .vl          (),
+        .vtype       (),
+        .vill        (),
+        .vstart      (),
+        .vxrm        (),
         .dbg_mode    (1'b0),
         .dbg_enter   (1'b0),
         .dbg_cause   (3'd0),

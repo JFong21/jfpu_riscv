@@ -21,7 +21,8 @@
 //                   (+0x34) to 1. Without a debugger it fails
 //
 // Options (plusargs): +timeout=<cycles> (default 20M), +lat=<n> memory read latency (default 8),
-// +rand (random memory ready and latency 2-40, seeded by +seed=<n>), +vcd=<file>, +quiet.
+// +rand (random memory ready and latency 2-40, seeded by +seed=<n>), +vcd=<file>, +quiet,
+// +signature=<file> (the words from begin_signature to end_signature at the end, as Spike's).
 
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,7 @@ static uint64_t cycles = 0;
 struct Elf {
     uint32_t entry = 0;
     uint32_t tohost = 0;
+    uint32_t sig_begin = 0, sig_end = 0;    // begin_signature, end_signature (+signature)
     bool ok = false;
 };
 
@@ -95,6 +97,8 @@ static Elf load_elf(const char* path) {
             size_t y = off + 16 * k;
             const char* name = reinterpret_cast<const char*>(&b[str + u32(y)]);
             if (strcmp(name, "tohost") == 0) e.tohost = u32(y + 4);
+            if (strcmp(name, "begin_signature") == 0) e.sig_begin = u32(y + 4);
+            if (strcmp(name, "end_signature") == 0) e.sig_end = u32(y + 4);
         }
     }
     e.ok = true;
@@ -270,6 +274,7 @@ int main(int argc, char** argv) {
     const char* elf_path = nullptr;
     uint64_t timeout = 20000000;
     const char* vcd = nullptr;
+    const char* sig_path = nullptr;
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "+timeout=", 9)) timeout = strtoull(argv[i] + 9, nullptr, 0);
         else if (!strncmp(argv[i], "+lat=", 5)) lat = atoi(argv[i] + 5);
@@ -277,6 +282,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "+seed=", 6)) rng_state = strtoul(argv[i] + 6, nullptr, 0);
         else if (!strncmp(argv[i], "+vcd=", 5)) vcd = argv[i] + 5;
         else if (!strcmp(argv[i], "+quiet")) quiet = true;
+        else if (!strncmp(argv[i], "+signature=", 11)) sig_path = argv[i] + 11;
         else if (argv[i][0] != '+') elf_path = argv[i];
     }
     if (!elf_path) { printf("usage: %s [+options] <test.elf>\n", argv[0]); return 2; }
@@ -352,6 +358,17 @@ int main(int argc, char** argv) {
         // gp: the subtest number, in tests/sys and riscv-tests alike
         printf("  FAIL  %-28s no result after %llu cycles (gp %u)\n", name, (unsigned long long)cycles,
                core->g_single__DOT__dp->u_regfile->reg_list[3 - 1]);   // reg_list is [1:31]
+    }
+    // the memory between begin_signature and end_signature, one word a line, as Spike's
+    // +signature writes it (the program cleans the data cache first: fence.i)
+    if (sig_path && e.sig_end > e.sig_begin) {
+        FILE* f = fopen(sig_path, "w");
+        for (uint32_t a = e.sig_begin; a < e.sig_end; a += 4) {
+            uint32_t o = a - kRamBase;
+            fprintf(f, "%08x\n", uint32_t(ram[o]) | uint32_t(ram[o + 1]) << 8 |
+                                 uint32_t(ram[o + 2]) << 16 | uint32_t(ram[o + 3]) << 24);
+        }
+        fclose(f);
     }
     if (tfp) { tfp->close(); delete tfp; }
     delete dut;

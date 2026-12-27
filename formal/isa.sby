@@ -243,4 +243,6 @@ files.f
 ../rtl/rv32i_nnu.sv
 ../rtl/rv32i_btb.sv
 ../rtl/rv32i_fpu.sv
+../rtl/rv32i_vlane.sv
+../rtl/rv32i_vec.sv
 ../rtl/rv32i_datapath.sv

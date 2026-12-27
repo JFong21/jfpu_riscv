@@ -24,6 +24,7 @@
 #                              # four memory configs; non-zero exit on any fail
 #   make sys-coh-test         # sys-test on the core built as one of two harts (bus lock)
 #   make sys-ftest            # riscv-tests with the F extension (rv32uf p and v too)
+#   make sys-vtest            # sys-test with the vector unit + tests/vec (traps, autovec, vs Spike)
 #   make debug-test           # JTAG debug: stock OpenOCD + GDB debug the core in
 #                              # simulation (tests/debug, docs/debug.md); takes
 #                              # IMEM_SYNC/DMEM_SYNC/PARAMS too. Needs openocd, gdb-multiarch
@@ -38,7 +39,7 @@
 # rv32i_pkg.sv has to reach verilator before anything that imports it, so
 # DEPS are listed ahead of the module itself.
 PIPE_REGS        := rv32i_pkg rv32i_pipe_if_id rv32i_pipe_id_ex rv32i_pipe_ex_mem rv32i_pipe_mem_wb
-CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache rv32i_mmu rv32i_fpu rv32i_regfile2
+CORE_DEPS        := rv32i_csr rv32i_control_unit rv32i_pc_reg rv32i_regfile rv32i_imm_gen rv32i_target_adder rv32i_pc_mux rv32i_alu rv32i_wb_mux rv32i_branch_unit rv32i_forwarding_unit rv32i_hazard_unit rv32i_mdu rv32i_nnu rv32i_btb rv32i_icache rv32i_dcache rv32i_mmu rv32i_fpu rv32i_vlane rv32i_vec rv32i_regfile2
 
 DEPS_rv32i_alu          := rv32i_pkg
 DEPS_rv32i_fpu          := rv32i_pkg
@@ -320,6 +321,29 @@ sys-dbg-test:
 			-nostartfiles -Wl,--no-warn-rwx-segments -Ttests/sys/link.ld $$src -o $$t || fail=1; \
 		$(SIM_DIR)/sys_obj_dbg/sys_sim +quiet $(SYS_ARGS) $$t || fail=1; \
 	done; exit $$fail
+
+# the same core with the vector unit (V_EXT=1, RVV 1.0 Zve32x; docs/vector.md): everything
+# sys-test runs (the scalar core with the unit in), then tests/vec: vtrap.S (traps, interrupts and
+# page faults in the middle of vector loads and stores, restart from vstart; plain and with
+# random memory timing), autovec.c (clang's own vector code), and VRAND_SEEDS random programs
+# against Spike when Spike is there ($$SPIKE or PATH). RVV_TESTS=<dir> also runs a built
+# riscv-vector-tests suite (tests/vec/rvv_suite.sh says how to build it)
+VRAND_SEEDS ?= 20
+RVV_TESTS   ?=
+.PHONY: sys-vtest
+sys-vtest:
+	$(MAKE) sys-sim VARIANT=_v SYS_PARAMS='-GV_EXT=1 $(SYS_PARAMS)'
+	tests/sys/riscv_tests.sh $(SIM_DIR)/sys_obj_v/sys_sim $(SYS_ARGS)
+	@mkdir -p tests/build/rvtests
+	riscv64-unknown-elf-gcc -march=rv32ima_zicsr_zifencei_zve32x -mabi=ilp32 -static -nostdlib -nostartfiles \
+		-Wl,--no-warn-rwx-segments -Ttests/sys/link.ld tests/vec/vtrap.S -o tests/build/rvtests/vtrap
+	$(SIM_DIR)/sys_obj_v/sys_sim +quiet $(SYS_ARGS) tests/build/rvtests/vtrap
+	$(SIM_DIR)/sys_obj_v/sys_sim +quiet +rand $(SYS_ARGS) tests/build/rvtests/vtrap
+	tests/vec/autovec.sh $(SIM_DIR)/sys_obj_v/sys_sim $(SYS_ARGS)
+	@if command -v $${SPIKE:-spike} > /dev/null; then \
+		tests/vec/vrand.sh $(SIM_DIR)/sys_obj_v/sys_sim 1 $(VRAND_SEEDS) $(SYS_ARGS) || exit 1; \
+	else echo "  SKIP  vrand (no Spike: set SPIKE=<riscv-isa-sim build>/spike)"; fi
+	$(if $(RVV_TESTS),tests/vec/rvv_suite.sh $(SIM_DIR)/sys_obj_v/sys_sim $(RVV_TESTS) 3 $(SYS_ARGS))
 
 clean:
 	rm -rf $(SIM_DIR)/* $(WAVE_DIR)/* $(FW_BUILD)

@@ -18,6 +18,14 @@ _start:
     csrs    mstatus, t0
     fscsr   zero
 #endif
+#ifdef __riscv_vector
+    // built for the vector extension (-march=..._zve32x): mstatus.VS starts Off, and every
+    // vector instruction and vector CSR traps until it isn't. Initial; vxrm round-to-nearest-up
+    // (docs/vector.md)
+    li      t0, 0x200
+    csrs    mstatus, t0
+    csrwi   vxrm, 0
+#endif
 
     la      t0, _bss_start
     la      t1, _bss_end

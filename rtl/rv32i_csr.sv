@@ -49,6 +49,10 @@
 //             While FS is Off every F instruction is illegal (rv32i_datapath, from fs_off)
 //   misa      F (bit 5)
 //
+// V_EXT adds the vector state (Zve32x, docs/vector.md): vstart (0x008), vxsat (0x009), vxrm
+// (0x00A), vcsr (0x00F), vl (0xC20), vtype (0xC21), vlenb (0xC22 = 16), and mstatus/sstatus.VS
+// (10:9), which works like FS. misa is unchanged (Zve32x is not V)
+//
 // DEBUG adds what the debugger needs (docs/debug.md), reached only through the dbg_csr_* port
 // (the debug module's abstract commands, while the core is halted):
 //   dcsr      ebreakm (15), cause (8:6), step (2); prv reads 3, xdebugver 4. stepie, stopcount
@@ -66,6 +70,7 @@ module rv32i_csr import rv32i_pkg::*; #(
     parameter bit MMU = 1'b0,
     parameter bit A_EXT = 1'b0,
     parameter bit F_EXT = 1'b0,
+    parameter bit V_EXT = 1'b0,
     parameter int HART_ID = 0       // mhartid (rv32i_core HARTS > 1)
 )(
     input  logic        clk,
@@ -120,6 +125,22 @@ module rv32i_csr import rv32i_pkg::*; #(
     input  logic        fp_dirty,      // FS becomes Dirty
     output logic        fs_off,        // mstatus.FS is Off (flop)
     output logic [2:0]  frm,           // the dynamic rounding mode (flop)
+
+    // V_EXT: what a vector instruction leaving EX does to the vector state, and that state
+    input  logic        v_retire,      // a vector instruction retires: vstart = 0, VS Dirty
+    input  logic        v_kill,        // a vector instruction is killed (trap, debug, replay): vstart = v_vk
+    input  logic [6:0]  v_vk,
+    input  logic        v_setvl,       // with v_retire: vl, vtype, vill take these
+    input  logic [7:0]  v_nvl,
+    input  logic [7:0]  v_nvtype,
+    input  logic        v_nvill,
+    input  logic        v_sat,         // vxsat = 1 (the vector engine, as it finishes)
+    output logic        vs_off,        // mstatus.VS is Off (flop)
+    output logic [7:0]  vl,
+    output logic [7:0]  vtype,
+    output logic        vill,
+    output logic [6:0]  vstart,
+    output logic [1:0]  vxrm,
 
     // debug (DEBUG). dbg_enter: the instruction in EX (trap_pc) is halted instead of run
     input  logic        dbg_mode,      // halted, or on the way there: trap_vector is dpc
@@ -178,13 +199,19 @@ module rv32i_csr import rv32i_pkg::*; #(
     logic [2:0]  frm_r;
     logic [4:0]  fflags_r;
     logic        sd;
-    assign sd = fs_r == 2'b11;
+    // V state (V_EXT; tied off without it)
+    logic [1:0]  vs_r;
+    logic [6:0] vstart_r;
+    logic       vxsat_r, vill_r;
+    logic [1:0] vxrm_r;
+    logic [7:0] vl_r, vtype_r;
+    assign sd = fs_r == 2'b11 || vs_r == 2'b11;
 
     logic [31:0] mstatus_r, mie_r, mip_r, sstatus_r;
     assign mstatus_r = {sd, 8'd0, st_tsr, st_tw, st_tvm, st_mxr, st_sum, st_mprv, 2'd0, fs_r, mpp_r,
-                        2'd0, st_spp, mstatus_mpie, 1'b0, st_spie, 1'b0, mstatus_mie, 1'b0, st_sie,
+                        vs_r, st_spp, mstatus_mpie, 1'b0, st_spie, 1'b0, mstatus_mie, 1'b0, st_sie,
                         1'b0};
-    assign sstatus_r = {sd, 11'd0, st_mxr, st_sum, 3'd0, fs_r, 4'd0, st_spp, 2'd0, st_spie, 3'd0,
+    assign sstatus_r = {sd, 11'd0, st_mxr, st_sum, 3'd0, fs_r, 2'd0, vs_r, st_spp, 2'd0, st_spie, 3'd0,
                         st_sie, 1'b0};
     assign mie_r     = {20'd0, mie_meie, 1'b0, mie_seie, 1'b0, mie_mtie, 1'b0, mie_stie, 1'b0,
                         mie_msie, 1'b0, mie_ssie, 1'b0};
@@ -286,7 +313,9 @@ module rv32i_csr import rv32i_pkg::*; #(
             CSR_FFLAGS:    csr_rdata = {27'd0, fflags_r};
             CSR_FRM:       csr_rdata = {29'd0, frm_r};
             CSR_FCSR:      csr_rdata = {24'd0, frm_r, fflags_r};
-            default:       csr_rdata = MMU ? mmu_rdata(csr_addr) : 32'd0;  // the read-zero ones
+            // (the vector CSRs in the default arm: without V_EXT, it is the old default arm)
+            default:       csr_rdata = (V_EXT && csr_exists_v(csr_addr)) ? v_rdata(csr_addr) :
+                                       MMU ? mmu_rdata(csr_addr) : 32'd0;  // the read-zero ones
         endcase
     end
 
@@ -605,6 +634,91 @@ module rv32i_csr import rv32i_pkg::*; #(
     assign fs_off = fs_r == 2'b00;
     assign frm    = frm_r;
 
+    // ---------------------------------------------------------------- V state
+    // vstart, vxsat, vxrm (vcsr = vxrm << 1 | vxsat) are read-write; vl, vtype, vlenb read-only
+    // (only vset* writes vl and vtype). vstart keeps 7 bits (VLMAX - 1 = 127 at most), as Spike
+    // masks it to VLEN - 1. mstatus.VS (10:9) works like FS: Off at reset, and while Off every
+    // vector instruction and vector CSR access is illegal (rv32i_datapath, from vs_off). Any
+    // vector instruction that retires, and any write to vstart/vxsat/vxrm/vcsr, makes it Dirty
+    generate
+        if (V_EXT) begin : g_vstate
+            logic w_vstart, w_vxsat, w_vxrm, w_vcsr;
+            assign w_vstart = wr_a && wa == CSR_VSTART;
+            assign w_vxsat  = wr_a && wa == CSR_VXSAT;
+            assign w_vxrm   = wr_a && wa == CSR_VXRM;
+            assign w_vcsr   = wr_a && wa == CSR_VCSR;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+`ifdef RV32I_FORMAL_FS_INIT
+                    vs_r     <= 2'b01;
+`else
+                    vs_r     <= 2'b00;
+`endif
+                    vstart_r <= '0;
+                    vxsat_r  <= 1'b0;
+                    vxrm_r   <= 2'd0;
+                    vl_r     <= '0;
+                    vtype_r  <= '0;
+                    vill_r   <= 1'b1;
+                end else begin
+                    // a vector instruction and a CSR instruction never leave EX together
+                    if (v_retire) begin
+                        vstart_r <= '0;
+                        vs_r     <= 2'b11;
+                        if (v_setvl) begin
+                            vl_r    <= v_nvl;
+                            vtype_r <= v_nvtype;
+                            vill_r  <= v_nvill;
+                        end
+                    end
+                    // a load or store killed part way (trap, interrupt, debug halt) has
+                    // written the elements before v_vk: the state changed, so VS is Dirty
+                    // (otherwise an OS that skips saving Clean state would lose them)
+                    if (v_kill) begin
+                        vstart_r <= v_vk;
+                        if (v_vk != vstart_r) vs_r <= 2'b11;
+                    end
+                    if (v_sat)  vxsat_r  <= 1'b1;     // (CSR accesses wait for the engine)
+                    if (w_vstart) vstart_r <= wd[6:0];
+                    if (w_vxsat)  vxsat_r  <= wd[0];
+                    if (w_vxrm)   vxrm_r   <= wd[1:0];
+                    if (w_vcsr) begin
+                        vxsat_r <= wd[0];
+                        vxrm_r  <= wd[2:1];
+                    end
+                    if (w_vstart || w_vxsat || w_vxrm || w_vcsr) vs_r <= 2'b11;
+                    if (w_mstatus || (MMU && w_sstatus)) vs_r <= wd[10:9];
+                end
+            end
+        end else begin : g_no_vstate
+            assign vs_r     = 2'b00;
+            assign vstart_r = '0;
+            assign vxsat_r  = 1'b0;
+            assign vxrm_r   = 2'd0;
+            assign vl_r     = '0;
+            assign vtype_r  = '0;
+            assign vill_r   = 1'b1;
+        end
+    endgenerate
+    // a vector CSR's value (for csr_rdata and the debugger; only with V_EXT)
+    function automatic logic [31:0] v_rdata(input logic [11:0] a);
+        case (a)
+            CSR_VSTART: v_rdata = {25'd0, vstart_r};
+            CSR_VXSAT:  v_rdata = {31'd0, vxsat_r};
+            CSR_VXRM:   v_rdata = {30'd0, vxrm_r};
+            CSR_VCSR:   v_rdata = {29'd0, vxrm_r, vxsat_r};
+            CSR_VL:     v_rdata = {24'd0, vl_r};
+            CSR_VTYPE:  v_rdata = {vill_r, 23'd0, vtype_r};
+            default:    v_rdata = 32'd16;      // vlenb
+        endcase
+    endfunction
+    assign vs_off = vs_r == 2'b00;
+    assign vl     = vl_r;
+    assign vtype  = vtype_r;
+    assign vill   = vill_r;
+    assign vstart = vstart_r;
+    assign vxrm   = vxrm_r;
+
     // ---------------------------------------------------------------- debug
     generate
         if (DEBUG) begin : g_dbg
@@ -647,7 +761,9 @@ module rv32i_csr import rv32i_pkg::*; #(
                                                     t_m[tsel], 3'd0, t_x[tsel], t_st[tsel], t_ld[tsel]};
                     CSR_TDATA2:    dbg_csr_rdata = t_addr[tsel];
                     CSR_TINFO:     dbg_csr_rdata = 32'h0000_0004;     // type 2 (mcontrol) only
-                    default: begin
+                    default: if (V_EXT && csr_exists_v(dbg_csr_addr)) begin
+                        dbg_csr_rdata = v_rdata(dbg_csr_addr);
+                    end else begin
                         dbg_csr_rdata = MMU ? mmu_rdata(dbg_csr_addr) : 32'd0;
                         // the read-zero ones are fine
                         dbg_csr_err   = !csr_exists(dbg_csr_addr) &&
