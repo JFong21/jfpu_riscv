@@ -614,7 +614,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
 
     // ---- reorder buffer
     logic [31:0] rob_pc [ROB_N], rob_ins [ROB_N], rob_val [ROB_N];
-    logic        rob_done [ROB_N], rob_exc [ROB_N], rob_wr [ROB_N], rob_st [ROB_N], rob_ser [ROB_N];
+    logic        rob_done [ROB_N], rob_exc [ROB_N], rob_wr [ROB_N], rob_st [ROB_N], rob_mem [ROB_N], rob_ser [ROB_N];
     logic [3:0]  rob_cause [ROB_N];
     logic [4:0]  rob_rd [ROB_N];
     logic [LB-1:0] rob_lq [ROB_N];
@@ -651,7 +651,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
         logic [31:0] addr;
         logic        io, tm, mis;
         logic        iss;           // a load sent to memory (or misaligned: never will be)
-        logic        cm;            // a store that has committed
+        logic        cm;            // committed (a load still here has gone to memory already)
     } lq_t;
     lq_t lq [LQ_N];
     logic [LB-1:0] lh, lt;
@@ -956,11 +956,14 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic        io_busy;
     assign io_busy = (m_v && m_io) || (w_v && w_io);
 
-    // which loads may go: every older store's address known, none to the same word, none to IO
+    // which loads may go: every older store's address known, none to the same word, none to IO.
+    // An IO load also waits for an interrupt that is due to be taken first (taking it is
+    // decided in the same cycle, and the access can't be called back once on the bus)
     logic [LQ_N-1:0] ld_ok;
     logic            ld_v, dr_v;
     logic [LB-1:0]   ld_i;
     logic            io_pend;       // an IO load has been sent and hasn't committed
+    logic            irq_pending;
     always_comb begin
         for (int i = 0; i < LQ_N; i++) begin
             automatic logic blk = 1'b0;
@@ -971,7 +974,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                     if (!lq[j].av || lq[j].io || lq[j].addr[31:2] == lq[i].addr[31:2]) blk = 1'b1;
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
-                       (!lq[i].io || (!anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v));
+                       (!lq[i].io || (!anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending));
         end
         ld_v = 1'b0;
         ld_i = '0;
@@ -1103,7 +1106,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
     tag_t h0, h1;
     assign h0 = head;
     assign h1 = head + 1'b1;
-    logic irq_pending, irq_take, exc_take, c0, c1, ser_c, ser_fl, trap;
+    logic irq_take, exc_take, c0, c1, ser_c, ser_fl, trap;
     logic [3:0]  irq_code;
     logic [31:0] trap_vector, mepc, csr_rdata, nnu_result;
     logic        nnu_busy, ser_go, ser_nn, ser_rd;
@@ -1126,7 +1129,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign ser_rd   = rob_sk[h0] == 2'd0 && ser_ins[13] && ser_ins[19:15] == 5'd0;
     assign ser_fl   = ser_c && rob_sk[h0] != 2'd2 && !ser_rd;
     assign c0 = (any0 && !irq_take && rob_done[h0] && !rob_exc[h0] && !rob_ser[h0]) || ser_c;
-    assign c1 = c0 && !rob_ser[h0] && any1 && rob_done[h1] && !rob_exc[h1] && !rob_ser[h1];
+    // (an interrupt that waited for an IO load at the head is taken on the next instruction:
+    // that one doesn't commit alongside the load)
+    assign c1 = c0 && !rob_ser[h0] && !irq_pending && any1 && rob_done[h1] && !rob_exc[h1] && !rob_ser[h1];
     assign trap = irq_take || exc_take;
 
     assign aw_e[0]  = c0 && rob_wr[h0];
@@ -1217,6 +1222,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
             rob_rd[tg[0]]   <= r_q[0].rd;
             rob_wr[tg[0]]   <= r_q[0].wr;
             rob_st[tg[0]]   <= r_q[0].cls == C_ST;
+            rob_mem[tg[0]]  <= lqn0;
             rob_ser[tg[0]]  <= r_q[0].cls == C_SER;
             rob_sk[tg[0]]   <= r_q[0].sk;
             rob_lq[tg[0]]   <= lqi0;
@@ -1231,6 +1237,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
             rob_rd[tg[1]]   <= r_q[1].rd;
             rob_wr[tg[1]]   <= r_q[1].wr;
             rob_st[tg[1]]   <= r_q[1].cls == C_ST;
+            rob_mem[tg[1]]  <= lqn1;
             rob_ser[tg[1]]  <= r_q[1].cls == C_SER;
             rob_sk[tg[1]]   <= r_q[1].sk;
             rob_lq[tg[1]]   <= lqi1;
@@ -1330,7 +1337,8 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
 
     // load/store queue
-    // (a committed store stays whatever happens; its tag is stale once it has left the reorder
+    // (a committed entry stays whatever happens: a store still to drain, or a load that went to
+    // memory and waits to leave at the head. Its tag is stale once it has left the reorder
     // buffer, so it is never compared)
     function automatic logic lq_dead(input lq_t e);
         return !e.cm && kill(e.tag);
@@ -1378,8 +1386,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
                         end
                     end
                     if (mem_ld && ld_i == LB'(i)) lq[i].iss <= 1'b1;
-                    if (c0 && rob_st[h0] && rob_lq[h0] == LB'(i)) lq[i].cm <= 1'b1;
-                    if (c1 && rob_st[h1] && rob_lq[h1] == LB'(i)) lq[i].cm <= 1'b1;
+                    // (a load may have left already, and its entry gone to a younger one: the tag tells)
+                    if (c0 && rob_mem[h0] && rob_lq[h0] == LB'(i) && lq[i].tag == h0) lq[i].cm <= 1'b1;
+                    if (c1 && rob_mem[h1] && rob_lq[h1] == LB'(i) && lq[i].tag == h1) lq[i].cm <= 1'b1;
                 end
             end
             // leaving at the head
