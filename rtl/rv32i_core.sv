@@ -72,6 +72,8 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter bit          M_EXT        = 1'b1,           // M extension: hardware mul/div
     parameter bit          NN_EXT       = 1'b1,           // Xjfnn: packed int8 MAC (rv32i_nnu)
     parameter bit          F_EXT        = 1'b0,           // F extension: single-precision FP (rv32i_fpu)
+    parameter bit          V_EXT        = 1'b0,           // vectors, Zve32x (rv32i_vec, docs/vector.md)
+    parameter int          VLANES       = 4,              // V_EXT: elements a cycle (1, 2, 4, 8, 16)
     parameter int          BTB_ENTRIES  = 32,             // branch predictor size, 0 = none
     parameter bit          DEBUG        = 1'b0,           // JTAG debug (rv32i_dm, rv32i_dtm)
     parameter logic [31:0] JTAG_IDCODE  = 32'h1DEB_0001,
@@ -159,8 +161,8 @@ module rv32i_core import rv32i_pkg::*; #(
         // instruction memory, and has none of the options below
         if (ISSUE != 1 && ISSUE != 2)
             $fatal(1, "rv32i_core: ISSUE must be 1 or 2");
-        if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || COH))
-            $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT or HARTS > 1");
+        if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH))
+            $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
     end
     // the same ISSUE checks again at elaboration: a $fatal in an initial block only stops a
     // simulation when it starts, while synthesis may skip it, so these stop the build itself
@@ -169,8 +171,8 @@ module rv32i_core import rv32i_pkg::*; #(
     if (ISSUE != 1 && ISSUE != 2) begin : g_issue_bad
         $fatal(1, "rv32i_core: ISSUE must be 1 or 2");
     end
-    if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || COH)) begin : g_dual_bad
-        $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT or HARTS > 1");
+    if (ISSUE == 2 && (!IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH)) begin : g_dual_bad
+        $fatal(1, "rv32i_core: ISSUE = 2 needs IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
     end
 
     logic  [31:0]   imem_addr;
@@ -520,7 +522,7 @@ module rv32i_core import rv32i_pkg::*; #(
                          .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
                          .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
                          .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
-                         .F_EXT(F_EXT)) dp (
+                         .F_EXT(F_EXT), .V_EXT(V_EXT), .VLANES(VLANES)) dp (
             .clk        (clk),
             .rst_n      (rst_n),
             .imem_addr  (imem_addr),

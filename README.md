@@ -52,6 +52,12 @@ In order, with a small branch predictor.
   subnormals, fused multiply-add with one rounding), 32 f registers, `fcsr` and `mstatus.FS`
   for lazy context switching, f registers in the debugger. The SoC's float benchmark runs
   10.5x faster than soft-float with bit-identical results. See `docs/f_extension.md`
+- vectors, the RISC-V V extension 1.0 in its embedded integer profile Zve32x (`V_EXT`, off by
+  default): `rv32i_vec`, VLEN 128, four 32-bit lanes, every Zve32x instruction (all load/store
+  kinds incl. segment and fault-only-first, integer, fixed point, widening, reductions,
+  permutations), `mstatus.VS`. Loads and stores stop at a faulting element or for an interrupt
+  and resume from `vstart`; arithmetic finishes in the background. Checked against Spike and
+  riscv-vector-tests (1111/1111); stock gcc/clang build for it. See `docs/vector.md`
 - supervisor and user modes, Sv32 virtual memory and atomics (`MMU`, `A_EXT`): trap and
   interrupt delegation, the S CSRs, `satp`, 8-entry instruction and data TLBs with megapages and
   a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and
@@ -84,8 +90,9 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `M_EXT` | 1 | the M extension (hardware multiply and divide), `docs/m_extension.md` |
 | `NN_EXT` | 1 | the neural-network instructions (custom-0, `rv32i_nnu`), `docs/nn_extension.md` |
 | `F_EXT` | 0 | the F extension (single-precision floating point, `rv32i_fpu`), `docs/f_extension.md` |
+| `V_EXT` / `VLANES` | 0 / 4 | vectors, RVV 1.0 Zve32x, VLEN 128 (`rv32i_vec`); `VLANES` elements a cycle (1, 2, 4, 8, 16), `docs/vector.md` |
 | `BTB_ENTRIES` | 32 | branch target buffer entries (a power of two), 0 = no predictor, `docs/branch_prediction.md` |
-| `ISSUE` | 1 | 2 = dual-issue (`rv32i_dual`: two instructions a cycle, in order). Needs `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = 0`, `HARTS = 1`, `docs/dual_issue.md` |
+| `ISSUE` | 1 | 2 = dual-issue (`rv32i_dual`: two instructions a cycle, in order). Needs `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = V_EXT = 0`, `HARTS = 1`, `docs/dual_issue.md` |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
 | `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |

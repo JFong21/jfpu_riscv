@@ -181,6 +181,59 @@ package rv32i_pkg;
         return a == CSR_FFLAGS || a == CSR_FRM || a == CSR_FCSR;
     endfunction
 
+    // V_EXT (Zve32x, docs/vector.md): the vector CSRs
+    localparam logic [11:0] CSR_VSTART = 12'h008;
+    localparam logic [11:0] CSR_VXSAT  = 12'h009;
+    localparam logic [11:0] CSR_VXRM   = 12'h00A;
+    localparam logic [11:0] CSR_VCSR   = 12'h00F;
+    localparam logic [11:0] CSR_VL     = 12'hC20;
+    localparam logic [11:0] CSR_VTYPE  = 12'hC21;
+    localparam logic [11:0] CSR_VLENB  = 12'hC22;
+    function automatic logic csr_exists_v(input logic [11:0] a);
+        return a == CSR_VSTART || a == CSR_VXSAT || a == CSR_VXRM || a == CSR_VCSR ||
+               a == CSR_VL || a == CSR_VTYPE || a == CSR_VLENB;
+    endfunction
+    localparam logic [6:0] OP_V = 7'b1010111;      // OP-V: vector arithmetic and vset*vl*
+
+    // rv32i_vlane operations (rv32i_vec decodes into these)
+    localparam logic [5:0] VL_ADD   = 6'd0;
+    localparam logic [5:0] VL_SUB   = 6'd1;
+    localparam logic [5:0] VL_RSUB  = 6'd2;
+    localparam logic [5:0] VL_AND   = 6'd3;
+    localparam logic [5:0] VL_OR    = 6'd4;
+    localparam logic [5:0] VL_XOR   = 6'd5;
+    localparam logic [5:0] VL_MIN   = 6'd6;
+    localparam logic [5:0] VL_MAX   = 6'd7;
+    localparam logic [5:0] VL_SLL   = 6'd8;
+    localparam logic [5:0] VL_SR    = 6'd9;
+    localparam logic [5:0] VL_NSR   = 6'd10;
+    localparam logic [5:0] VL_MERGE = 6'd11;
+    localparam logic [5:0] VL_MV    = 6'd12;
+    localparam logic [5:0] VL_EXT   = 6'd13;
+    localparam logic [5:0] VL_VID   = 6'd14;
+    localparam logic [5:0] VL_ADC   = 6'd15;
+    localparam logic [5:0] VL_SBC   = 6'd16;
+    localparam logic [5:0] VL_MADC  = 6'd17;
+    localparam logic [5:0] VL_MSBC  = 6'd18;
+    localparam logic [5:0] VL_SEQ   = 6'd19;
+    localparam logic [5:0] VL_SNE   = 6'd20;
+    localparam logic [5:0] VL_SLT   = 6'd21;
+    localparam logic [5:0] VL_SLE   = 6'd22;
+    localparam logic [5:0] VL_SGT   = 6'd23;
+    localparam logic [5:0] VL_SADD  = 6'd24;
+    localparam logic [5:0] VL_SSUB  = 6'd25;
+    localparam logic [5:0] VL_AADD  = 6'd26;
+    localparam logic [5:0] VL_ASUB  = 6'd27;
+    localparam logic [5:0] VL_SSR   = 6'd28;
+    localparam logic [5:0] VL_NCLIP = 6'd29;
+    localparam logic [5:0] VL_MUL   = 6'd30;
+    localparam logic [5:0] VL_MULH  = 6'd31;
+    localparam logic [5:0] VL_MACC  = 6'd32;
+    localparam logic [5:0] VL_NMSAC = 6'd33;
+    localparam logic [5:0] VL_MADD  = 6'd34;
+    localparam logic [5:0] VL_NMSUB = 6'd35;
+    localparam logic [5:0] VL_SMUL  = 6'd36;
+
     // F's decode bits ride beside ID/EX in a register of their own (rv32i_datapath idf_q), built
     // only with F_EXT, so the pipeline structs and the core without F stay exactly as they were.
     // Fpu: rv32i_fpu runs it (FpOp), and its result goes to the floating-point register rd

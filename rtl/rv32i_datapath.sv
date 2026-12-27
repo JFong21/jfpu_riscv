@@ -112,7 +112,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     parameter int HART_ID   = 0,    // mhartid
     parameter bit COH       = 1'b0, // several harts: bus lock for atomics, snooped reservation
     parameter int SNP_ABITS = 27,   // COH: address bits of a snooped line (rv32i_core CACHE_ABITS)
-    parameter bit F_EXT     = 1'b0  // F extension: single-precision floating point (rv32i_fpu)
+    parameter bit F_EXT     = 1'b0, // F extension: single-precision floating point (rv32i_fpu)
+    parameter bit V_EXT     = 1'b0, // vectors, Zve32x (rv32i_vec)
+    parameter int VLANES    = 4     // V_EXT: elements a cycle
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -208,6 +210,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [2:0]  frm;
     logic [4:0]  fp_flags_set;
     logic [31:0] fpu_result, frs1, frs2, frs3, st_b;
+
+    // vector unit state and signals (see "vector unit" in EX). The V decode bits beside ID/EX
+    // (idv_q: Vec, VecMem, VecAny) are flops of their own, built only with V_EXT
+    logic [2:0]  idv_q;
+    logic        vs_off, v_busy, v_lock, v_ill, v_exc, v_stop, v_rep, v_xill, v_quiet, v_pend;
+    logic        v_mo_re, v_mo_we, v_setvl, v_nvill, v_sat, v_d_req, v_d_st, v_mo, v_bg, v_csr_wait;
+    logic [3:0]  v_exc_code;
+    logic [31:0] v_exc_tval, v_result, v_mo_addr, v_mo_wdata, v_d_va;
+    logic [2:0]  v_mo_f3;
+    logic [6:0]  v_vk, vstart;
+    logic [7:0]  vl, vtype, v_nvl, v_nvtype;
+    logic        vill;
+    logic [1:0]  vxrm;
 
     // debug state (see the header and "debug" in EX)
     logic        dbg_mode_q;                // from the halting instruction until the resume redirect
@@ -381,6 +396,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic       Mdu, Nn, Csr, Mret, Ecall, Ebreak, Illegal;
     logic       Sret, Sfence, CsrFl, Amo;
     logic       Fpu, FpWr, FpLd, FpSt, FpAny, FpDyn;
+    logic       Vec, VecMem, VecAny;
     logic [4:0] FpOp;
 
     assign opcode    = id_instr[6:0];
@@ -395,7 +411,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign id_rd     = id_instr[11:7];
 
     rv32i_control_unit #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .FENCEI(FENCEI), .MMU(MMU),
-                         .A_EXT(A_EXT), .F_EXT(F_EXT)) u_control_unit (
+                         .A_EXT(A_EXT), .F_EXT(F_EXT), .V_EXT(V_EXT)) u_control_unit (
         .opcode      (opcode   ),
         .funct3      (id_funct3),
         .funct7      (funct7   ),
@@ -436,6 +452,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .FpSt        (FpSt     ),
         .FpAny       (FpAny    ),
         .FpDyn       (FpDyn    ),
+        .Vec         (Vec      ),
+        .VecMem      (VecMem   ),
+        .VecAny      (VecAny   ),
         .Illegal     (Illegal  )
     );
 
@@ -1020,9 +1039,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
                       id_ex_q.funct3[1:0] == 2'b10 ? |ea   : 1'b0); // lw, sw
     assign jmp_mis = id_ex_q.Jump   && redirect_target[1];
     assign br_mis  = id_ex_q.Branch && redirect_target[1];
-    assign exc_early = id_ex_q.Trap || fp_ill || ls_mis || jmp_mis || xm_exc;
+    assign exc_early = id_ex_q.Trap || fp_ill || ls_mis || jmp_mis || xm_exc || v_xill || v_exc;
 
-    assign irq_take    = ex_go && irq_pending && !dbg_early && !amo_lock;
+    assign irq_take    = ex_go && irq_pending && !dbg_early && !amo_lock && !v_lock;
     assign early_take  = ex_go && !irq_pending && !dbg_early && !bp_rp && exc_early;
     assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis && bp_redirect;
     assign exc_take    = early_take || br_mis_take;
@@ -1036,6 +1055,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
                        fp_ill                   ? EXC_ILLEGAL       :
                        (jmp_mis || br_mis)      ? EXC_IMISALIGN     :
                        xm_exc                   ? xm_code           :
+                       v_xill                   ? EXC_ILLEGAL       :
+                       v_exc                    ? v_exc_code        :
                        id_ex_q.MemWrite         ? EXC_SMISALIGN     : EXC_LMISALIGN;
     assign trap_code = irq_take ? irq_code : exc_code;
     // mtval: the instruction bits for an illegal one (only the low 16 for a 16-bit-length
@@ -1046,7 +1067,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
                                                                : {16'd0, id_ex_q.instr[15:0]}) :
                             (id_ex_q.TrapCause == EXC_EBREAK || id_ex_q.TrapCause == EXC_IPAGE ||
                              id_ex_q.TrapCause == EXC_IACCESS) ? id_ex_q.pc : 32'd0) :
-                       fp_ill              ? id_ex_q.instr   :
+                       (fp_ill || v_xill)  ? id_ex_q.instr   :
+                       v_exc               ? v_exc_tval      :
                        (jmp_mis || br_mis) ? redirect_target :
                        xm_exc              ? va_q            : alu_result;
     assign trap_tval = irq_take ? 32'd0 : exc_tval;
@@ -1058,16 +1080,16 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // fl_take (MMU, a satp write) refetches pc + 4: a CSR instruction is never a branch, so
     // bp_pt is low for it and br_mis too, and CsrFl, a flop, joins bp_pt's select
     assign sys_redirect        = irq_take || early_take || mret_take || sret_take || replay_take ||
-                                 resume_take || fl_take;
+                                 resume_take || fl_take || v_rep;
     assign sys_target          = (mret_take || sret_take) ? (id_ex_q.Sret ? sepc : mepc) : trap_vector;
     assign redirect_any        = sys_redirect || bp_redirect;
     assign redirect_any_target = (irq_take || early_take || mret_take || sret_take || resume_take) ?
                                                                          sys_target :
-                                 bp_rp                                 ? id_ex_q.pc       :
+                                 (bp_rp || v_rep)                      ? id_ex_q.pc       :
                                  br_mis                                ? sys_target       :
                                  (bp_pt || id_ex_q.CsrFl)              ? id_ex_q.pc_plus_4 :
                                                                          redirect_target;
-    assign retire              = ex_go && !trap && !replay_take && !dbg_take;
+    assign retire              = ex_go && !trap && !replay_take && !dbg_take && !v_rep;
 
     // ---- debug (DEBUG, docs/debug.md)
     // Debug entry kills the instruction in EX like a trap, but it neither traps nor redirects:
@@ -1092,7 +1114,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                            // the multi-cycle path compares the address it latched
                            (xmem ? va_q == trig_addr[i] : op_a == id_ex_q.dbg_base[i]);
     assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !xm_exc && !irq_pending && !bp_rp;
-    assign dbg_take   = ex_go && (dbg_early || dbg_dtrig) && !amo_lock;
+    assign dbg_take   = ex_go && (dbg_early || dbg_dtrig) && !amo_lock && !v_lock;
     // a load/store trigger that matches outranks ebreak, haltreq and step too, even when one
     // of those is what halts (cause and tdata1.hit are only written with the halt, so this
     // late term reaches the CSR write data and nothing else)
@@ -1120,7 +1142,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
             end
             // halted once the older instructions are out of MEM and WB (a store's bus access
             // included): from then on the register file and the CSRs are the debugger's
-            if (dbg_mode_q && !resume_go_q && !ex_mem_q.valid && !mem_wb_q.valid && !mem_stall)
+            if (dbg_mode_q && !resume_go_q && !ex_mem_q.valid && !mem_wb_q.valid && !mem_stall &&
+                !v_pend && !v_bg)
                 dbg_halted_q <= 1'b1;
             if (dbg_resume_req && dbg_halted_q)
                 resume_go_q  <= 1'b1;
@@ -1164,8 +1187,9 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // holds no memory instruction or fence.i, or while its multi-cycle path is still working
     // (X_ADDR, X_LOOK, X_WALK: MemRead/MemWrite are gated by xm_busy, no micro-op). Conservative:
     // a bubble ahead of a held instruction doesn't count
-    assign w_slot = !(id_ex_q.MemRead || id_ex_q.MemWrite || ex_fencei) ||
-                    (xmem && (xs == X_ADDR || xs == X_LOOK || xs == X_WALK));
+    assign w_slot = (!(id_ex_q.MemRead || id_ex_q.MemWrite || ex_fencei) ||
+                     (xmem && (xs == X_ADDR || xs == X_LOOK || xs == X_WALK))) &&
+                    !(V_EXT && idv_q[1] && !v_quiet);
 
     // sfence.vma (MMU) is a jump to pc + 4 like fence.i
     assign bp_bj    = id_ex_q.Branch || (id_ex_q.Jump && !id_ex_q.JumpSrc && !ex_fencei &&
@@ -1179,10 +1203,11 @@ module rv32i_datapath import rv32i_pkg::*; #(
                                         (id_ex_q.bp_ctr == 2'b00 ? 2'b00 : id_ex_q.bp_ctr - 2'b01);
 
     rv32i_csr #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .DEBUG(DEBUG), .MMU(MMU), .A_EXT(A_EXT),
-                .F_EXT(F_EXT), .HART_ID(HART_ID)) u_csr (
+                .F_EXT(F_EXT), .V_EXT(V_EXT), .HART_ID(HART_ID)) u_csr (
         .clk         (clk                       ),
         .rst_n       (rst_n                     ),
-        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp && !fp_ill),
+        .csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp && !fp_ill &&
+                      !v_xill),
         .csr_op      (id_ex_q.funct3            ),
         .csr_addr    (id_ex_q.imm[11:0]         ),
         .csr_zimm    (id_ex_q.rs1               ),
@@ -1222,6 +1247,20 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .fp_dirty    (fp_dirty                  ),
         .fs_off      (fs_off                    ),
         .frm         (frm                       ),
+        .v_retire    (retire && idv_q[0]        ),
+        .v_kill      ((trap || dbg_take || v_rep) && idv_q[0]),
+        .v_vk        (v_vk                      ),
+        .v_setvl     (v_setvl                   ),
+        .v_nvl       (v_nvl                     ),
+        .v_nvtype    (v_nvtype                  ),
+        .v_nvill     (v_nvill                   ),
+        .v_sat       (v_sat                     ),
+        .vs_off      (vs_off                    ),
+        .vl          (vl                        ),
+        .vtype       (vtype                     ),
+        .vill        (vill                      ),
+        .vstart      (vstart                    ),
+        .vxrm        (vxrm                      ),
         .dbg_mode    (dbg_mode_q                ),
         .dbg_enter   (dbg_take                  ),
         .dbg_cause   (dbg_cause                 ),
@@ -1421,11 +1460,142 @@ module rv32i_datapath import rv32i_pkg::*; #(
         end
     endgenerate
 
+    // ---- vector unit (V_EXT, rv32i_vec, docs/vector.md)
+    // A vector instruction waits in EX while the unit works (v_busy), like an M or F one. What
+    // is different:
+    //   - loads and stores send micro-ops down EX/MEM (v_mo_re/we, valid low, RegWrite low):
+    //     the address, store data and size come from the unit, and a load's data come back in
+    //     WB into the vector registers. vme_q/vmw_q, beside EX/MEM and MEM/WB, carry "this is
+    //     a vector load" and its tag
+    //   - arithmetic can't trap once it has started (from ST_GO): it retires then and the unit
+    //     finishes it in the background (v_bg) while the scalar instructions behind it go on.
+    //     The next vector instruction waits for it in EX, and so does a vector CSR access
+    //     (v_csr_wait: vxsat is set as it finishes). From its start to its retirement nothing
+    //     may kill it (v_lock): an interrupt or a debug halt waits a cycle
+    //   - a load or store stops between elements for an interrupt (v_stop). It is then killed
+    //     with vstart = how far it got: by the interrupt itself, or, if that went away
+    //     meanwhile, by a replay (v_rep: back to its own pc, which runs it again from vstart)
+    //   - illegal encodings, and any vector instruction or vector CSR access while mstatus.VS
+    //     is Off (v_xill), and a load/store exception (v_exc, vstart = the element) trap
+    // The data TLB's port is the unit's while a vector load or store is in EX (idv_q[1]).
+    generate
+        if (V_EXT) begin : g_vec
+            logic        v_req, v_vsx;
+            logic [18:0] vme_q, vmw_q;          // {load, tag}
+            logic [17:0] v_mo_tag;
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    idv_q <= '0;
+                    vme_q <= '0;
+                    vmw_q <= '0;
+                end else begin
+                    if (id_ex_en)   idv_q <= {VecAny, VecMem, Vec};
+                    if (!mem_stall) vme_q <= {v_mo_re, v_mo_tag};
+                    // (a debugger's register write comes down MEM/WB only while halted: no load)
+                    if (!mem_stall) vmw_q <= vme_q;
+                end
+            end
+            assign v_vsx  = ex_v && vs_off && (idv_q[0] || idv_q[2]);
+            assign v_req  = ex_v && idv_q[0] && !bp_rp && !vs_off;
+            assign v_mo   = v_mo_re || v_mo_we;
+            assign v_pend = vme_q[18] || vmw_q[18];
+            rv32i_vec #(.LANES(VLANES), .IO_BASE(IO_BASE), .IO_MASK(IO_MASK)) u_vec (
+                .clk       (clk                          ),
+                .rst_n     (rst_n                        ),
+                .req       (v_req                        ),
+                .hold      (mem_stall || load_use        ),
+                .stall     (mem_stall                    ),
+                .advance   (id_ex_en || id_ex_flush      ),
+                .instr     (id_ex_q.instr                ),
+                .rs1v      (op_a                         ),
+                .rs2v      (op_b                         ),
+                .irq_pend  (irq_pending || dbg_early     ),
+                .vs_off    (vs_off                       ),
+                .vl        (vl                           ),
+                .vtype     (vtype                        ),
+                .vill      (vill                         ),
+                .vstart    (vstart                       ),
+                .vxrm      (vxrm                         ),
+                .busy      (v_busy                       ),
+                .lock      (v_lock                       ),
+                .result    (v_result                     ),
+                .ill       (v_ill                        ),
+                .exc       (v_exc                        ),
+                .exc_code  (v_exc_code                   ),
+                .exc_tval  (v_exc_tval                   ),
+                .stop      (v_stop                       ),
+                .vk        (v_vk                         ),
+                .set_vl    (v_setvl                      ),
+                .new_vl    (v_nvl                        ),
+                .new_vtype (v_nvtype                     ),
+                .new_vill  (v_nvill                      ),
+                .sat       (v_sat                        ),
+                .bg        (v_bg                         ),
+                .mo_re     (v_mo_re                      ),
+                .mo_we     (v_mo_we                      ),
+                .mo_addr   (v_mo_addr                    ),
+                .mo_wdata  (v_mo_wdata                   ),
+                .mo_f3     (v_mo_f3                      ),
+                .mo_tag    (v_mo_tag                     ),
+                .wb_we     (vmw_q[18] && !mem_stall      ),
+                .wb_tag    (vmw_q[17:0]                  ),
+                .wb_data   (dmem_rdata                   ),
+                .pend      (v_pend                       ),
+                .xl        (xl_d                         ),
+                .d_va      (v_d_va                       ),
+                .d_st      (v_d_st                       ),
+                .d_req     (v_d_req                      ),
+                .d_hit     (d_hit                        ),
+                .d_pf      (d_pf                         ),
+                .d_pa      (d_pa                         ),
+                .d_done    (d_done                       ),
+                .d_flt     (d_flt                        ),
+                .quiet     (v_quiet                      )
+            );
+            assign v_xill = v_vsx || (ex_v && idv_q[0] && v_ill);
+            // a vector CSR access waits for the background engine (vxsat, vxrm)
+            assign v_csr_wait = ex_v && idv_q[2] && v_bg;
+            assign v_rep  = ex_go && idv_q[0] && v_stop && !irq_pending && !dbg_early;
+        end else begin : g_no_vec
+            assign idv_q      = '0;
+            assign v_busy     = 1'b0;
+            assign v_lock     = 1'b0;
+            assign v_ill      = 1'b0;
+            assign v_exc      = 1'b0;
+            assign v_stop     = 1'b0;
+            assign v_rep      = 1'b0;
+            assign v_xill     = 1'b0;
+            assign v_quiet    = 1'b1;
+            assign v_pend     = 1'b0;
+            assign v_mo       = 1'b0;
+            assign v_mo_re    = 1'b0;
+            assign v_mo_we    = 1'b0;
+            assign v_mo_addr  = '0;
+            assign v_mo_wdata = '0;
+            assign v_mo_f3    = '0;
+            assign v_result   = '0;
+            assign v_exc_code = '0;
+            assign v_exc_tval = '0;
+            assign v_vk       = '0;
+            assign v_setvl    = 1'b0;
+            assign v_nvl      = '0;
+            assign v_nvtype   = '0;
+            assign v_nvill    = 1'b0;
+            assign v_sat      = 1'b0;
+            assign v_bg       = 1'b0;
+            assign v_csr_wait = 1'b0;
+            assign v_d_req    = 1'b0;
+            assign v_d_st     = 1'b0;
+            assign v_d_va     = '0;
+        end
+    endgenerate
+
     // COH: fence waits in EX until this hart's stores have gone to memory
     logic fn_busy;
     assign fn_busy = COH && ex_v && id_ex_q.instr[6:0] == OP_FENCE && id_ex_q.funct3 == 3'b000 &&
                      !dr_ok;
-    assign ex_busy = mdu_busy || nnu_busy || xm_busy || fn_busy || fpu_busy || fsw_busy;
+    assign ex_busy = mdu_busy || nnu_busy || xm_busy || fn_busy || fpu_busy || fsw_busy || v_busy ||
+                     v_csr_wait;
     // (only a store to the cached region goes through the data cache: one to the on-chip memory
     // lets the lock go as it retires)
     assign lk_st   = COH && retire && xmem && xs == X_FIN &&
@@ -1454,12 +1624,12 @@ module rv32i_datapath import rv32i_pkg::*; #(
                 .i_pa      (i_pa               ),
                 .i_req     (i_req              ),
                 .i_req_va  (if_id_q.pc         ),
-                .d_va      (va_q               ),
-                .d_st      (id_ex_q.MemWrite   ),
+                .d_va      ((V_EXT && idv_q[1]) ? v_d_va : va_q),
+                .d_st      ((V_EXT && idv_q[1]) ? v_d_st : id_ex_q.MemWrite),
                 .d_hit     (d_hit              ),
                 .d_pf      (d_pf               ),
                 .d_pa      (d_pa               ),
-                .d_req     (d_req              ),
+                .d_req     (d_req || v_d_req   ),
                 .d_done    (d_done             ),
                 .d_flt     (d_flt              ),
                 // a debugger writing satp while the hart is halted flushes too: the hart
@@ -1512,13 +1682,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic        ex_alu;
     logic [31:0] ex_side;
     assign ex_alu = !id_ex_q.Csr && !(M_EXT && id_ex_q.Mdu) && !(NN_EXT && id_ex_q.Nn) && !id_ex_q.WBSel[1] &&
-                    !xmem && !(F_EXT && idf_q.Fpu);
+                    !xmem && !(F_EXT && idf_q.Fpu) && !(V_EXT && idv_q[0]);
     always_comb begin
         if (xmem)                      ex_side = x_res;     // the physical address, or sc's rd
         else if (id_ex_q.Csr)          ex_side = csr_rdata;
         else if (M_EXT && id_ex_q.Mdu) ex_side = mdu_result;
         else if (NN_EXT && id_ex_q.Nn) ex_side = nnu_result;
         else if (F_EXT && idf_q.Fpu) ex_side = fpu_result;
+        else if (V_EXT && idv_q[0])  ex_side = v_mo ? v_mo_addr : v_result;
         else if (id_ex_q.WBSel[0])     ex_side = id_ex_q.imm;
         else                           ex_side = id_ex_q.pc_plus_4;
     end
@@ -1533,14 +1704,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // bubble each cycle until then
     logic mr_out;   // the load goes down to MEM
     assign emf_d  = idf_q.FpLd && mr_out;   // F: an flw going down to MEM
-    assign mr_out = (x_mop && x_rmw) ||
+    assign mr_out = (x_mop && x_rmw) || v_mo_re ||
                     (id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
                      !xm_busy && !(xmem && xs == X_FIN));
     assign ex_mem_d = '{
         ex_result:  ex_result,
-        store_data: xmem ? x_sd : st_b,
+        store_data: (V_EXT && idv_q[0]) ? v_mo_wdata : xmem ? x_sd : st_b,
         rd:         id_ex_q.rd,
-        funct3:     id_ex_q.funct3,
+        funct3:     (V_EXT && idv_q[0]) ? v_mo_f3 : id_ex_q.funct3,
         // the multi-cycle path (xmem): nothing goes down while it is busy but its micro-op
         // (x_mop); as an amo or a storing sc commits (X_FIN) it is a store and nothing else,
         // and an sc that fails (committing in X_CHK) only writes rd
@@ -1549,8 +1720,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
                     (id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
                      !(xmem && xs == X_FIN)),
         MemRead:    mr_out,
-        MemWrite:   id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
-                    !xm_busy && !(xmem && x_sc && xs == X_CHK) && !fsw_busy,
+        MemWrite:   (id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+                    (!xm_busy && !(xmem && x_sc && xs == X_CHK) && !fsw_busy)) || v_mo_we,
         Fence:      ex_fencei && retire,
         valid:      retire
     };

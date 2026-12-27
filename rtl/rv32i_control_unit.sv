@@ -31,6 +31,11 @@
 // those CSRs are written, so no refetch is needed after a write to them. fflags, frm and fcsr
 // exist with F_EXT.
 //
+// V_EXT=1 adds vectors, Zve32x (docs/vector.md): OP-V (1010111) and the vector widths of
+// LOAD-FP/STORE-FP. Vec marks them (VecMem the loads and stores); rv32i_vec decodes them
+// itself and traps the encodings it doesn't run. VecAny marks a vector CSR: rv32i_datapath
+// traps it, and every vector instruction, while mstatus.VS is Off.
+//
 // also the illegal-instruction check: anything that isn't an rv32i(m) + Zicsr encoding this core
 // runs raises Illegal and none of the other outputs, so it reaches EX as a pure bubble that
 // rv32i_datapath turns into a trap. instr is only read for that and for SYSTEM
@@ -42,7 +47,8 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     parameter bit FENCEI = 1'b0,   // fence.i is legal (rv32i_core with caches)
     parameter bit MMU    = 1'b0,   // S and U modes, Sv32
     parameter bit A_EXT  = 1'b0,   // lr/sc/amo
-    parameter bit F_EXT  = 1'b0    // single-precision floating point
+    parameter bit F_EXT  = 1'b0,   // single-precision floating point
+    parameter bit V_EXT  = 1'b0    // vectors (Zve32x)
 )(
     input  logic [6:0] opcode,
     input  logic [2:0] funct3,
@@ -88,6 +94,10 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     output logic       FpSt,
     output logic       FpAny,
     output logic       FpDyn,
+    // V_EXT (see the header)
+    output logic       Vec,
+    output logic       VecMem,
+    output logic       VecAny,
     output logic       Illegal
 );
 
@@ -105,7 +115,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     assign cnt_ok = !(csr_addr[11:8] == 4'hC && csr_addr[6:2] == 5'd0 && csr_addr[1:0] != 2'b11) ||
                     cnt_en[csr_addr[1:0]];
     assign csr_ok = (csr_exists(csr_addr) || (MMU && csr_exists_mmu(csr_addr)) ||
-                     (F_EXT && csr_exists_f(csr_addr))) &&
+                     (F_EXT && csr_exists_f(csr_addr)) || (V_EXT && csr_exists_v(csr_addr))) &&
                     (is_m || priv >= csr_addr[9:8]) &&
                     !(MMU && csr_addr == CSR_SATP && priv == PRV_S && tvm) && (is_m || cnt_ok);
 
@@ -119,6 +129,10 @@ module rv32i_control_unit import rv32i_pkg::*; #(
     // F: OP-FP by funct7 (and rs2, funct3 where they pick the operation). fp_v: an encoding
     // that exists; fp_rm: it rounds (rm in funct3); fp_xs: rs1 is an integer register;
     // fp_xd: the result goes to the integer register rd
+    // V: the vector load/store widths (8, 16, 32 bits; 64 decodes here and rv32i_vec traps it)
+    logic       v_mem;
+    assign v_mem = funct3 == 3'b000 || funct3 == 3'b101 || funct3 == 3'b110 || funct3 == 3'b111;
+
     logic       fp_v, fp_rm, fp_xs, fp_xd;
     logic [4:0] fp_op;
     logic [4:0] rs2f;
@@ -204,6 +218,9 @@ module rv32i_control_unit import rv32i_pkg::*; #(
         FpSt     = 1'b0;
         FpAny    = 1'b0;
         FpDyn    = 1'b0;
+        Vec      = 1'b0;
+        VecMem   = 1'b0;
+        VecAny   = 1'b0;
         legal    = 1'b1;
 
         case (opcode)
@@ -357,6 +374,7 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                     RegWrite = 1'b1;
                     uses_rs1 = !funct3[2];          // csrrwi/si/ci take uimm from the rs1 field
                     FpAny    = F_EXT && csr_exists_f(csr_addr);   // illegal while FS is Off
+                    VecAny   = V_EXT && csr_exists_v(csr_addr);   // illegal while VS is Off
                 end
             end
 
@@ -388,7 +406,14 @@ module rv32i_control_unit import rv32i_pkg::*; #(
             end
             // F: flw is a load and fsw a store whose data are floating-point registers. Without
             // F_EXT these opcodes decode to nothing at all, exactly as before (formal/equiv.sh)
-            OP_LOAD_FP: if (!F_EXT) legal = 1'b0; else begin
+            // LOAD-FP/STORE-FP: width 010 is flw/fsw (F), 000/101/110/111 the vector loads
+            // and stores (V: rs1 the base, rs2 the stride of a strided one, mop 10)
+            OP_LOAD_FP: if (V_EXT && v_mem) begin
+                Vec      = 1'b1;
+                VecMem   = 1'b1;
+                uses_rs1 = 1'b1;
+                uses_rs2 = instr[27:26] == 2'b10;
+            end else if (!F_EXT) legal = 1'b0; else begin
                 legal    = funct3 == 3'b010;
                 ALUSrcB  = 1'b1;
                 MemRead  = 1'b1;
@@ -397,7 +422,12 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 FpLd     = 1'b1;
                 FpAny    = 1'b1;
             end
-            OP_STORE_FP: if (!F_EXT) legal = 1'b0; else begin
+            OP_STORE_FP: if (V_EXT && v_mem) begin
+                Vec      = 1'b1;
+                VecMem   = 1'b1;
+                uses_rs1 = 1'b1;
+                uses_rs2 = instr[27:26] == 2'b10;
+            end else if (!F_EXT) legal = 1'b0; else begin
                 legal    = funct3 == 3'b010;
                 ALUSrcB  = 1'b1;
                 imm_fmt  = IMM_S;
@@ -405,6 +435,21 @@ module rv32i_control_unit import rv32i_pkg::*; #(
                 uses_rs1 = 1'b1;
                 FpSt     = 1'b1;
                 FpAny    = 1'b1;
+            end
+            // OP-V: rv32i_vec decodes it (and traps what it doesn't run). Here only which
+            // integer registers it reads and whether it writes rd: vset{i}vl{i} (OPCFG, 111),
+            // and vmv.x.s/vcpop.m/vfirst.m (OPMVV 010, funct6 010000). OPIVX (100) and OPMVX
+            // (110) read rs1
+            OP_V: if (!V_EXT) legal = 1'b0; else begin
+                Vec = 1'b1;
+                if (funct3 == 3'b111) begin
+                    RegWrite = 1'b1;
+                    uses_rs1 = instr[31:30] != 2'b11;
+                    uses_rs2 = instr[31:25] == 7'b1000000;
+                end else begin
+                    RegWrite = funct3 == 3'b010 && instr[31:26] == 6'b010000;
+                    uses_rs1 = funct3 == 3'b100 || funct3 == 3'b110;
+                end
             end
             OP_FP: if (!F_EXT) legal = 1'b0; else begin
                 legal    = fp_v && (!fp_rm || rm_ok);
@@ -452,6 +497,9 @@ module rv32i_control_unit import rv32i_pkg::*; #(
             FpSt     = 1'b0;
             FpAny    = 1'b0;
             FpDyn    = 1'b0;
+            Vec      = 1'b0;
+            VecMem   = 1'b0;
+            VecAny   = 1'b0;
         end
     end
 

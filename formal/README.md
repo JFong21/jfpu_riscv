@@ -162,7 +162,9 @@ DEBUG + caches build (18,469) and an `A_EXT=1` build without the MMU (14,361, wh
 tied to 0): the several-harts work left the default core (14,145 points) and a caches + MMU + A +
 DEBUG build (20,179) identical to master that way. The F extension left the default core
 (14,219 points) and a caches + MMU + A + DEBUG build (20,339) identical; its decode bits ride in flops of their own beside the pipeline
-registers so the structs, and so the flop names, stay the same.
+registers so the structs, and so the flop names, stay the same. The vector unit (`V_EXT`,
+docs/vector.md) left the default core (14,924 points) and a caches + MMU + A + DEBUG build
+(21,044) identical the same way.
 
 ## Running
 
