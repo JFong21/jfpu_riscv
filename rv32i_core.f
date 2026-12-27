@@ -27,6 +27,7 @@ rtl/rv32i_vec.sv
 rtl/rv32i_regfile2.sv
 rtl/rv32i_datapath.sv
 rtl/rv32i_dual.sv
+rtl/rv32i_ooo.sv
 rtl/rv32i_instr_mem.sv
 rtl/rv32i_data_mem.sv
 rtl/rv32i_base_mem.sv
