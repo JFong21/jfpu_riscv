@@ -196,8 +196,8 @@ existing M/NN ones), so these tasks check where operands and results go, not ari
 
 | task | engine | what | time (4-core container) |
 |---|---|---|---|
-| `prove` | k-induction, depth 3 (yices) | internal invariants, **any depth**, with bus wait states, any instruction words, traps and interrupts | ~15-25 min |
-| `inv` | BMC depth 16 (ABC) | the same internal invariants, bounded | ~40 min |
+| `prove` | k-induction, depth 3 (yices) | internal invariants, **any depth**, with bus wait states, any instruction words, traps and interrupts | ~22 min |
+| `inv` | BMC depth 16 (ABC) | the same internal invariants, bounded | ~25 min |
 | `insn` | BMC depth 10 (ABC) | each committed instruction's rd write against the spec | ~2 min |
 | `pc` | BMC depth 10 (ABC) | the committed pcs form one path; committed words match imem | ~4 min |
 | `st` | BMC depth 10 (ABC) | bus stores == committed stores, in order, once; IO reads only for the next commit; with wait states | ~2 min |

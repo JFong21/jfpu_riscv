@@ -7,7 +7,7 @@
 #   inv    the same internal invariants as a BMC to depth 16, with wait states (finds the
 #          IO-path bugs the core's review found, see mutate.py ooo_*)
 #   insn / pc / st / trap   the commit-point ISA checks, bounded (depth 10)
-# sby -f ooo.sby <task>   (prove ~15 min, inv ~30 min, the rest 1-4 minutes each)
+# sby -f ooo.sby <task>   (prove ~22 min, inv ~25 min, the rest 1-4 minutes each)
 
 [tasks]
 prove
