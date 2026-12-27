@@ -91,7 +91,7 @@ module rv32i_core import rv32i_pkg::*; #(
     parameter int          HARTS        = 1,              // > 1: coherent caches, bus lock, outside CLINT
     parameter int          ISSUE        = 1,              // 2: dual issue, rv32i_dual (docs/dual_issue.md)
     parameter bit          OOO          = 1'b0,           // out of order, rv32i_ooo (docs/out_of_order.md)
-    // OOO = 1: IO addresses that read like memory (IOMEM_LO <= addr < IOMEM_HI, bits 31:16):
+    // OOO = 1: IO addresses that read like memory (IOMEM_LO <= addr < IOMEM_HI, bits 31:24):
     // loads there may go before they are the oldest instruction, even on a path thrown away, so
     // a read there must have no side effect at any time. Empty by default
     parameter logic [31:0] IOMEM_LO     = 32'h0,

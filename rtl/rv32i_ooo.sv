@@ -77,7 +77,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
     parameter logic [31:0] IO_BASE    = 32'h1000_0000,
     parameter logic [31:0] IO_MASK    = 32'hF000_0000,
     // IO addresses that read like memory (no side effect on a read, e.g. an accelerator's
-    // buffers): IOMEM_LO <= addr < IOMEM_HI, compared on bits 31:16. Loads there need not wait
+    // buffers): IOMEM_LO <= addr < IOMEM_HI, compared on bits 31:24. Loads there need not wait
     // to be the oldest instruction. Empty (LO = HI) by default
     parameter logic [31:0] IOMEM_LO   = 32'h0,
     parameter logic [31:0] IOMEM_HI   = 32'h0,
@@ -983,8 +983,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [LB-1:0]   ag_i;
     always_comb begin
         for (int i = 0; i < LQ_N; i++)
-            ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt)) &&
-                      !lq_kill[i];
+            ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt));
         ag_i = lq_first(ag_c, '0, ag_v);
     end
     logic [31:0] ag_base, ag_addr, ag_data;
@@ -995,8 +994,8 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign ag_mis  = lq[ag_i].f3[1:0] == 2'b01 ? ag_addr[0] : lq[ag_i].f3[1:0] == 2'b10 ? |ag_addr[1:0] : 1'b0;
     assign ag_io   = (ag_addr & IO_MASK) == IO_BASE;
     assign ag_tm   = TIMER_EN && ag_addr[31:16] == TIMER_BASE[31:16];
-    assign ag_sp   = ag_io && ag_addr[31:16] >= IOMEM_LO[31:16] && ag_addr[31:16] < IOMEM_HI[31:16];
-    assign ag_go   = ag_v;
+    assign ag_sp   = ag_io && ag_addr[31:24] >= IOMEM_LO[31:24] && ag_addr[31:24] < IOMEM_HI[31:24];
+    assign ag_go   = ag_v && !kill(lq[ag_i].tag);     // (for the report to the reorder buffer only)
     // to the reorder buffer: a store is finished (or misaligned); a misaligned load traps
     // (registered: the reorder buffer hears it a cycle later, which keeps the address adder
     // off its write enables)
