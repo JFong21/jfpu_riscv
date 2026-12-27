@@ -12,6 +12,8 @@ means a minor bump while this is still 0.x.
   could fall more than 2 x LQ_N behind the head while its branch waited (wrong-path loads coming
   and going), and a mispredict on that branch then lost a committed store; the saved tail now
   moves with the head (`tests/asm/ooo_ckwrap.S`). `OOO = 0` unchanged (`formal/equiv.sh`).
+  `rv32i_datapath` no longer drives `w_slot` twice in builds without the MMU (Vivado warning;
+  the value was unused there, equivalence-checked unchanged).
 
 - out of order (docs/out_of_order.md): **new parameters `OOO`** (default 0: the core as before,
   and the dual-issue core as before, both proven by `formal/equiv.sh`) **and `IOMEM_LO` /

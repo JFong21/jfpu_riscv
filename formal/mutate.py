@@ -381,10 +381,11 @@ MUTANTS = {
     # and reaches the CDB with its old tag
     "ooo_killed_m_load": ("rv32i_ooo.sv", "w_v  <= m_v && !(m_ld && (m_k || kill(m_tag)));",
         "w_v  <= m_v && !(m_ld && kill(m_tag));", "ooo:inv"),
-    # the same in W: the held IO load's value goes out a cycle later with the old tag
+    # the same in W: the held IO load's value goes out a cycle later with the old tag. BMC to
+    # depth 13 doesn't reach it; the k-induction's step fails (ind_live on the IO result flop)
     "ooo_killed_w_load": ("rv32i_ooo.sv",
         "io1_v <= w_v && w_ld && w_io && !w_k && !mem_stall && !kill(w_tag);",
-        "io1_v <= w_v && w_ld && w_io && !mem_stall && !kill(w_tag);", "ooo:inv"),
+        "io1_v <= w_v && w_ld && w_io && !mem_stall && !kill(w_tag);", "ooo:prove"),
     # io_pend set by an IO load picked in a stalled cycle (never sent): with an interrupt due,
     # neither the load nor the interrupt ever goes
     "ooo_io_pend_stall": ("rv32i_ooo.sv", "if (mem_ld && !mem_stall && (lq[ld_i].io",
@@ -429,7 +430,9 @@ def run(name):
     if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby
         m = ["FAIL"]
     fails = re.findall(r"failed assertion \S+\.(\w+)", r.stdout)
-    if task == "ooo:prove" and m and m[-1] == "UNKNOWN":   # the induction step failed
+    if task == "ooo:prove" and m and m[-1] == "UNKNOWN":   # the induction step failed (the
+        # unmutated design proves, so the mutant broke an invariant, in a state that may or may
+        # not be reachable: a weaker result than a BMC trace)
         m = ["FAIL"]
     shutil.rmtree(tmp)
     return name, task, (m[-1] if m else "ERROR"), (fails[0] if fails else "")

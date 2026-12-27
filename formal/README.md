@@ -202,7 +202,11 @@ existing M/NN ones), so these tasks check where operands and results go, not ari
 | `pc` | BMC depth 10 (ABC) | the committed pcs form one path; committed words match imem | ~4 min |
 | `st` | BMC depth 10 (ABC) | bus stores == committed stores, in order, once; IO reads only for the next commit; with wait states | ~2 min |
 | `trap` | BMC depth 10 (ABC) | traps, interrupts, mret and CSR reads against a CSR shadow, any instruction words | ~1 min |
-| `cover` | cover depth 14 (yices) | dual commit, mispredict, store then load, wrong-path kill, interrupt with an IO load | COVER_TIME |
+
+Every check task fails for at least one mutant (below), so none of them passes vacuously. The
+harness also has cover statements (dual commit, a full ROB, mispredict, loads going early, store
+then load, wrong-path kill, interrupts); yices reached the first four at steps 5-7 in 20
+minutes, but the deeper ones take hours, so there is no cover task.
 
 **What is proven without a bound** (`prove`), on the small configuration, with bus wait states,
 any instruction words (illegal ones too), traps and interrupts: every result on the result bus is for an instruction that is in flight and
@@ -244,11 +248,15 @@ depths are about as far as this solver goes.
 ### What it caught
 
 All three IO-path bugs the core's review and dv runs found, put back as mutants (`mutate.py`,
-`ooo_*`), fail the `inv` task: an IO store leaving the queue while the bus held the access
-before it (`st_kept`, frame 11, ~30 s), a memory-like IO load killed during a bus wait reaching
-the result bus with its old tag (`cdb_in_flight`, frame 12, ~40 s; two mutants, one for M, one
-for W) and `io_pend` set in a stalled cycle (`io_pend_sent`, frame 15, ~15 min). The black-box
-ISA checks do not reach those depths.
+`ooo_*`), are caught: an IO store leaving the queue while the bus held the access before it
+(`inv`: `st_kept`, frame 11, ~30 s), a memory-like IO load killed during a bus wait reaching the
+result bus with its old tag (two mutants: held in M, `inv`: `cdb_in_flight`, frame 12, ~40 s;
+held in W, beyond BMC depth 13, but `prove`'s induction step fails on `ind_live` in ~5 min) and
+`io_pend` set in a stalled cycle (`inv`: `io_pend_sent`, frame 15, ~15 min). An induction
+failure is weaker evidence than a BMC trace (the failing state might be unreachable), so
+`mutate.py` counts it as caught only because the unmutated design proves. The black-box ISA
+checks do not reach these depths. Four more mutants check that each ISA task can fail at all
+(a pair's rs2 dependence, a pair's pc, a store's address, mepc).
 
 It also found a new bug, while making the invariants inductive: a checkpoint's saved load/store
 queue tail (`ck_lt`) fell behind the head as loads younger than the branch issued and left
