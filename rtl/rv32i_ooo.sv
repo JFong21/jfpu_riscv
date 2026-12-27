@@ -1017,8 +1017,12 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [31:0] m_addr, m_wd;
     logic [2:0]  m_f3;
     tag_t        m_tag, w_tag;
-    logic        io_busy;
-    assign io_busy = (m_v && m_io) || (w_v && w_io);
+    // IO and RAM accesses never overlap on the bus: a slow IO access holds M and W (mem_stall),
+    // and the RAM accesses' fixed timing (their wake-up is sent from M) must not be held. IO
+    // accesses may follow each other back to back (rv32i_dbus keeps the W data across a stall)
+    logic        io_busy, ram_busy;
+    assign io_busy  = (m_v && m_io) || (w_v && w_io);
+    assign ram_busy = (m_v && !m_io) || (w_v && !w_io);
 
     // which loads may go: every older store's address known, none to the same word, none to IO.
     // "Same word" compares address bits 11:2 only: memories smaller than the address space
@@ -1053,18 +1057,18 @@ module rv32i_ooo import rv32i_pkg::*; #(
                     end
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
-                       (!lq[i].io ? 1'b1 :
-                        lq[i].sp  ? !m_v && !w_v && lq[i].bm == '0 :
+                       (!lq[i].io ? !io_busy :
+                        lq[i].sp  ? !ram_busy && lq[i].bm == '0 :
                                     !anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending);
         end
         ld_i = lq_first(ld_ok, lq_up, ld_v);
     end
     // a committed store at the head drains first
-    assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (!lq[lh].io || (!m_v && !w_v));
+    assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (lq[lh].io ? !ram_busy : !io_busy);
     logic mem_go, mem_dr, mem_ld;
-    assign mem_go = !io_busy && (dr_v || (ld_v && !kill(lq[ld_i].tag)));
-    assign mem_dr = !io_busy && dr_v;
-    assign mem_ld = !io_busy && !dr_v && ld_v && !kill(lq[ld_i].tag);
+    assign mem_go = dr_v || (ld_v && !kill(lq[ld_i].tag));
+    assign mem_dr = dr_v;
+    assign mem_ld = !dr_v && ld_v && !kill(lq[ld_i].tag);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
