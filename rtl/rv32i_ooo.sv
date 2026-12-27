@@ -1433,7 +1433,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 else begin
                     lq[i].b  <= src_step(lq[i].b,  wk_v, wk_tag, cdb_val);
                     lq[i].dt <= src_step(lq[i].dt, wk_v, wk_tag, cdb_val);
-                    if (ag_go && ag_i == LB'(i)) begin
+                    if (ag_v && ag_i == LB'(i)) begin     // (a dead entry takes no update anyway)
                         lq[i].av   <= 1'b1;
                         lq[i].addr <= ag_addr;
                         lq[i].mis  <= ag_mis;
