@@ -372,6 +372,38 @@ MUTANTS = {
     # a page fault reported for the element after the one translated
     "vls_pf_elem": ("rv32i_vec.sv", "else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei, l_pva);",
         "else if (pf_q) fault(l_store ? EXC_SPAGE : EXC_LPAGE, l_ei + 8'd1, l_pva);", "vls:ld_ff_m"),
+    # the out-of-order core (rv32i_ooo), against ooo.sby (prefix ooo:). The first four are the
+    # bugs its review and dv found on the IO path (docs/out_of_order.md, Verification), put back
+    # an IO store leaves the queue while the access before it is held by the bus: lost
+    "ooo_io_store_stall": ("rv32i_ooo.sv", "(lq[lh].st ? mem_dr && !mem_stall : lq[lh].iss)",
+        "(lq[lh].st ? mem_dr : lq[lh].iss)", "ooo:inv"),
+    # a memory-like IO load killed while the bus holds it in M moves to W after the kill pulse
+    # and reaches the CDB with its old tag
+    "ooo_killed_m_load": ("rv32i_ooo.sv", "w_v  <= m_v && !(m_ld && (m_k || kill(m_tag)));",
+        "w_v  <= m_v && !(m_ld && kill(m_tag));", "ooo:inv"),
+    # the same in W: the held IO load's value goes out a cycle later with the old tag
+    "ooo_killed_w_load": ("rv32i_ooo.sv",
+        "io1_v <= w_v && w_ld && w_io && !w_k && !mem_stall && !kill(w_tag);",
+        "io1_v <= w_v && w_ld && w_io && !mem_stall && !kill(w_tag);", "ooo:inv"),
+    # io_pend set by an IO load picked in a stalled cycle (never sent): with an interrupt due,
+    # neither the load nor the interrupt ever goes
+    "ooo_io_pend_stall": ("rv32i_ooo.sv", "if (mem_ld && !mem_stall && (lq[ld_i].io",
+        "if (mem_ld && (lq[ld_i].io", "ooo:inv"),
+    # the second instruction of a renamed pair doesn't see the first one's rd as its rs2
+    "ooo_pair_dep_rs2": ("rv32i_ooo.sv", "assign dep11 = r_q[0].wr && r_q[1].ur2",
+        "assign dep11 = 1'b0 && r_q[1].ur2", "ooo:insn"),
+    # the second instruction of a dispatched pair is recorded with the first one's pc
+    "ooo_pair_pc": ("rv32i_ooo.sv", "rob_pc[tg[1]]   <= r_q[1].pc;", "rob_pc[tg[1]]   <= r_q[0].pc;", "ooo:pc"),
+    # a draining store goes out with the address of the load the queue would pick
+    "ooo_st_addr": ("rv32i_ooo.sv", "m_addr <= mem_dr ? lq[lh].addr : lq[ld_i].addr;",
+        "m_addr <= lq[ld_i].addr;", "ooo:st"),
+    # a trap saves the second slot's pc in mepc
+    "ooo_mepc": ("rv32i_ooo.sv", ".trap_pc     (rob_pc[h0]),", ".trap_pc     (rob_pc[h1]),", "ooo:trap"),
+    # the checkpoint LSQ-tail wrap (found by ooo.sby's prove task): a waiting branch's saved tail
+    # not kept from falling behind the head. A wrap needs more loads than BMC can reach, so only
+    # the k-induction sees it (its result is UNKNOWN, not FAIL: the induction step fails)
+    "ooo_ck_tail_wrap": ("rv32i_ooo.sv", "if ((LB+2)'(ck_lt[c] - lhw) < (LB+2)'(lq_pop)) ck_lt[c] <= lq_hn;",
+        "if (1'b0) ck_lt[c] <= lq_hn;", "ooo:prove"),
 }
 
 
@@ -383,20 +415,22 @@ def run(name):
     for x in ("isa.sby", "files.f", "rv32i_isa_formal.sv", "mmu.sby", "rv32i_mmu_formal.sv",
               "coh.sby", "rv32i_coh_formal.sv", "fpu.sby", "rv32i_fpu_formal.sv", "lock.sby",
               "rv32i_lock_formal.sv", "dual.sby", "files_dual.f", "rv32i_dual_formal.sv",
-              "vls.sby", "rv32i_vls_formal.sv"):
+              "vls.sby", "rv32i_vls_formal.sv", "ooo.sby", "files_ooo.f", "rv32i_ooo_formal.sv"):
         shutil.copy(os.path.join(HERE, x), os.path.join(tmp, "formal"))
     p = os.path.join(tmp, "rtl", f)
     s = open(p).read()
     assert old in s, f"{name}: pattern not found in {f}"
     open(p, "w").write(s.replace(old, new, 1))
-    sby = ("vls.sby" if task.startswith("vls:") else "dual.sby" if task.startswith("dual:") else "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
+    sby = ("ooo.sby" if task.startswith("ooo:") else "vls.sby" if task.startswith("vls:") else "dual.sby" if task.startswith("dual:") else "mmu.sby" if task.startswith("mmu_") else "coh.sby" if task.startswith("coh_") else
            "fpu.sby" if task.startswith("fpu_") else "lock.sby" if task.startswith("lock_") else "isa.sby")
-    r = subprocess.run(["sby", "-f", sby, task.removeprefix("dual:").removeprefix("vls:")], cwd=os.path.join(tmp, "formal"),
+    r = subprocess.run(["sby", "-f", sby, task.split(":")[-1]], cwd=os.path.join(tmp, "formal"),
                        capture_output=True, text=True)
     m = re.findall(r"DONE \((\w+)", r.stdout)
     if re.search(r"\(abc bmc3\) returned FAIL", r.stdout):   # no trace from abc, see isa.sby
         m = ["FAIL"]
     fails = re.findall(r"failed assertion \S+\.(\w+)", r.stdout)
+    if task == "ooo:prove" and m and m[-1] == "UNKNOWN":   # the induction step failed
+        m = ["FAIL"]
     shutil.rmtree(tmp)
     return name, task, (m[-1] if m else "ERROR"), (fails[0] if fails else "")
 

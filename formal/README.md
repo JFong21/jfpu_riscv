@@ -177,6 +177,92 @@ stayed Clean though a register had changed. The unit now reports `wrote` to the 
                                   # crashed sby here on its shared status database; copy the .sby per
                                   # worker to run several)
 
+## The out-of-order core (OOO=1): `ooo.sby`
+
+`rv32i_ooo_formal.sv` checks `rv32i_ooo` (docs/out_of_order.md) on its own, with the solver
+writing the program (any word on both fetch ports every cycle), any value on loads, any bus
+wait states on IO and, in the trap tasks, any interrupt lines. The architectural state of an
+out-of-order core changes in one place, commit, so the record is taken there: instruction and pc
+from the reorder buffer, the rd write from the arf's write ports, the operands from the arf
+(the second commit of a pair sees the first one's write). The arf is itself checked against the
+commit writes (`arf_reg`), so a wrong operand anywhere on the way (rename, wake-up, a stale
+result bus value, a checkpoint restore) shows as a wrong result at commit. The header of
+`rv32i_ooo_formal.sv` lists every check.
+
+Everything runs on a small configuration that fills and wraps every queue quickly: ROB 4, issue
+queue 2, load/store queue 2, 2 checkpoints, return stack 2, fetch queue 4, no BTB, no NN unit.
+The ALU, M and NN units are replaced by cheap stand-ins (`RV32I_ALU_ALTOPS`, new, beside the
+existing M/NN ones), so these tasks check where operands and results go, not arithmetic.
+
+| task | engine | what | time (4-core container) |
+|---|---|---|---|
+| `prove` | k-induction, depth 3 (yices) | internal invariants, **any depth**, with bus wait states, any instruction words, traps and interrupts | ~15-25 min |
+| `inv` | BMC depth 16 (ABC) | the same internal invariants, bounded | ~40 min |
+| `insn` | BMC depth 10 (ABC) | each committed instruction's rd write against the spec | ~2 min |
+| `pc` | BMC depth 10 (ABC) | the committed pcs form one path; committed words match imem | ~4 min |
+| `st` | BMC depth 10 (ABC) | bus stores == committed stores, in order, once; IO reads only for the next commit; with wait states | ~2 min |
+| `trap` | BMC depth 10 (ABC) | traps, interrupts, mret and CSR reads against a CSR shadow, any instruction words | ~1 min |
+| `cover` | cover depth 14 (yices) | dual commit, mispredict, store then load, wrong-path kill, interrupt with an IO load | COVER_TIME |
+
+**What is proven without a bound** (`prove`), on the small configuration, with bus wait states,
+any instruction words (illegal ones too), traps and interrupts: every result on the result bus is for an instruction that is in flight and
+not finished (the RTL's own simulation check), no committed store is ever dropped before it
+reaches the bus, and `io_pend` is only set for an IO load that really went out. The induction
+needed about 40 more invariants (`CHK_IND`): each unfinished instruction is in exactly one place
+(issue queue, a load/store queue entry, an ALU stage, the M unit, M or W of the memory pipe, the
+IO result flop), the queue's shape (count, committed entries a prefix from the head, ages and ROB
+links), the memory stages, and each checkpoint's saved state (owned by an unfinished branch in
+flight; its saved queue tail between the head and the current tail).
+
+**What is checked only to a bound**: the ISA checks (`insn`, `pc`, `st`, `trap`) at depth 10
+from reset, and the invariants alone at depth 16 (`inv`). Ten cycles after a 2-cycle reset is
+enough to fill the small ROB, commit pairs, run instructions out of order, mispredict and kill
+the wrong path, but **not for any instruction fetched after a redirect (a mispredict, a trap,
+mret) to commit**: the first mispredict comes at step 7 and the refetched instruction would
+commit around step 14. So the ISA checks only ever see the first path from reset (wrong-path
+work is killed, and they check that nothing of it commits or reaches the bus). Restarting from
+a restored checkpoint is checked only by the internal invariants (unbounded, above) and by
+simulation (dv, fwsim). A mutant that restarts a mispredict one word past its target is not
+caught by any task here; `pc` at depth 16 had not reached step 11 after 15 minutes. Each extra
+step costs about 3.5x the one before (step 15 of `inv` takes ~25 minutes on its own), so these
+depths are about as far as this solver goes.
+
+**What isn't covered**:
+- the default sizes (ROB 16, issue queue 8, load/store queue 8, 4 checkpoints), the BTB and the
+  NN unit. The small configuration has the same logic with smaller counters; a bug that needs a
+  full 16-entry ROB, or a BTB prediction, is not seen here.
+- arithmetic (stand-ins, above). The real ALU is proven in `isa.sby`; M and NN arithmetic only in
+  simulation, as for the in-order cores.
+- the induction is for the internal invariants only. The ISA checks themselves are not proven
+  unbounded: an instruction that commits a wrong value at cycle 50 is caught only if the
+  internal invariants break on the way.
+- liveness (no deadlock) only to a bound (`CHK_LIVE`, off in the tasks; the internal invariant
+  `io_pend_sent` caught the interrupt-vs-IO-load freeze as a safety property instead).
+- ordering of memory-like IO (`IOMEM_LO/HI`) against polls of the same device, and anything
+  outside the core (bus, caches: OOO=1 has none).
+
+### What it caught
+
+All three IO-path bugs the core's review and dv runs found, put back as mutants (`mutate.py`,
+`ooo_*`), fail the `inv` task: an IO store leaving the queue while the bus held the access
+before it (`st_kept`, frame 11, ~30 s), a memory-like IO load killed during a bus wait reaching
+the result bus with its old tag (`cdb_in_flight`, frame 12, ~40 s; two mutants, one for M, one
+for W) and `io_pend` set in a stalled cycle (`io_pend_sent`, frame 15, ~15 min). The black-box
+ISA checks do not reach those depths.
+
+It also found a new bug, while making the invariants inductive: a checkpoint's saved load/store
+queue tail (`ck_lt`) fell behind the head as loads younger than the branch issued and left
+while the branch waited. With younger branches mispredicting, wrong-path loads come and go
+without limit, and past 2 x LQ_N the wrap bits no longer told behind from ahead: a mispredict on
+the old branch then restored a tail ahead of the head, and a committed store was lost. Fixed in
+`rv32i_ooo` (the saved tail moves along with the head); `tests/asm/ooo_ckwrap.S` fails before
+the fix and passes after (fwsim, OOO=1). The `inv` BMC ran to depth 15 on the unfixed design without
+finding it: it needs more than 2 x LQ_N younger loads to leave past one waiting branch. The `ooo_ck_tail_wrap` mutant shows up as the
+induction failing (`ind_ck_lt`, UNKNOWN in ~2 min), which `mutate.py` counts as caught.
+
+    sby -f ooo.sby prove          # one task
+    ./run_all.sh 1 ooo            # all of them, one at a time
+
 ## Default core unchanged: `equiv.sh`
 
 `formal/equiv.sh <commit> [-G ...]` is a Yosys equivalence check (equiv_simple + equiv_induct)

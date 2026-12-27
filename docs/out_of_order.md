@@ -191,7 +191,7 @@ What made the paths long, and what fixed them (18.2 ns -> 13.5 ns raw, zero cycl
 
 ## Verification
 
-- `make fwsim PARAMS=-GOOO=1 IMEM_SYNC=1` (32 firmware tests; the core passes `+slow` so
+- `make fwsim PARAMS=-GOOO=1 IMEM_SYNC=1` (33 firmware tests; the core passes `+slow` so
   `CYCLE_CHECK` skips the few cycle-exact checks), both `DMEM_SYNC`.
 - `make -C dv ooo-regress` (cocotb/pyuvm, both `DMEM_SYNC`, each also with `IOMEM=1`, where the
   testbench's IO registers are memory-like IO, so IO loads go early and on wrong paths under the
@@ -223,8 +223,26 @@ What made the paths long, and what fixed them (18.2 ns -> 13.5 ns raw, zero cycl
   hardware.
 - `formal/equiv.sh origin/master` and `formal/equiv.sh origin/master -G IMEM_SYNC=1 -G ISSUE=2
   -G DEBUG=0` prove the single-issue and dual-issue cores unchanged.
-- No formal ISA harness for `rv32i_ooo` yet (the in-order cores have `formal/isa.sby` and
-  `formal/dual.sby`); that is the main gap.
+- `formal/ooo.sby` (formal/README.md, "The out-of-order core"): on a small configuration
+  (ROB 4, issue queue 2, load/store queue 2, 2 checkpoints), a k-induction proves the internal
+  invariants (every result bus value is for an unfinished instruction in flight, no committed
+  store dropped, `io_pend` only for a load that went out) at any depth with bus wait states,
+  traps and interrupts,
+  and BMC checks every committed instruction, the pc path, the bus stores and IO reads, and the
+  trap architecture to depth 10 (deep enough for a mispredict and its kill, not for anything
+  refetched after it to commit: restarts are covered by the invariants and simulation only).
+  The three IO-path bugs above, put back, fail its `inv` task.
+- The k-induction found one more bug: each checkpoint keeps the load/store queue tail as it was
+  at the branch (`ck_lt`), and a mispredict restores it. Loads younger than the branch leave the
+  queue as soon as they issue, so while the branch waits the head can move past the saved tail;
+  the restore handled that (the new tail is the head) as long as the saved tail was less than
+  2 x LQ_N behind, where its wrap bits still tell behind from ahead. But wrong-path loads come
+  and go as younger branches mispredict, so it could fall any distance behind; past 2 x LQ_N
+  (16 with the default sizes) a mispredict on the old branch restored a tail ahead of the head,
+  the queue counted more entries than it holds, and a committed store was lost. Now a saved
+  tail that the head passes moves along with the head. `tests/asm/ooo_ckwrap.S` (fwsim) builds
+  that case: twelve load / mispredicted-branch rounds under a branch waiting on two divides,
+  then ten stores; before the fix a store went missing.
 - `+define+OOO_DEBUG` prints dispatch, select, result bus, memory, redirects and the
   load/store queue every cycle; `+define+OOO_STATS` prints the counters above at the end;
   `+define+RV_TRACE` prints one line per committed instruction.
