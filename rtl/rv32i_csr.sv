@@ -671,7 +671,13 @@ module rv32i_csr import rv32i_pkg::*; #(
                             vill_r  <= v_nvill;
                         end
                     end
-                    if (v_kill) vstart_r <= v_vk;
+                    // a load or store killed part way (trap, interrupt, debug halt) has
+                    // written the elements before v_vk: the state changed, so VS is Dirty
+                    // (otherwise an OS that skips saving Clean state would lose them)
+                    if (v_kill) begin
+                        vstart_r <= v_vk;
+                        if (v_vk != vstart_r) vs_r <= 2'b11;
+                    end
                     if (v_sat)  vxsat_r  <= 1'b1;     // (CSR accesses wait for the engine)
                     if (w_vstart) vstart_r <= wd[6:0];
                     if (w_vxsat)  vxsat_r  <= wd[0];

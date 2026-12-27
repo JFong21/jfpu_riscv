@@ -40,7 +40,11 @@ instruction or CSR access while `mstatus.VS` is Off or `vill` is set.
 
 `mstatus.VS` works like `FS`: Off at reset; Off makes every vector instruction and vector CSR
 illegal, so an OS can save the 512 bytes of vector state only for programs that use it; any
-vector instruction or CSR write makes it Dirty, and `mstatus.SD` includes it.
+vector instruction or CSR write makes it Dirty, and so does a load or store stopped part way
+(a trap or an interrupt after it wrote some elements), and `mstatus.SD` includes it. No OS in
+these repositories saves vector state yet: the FreeRTOS port and xv6 don't, so under them only
+one task may use vectors (FreeRTOS), and xv6 leaves VS Off, so a vector instruction in a user
+program there is an illegal instruction.
 
 ## Cost in cycles
 
@@ -72,7 +76,9 @@ Loads and stores stay in EX until they finish, because they can trap part way.
 On a real program, the SoC's MNIST network (`fw/swvec.c`, written with the standard RVV C
 intrinsics; SoC guide 54) takes 146k cycles an image: 34x fewer than the same network in plain
 C on the scalar core (4.94M) and a little faster than the core's own `nn.mac` instructions
-(169k), with scores identical to the integer model on 100 images. Four 32-bit lanes multiply
+(169k), with scores identical to the integer model on 100 images. Those are cycles at the same clock:
+with the unit in, the core does not reach 100 MHz today (~36 MHz estimated, "Size and timing"
+below), and in wall time `nn.mac` at 100 MHz is about 2.4x faster than the vector unit at 36 MHz. Four 32-bit lanes multiply
 four int8 pairs a cycle, the same as `nn.mac`; what the vector unit adds is that loads, the
 requant and the pooling are vector instructions too, and that stock compilers generate it.
 
@@ -151,10 +157,11 @@ simpler read rotation) is the main piece of work left.
   (memory, every vector register, the vector CSRs, scalar results and a log of every trap's
   cause, value and `vstart`) must match. 110+ seeds pass, also with random memory timing
   (`+rand`) and with `VLANES = 1` and `8`.
-- **Traps and restart** (`tests/vec/vtrap.S`, 16 directed tests): page faults in the middle of
+- **Traps and restart** (`tests/vec/vtrap.S`, 17 directed tests): page faults in the middle of
   unit-stride, strided, indexed and segment loads and stores under Sv32, fault-only-first,
   misaligned elements, timer interrupts at a high rate during long loads and stores in M and S
-  mode (taken mid-instruction, data still right), VS Off, `vstart` != 0, `vill`.
+  mode (taken mid-instruction, data still right), VS Off, `vstart` != 0, `vill`, VS Dirty
+  after a load trapped part way from VS = Clean.
 - **A stock compiler's own vector code** (`tests/vec/autovec.c`): plain C loops (saxpy, int8
   and int16 dot products, a max, saturating byte adds, a conditional strided pick, division)
   vectorized by clang 18 itself, every length from 0 to 40 and some long ones, checked against

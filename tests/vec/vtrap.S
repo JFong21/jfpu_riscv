@@ -20,6 +20,7 @@
 #   14  vstart != 0: arithmetic is illegal (vstart kept); a load starts at vstart
 #   15  vill after a reserved vtype: vector instructions illegal, vset still fine
 #   16  the same as 12 with S mode and translated loads/stores (and page faults on the way)
+#   17  a load trapped part way from VS = Clean leaves VS Dirty (it wrote elements)
 #
 # Result: tohost = 1 on pass, (subtest << 1) | 1 on the first failure. gp holds the subtest.
 
@@ -564,6 +565,25 @@ _start:
     call    cmpw
     bnez    a0, fail
 
+    # ------------------------------------------------------------ 17: VS Dirty after a partial load
+    # From VS = Clean, a strided load that writes element 0 and traps at element 1 has changed
+    # the vector state: VS must be Dirty, or an OS that saves only Dirty state loses element 0
+    TEST 17
+    li      t0, 4
+    vsetvli t1, t0, e32, m1, ta, ma
+    li      t0, (3 << 9)
+    csrc    mstatus, t0
+    li      t0, (2 << 9)                # VS = Clean
+    csrs    mstatus, t0
+    ARM     0
+    la      a0, buf0
+    li      a1, 6
+    vlse32.v v8, (a0), a1
+    EXPECT_COUNT 1
+    EXPECT_CAUSE 4
+    EXPECT_VSTART 1
+    EXPECT  24, 3                       # VS Dirty when the trap came in
+
     # ------------------------------------------------------------ pass
     fence.i
     li      t0, 1
@@ -661,6 +681,7 @@ mtrap:
     csrr    t2, mstatus
     srli    t2, t2, 9
     andi    t2, t2, 3
+    sw      t2, 24(t1)                  # mstatus.VS as the trap came in
     beqz    t2, 5f
     csrr    t0, vstart
 5:  sw      t0, 8(t1)

@@ -57,7 +57,8 @@ In order, with a small branch predictor.
   kinds incl. segment and fault-only-first, integer, fixed point, widening, reductions,
   permutations), `mstatus.VS`. Loads and stores stop at a faulting element or for an interrupt
   and resume from `vstart`; arithmetic finishes in the background. Checked against Spike and
-  riscv-vector-tests (1111/1111); stock gcc/clang build for it. See `docs/vector.md`
+  riscv-vector-tests (1111/1111); stock gcc/clang build for it. See `docs/vector.md`. Not timing-closed: with it on, the core is estimated at ~27 ns (~36 MHz), so a
+  `V_EXT = 1` build does not meet the SoC's 100 MHz yet
 - supervisor and user modes, Sv32 virtual memory and atomics (`MMU`, `A_EXT`): trap and
   interrupt delegation, the S CSRs, `satp`, 8-entry instruction and data TLBs with megapages and
   a hardware page-table walker that reads through the data cache, `sfence.vma`, `lr`/`sc` and

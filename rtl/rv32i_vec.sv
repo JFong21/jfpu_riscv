@@ -525,6 +525,9 @@ module rv32i_vec import rv32i_pkg::*; #(
                 dn.word = 1'b1;
                 dn.vm   = 1'b1;
                 dn.fl   = 2'd0;
+                // nf counts registers here, not segment fields: element by element (a
+                // misaligned base) it is one field, consecutive elements EEW apart
+                dn.nf   = 3'd0;
             end else if (dn.mop == 2'b00 && i_vs2 == 5'b01011) begin  // vlm / vsm
                 dn.ill  = dn.ill || dn.nf != 3'd0 || dn.ie != 2'd0 || !i_vm;
                 dn.evl  = 8'((int'(vl) + 7) >> 3);
