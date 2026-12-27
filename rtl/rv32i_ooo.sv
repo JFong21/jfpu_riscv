@@ -1069,10 +1069,12 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
     // a committed store at the head drains first
     assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (lq[lh].io ? !ram_busy : !io_busy);
+    // nothing enters M while the bus holds it: with IO back to back, an IO access may be ready
+    // while the one before it waits (mem_stall), and it must not leave the queue then
     logic mem_go, mem_dr, mem_ld;
-    assign mem_go = dr_v || ld_v;
-    assign mem_dr = dr_v;
-    assign mem_ld = !dr_v && ld_v;
+    assign mem_dr = dr_v && !mem_stall;
+    assign mem_ld = !dr_v && ld_v && !mem_stall;
+    assign mem_go = mem_dr || mem_ld;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
