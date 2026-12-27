@@ -38,7 +38,10 @@ ISSUE       ?= 1
 # OOO=1: the out-of-order core (docs/out_of_order.md). Needs IMEM_SYNC=1; make -C dv ooo-regress
 # runs both DMEM_SYNC settings
 OOO         ?= 0
-export CACHE CACHE_CFG ISSUE OOO
+# IOMEM=1 (with OOO=1): the testbench's IO registers are memory-like IO (IOMEM_LO/HI), so loads
+# from them go early and on wrong paths, under the random wait states. ooo-regress runs it too
+IOMEM       ?= 0
+export CACHE CACHE_CFG ISSUE OOO IOMEM
 export IMEM_SYNC DMEM_SYNC RAND_COUNT RAND_SEED RAND_LEN RESET_COUNT TEST TIMEOUT_CYCLES DEBUG DBG_EPISODES
 
 REPO := $(abspath ..)
@@ -49,8 +52,8 @@ TOPLEVEL        := rv32i_tb_top
 MODULE          := test_core
 VERILOG_SOURCES := $(addprefix $(REPO)/,$(shell cat $(REPO)/rv32i_core.f)) \
                    $(abspath tb/cache_mem.sv) $(abspath tb/rv32i_tb_top.sv)
-CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(CACHE_CFG)$(if $(filter 1,$(DEBUG)),_dbg)$(if $(filter 2,$(ISSUE)),_dual)$(if $(filter 1,$(OOO)),_ooo)
-EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) -GISSUE=$(ISSUE) -GOOO=$(OOO) $(CACHE_ARGS) -Wno-fatal -Wno-lint -Wno-style
+CFG             := i$(IMEM_SYNC)d$(DMEM_SYNC)$(CACHE_CFG)$(if $(filter 1,$(DEBUG)),_dbg)$(if $(filter 2,$(ISSUE)),_dual)$(if $(filter 1,$(OOO)),_ooo)$(if $(filter 1,$(IOMEM)),_iom)
+EXTRA_ARGS      += -GIMEM_SYNC=$(IMEM_SYNC) -GDMEM_SYNC=$(DMEM_SYNC) -GDEBUG=$(DEBUG) -GISSUE=$(ISSUE) -GOOO=$(OOO) -GIOMEM=$(IOMEM) $(CACHE_ARGS) -Wno-fatal -Wno-lint -Wno-style
 EXTRA_ARGS      += $(VFLAGS)
 ifeq ($(VCOV),1)
 # line + toggle, and the branch points --coverage-line adds. Verilator 5.020 always
@@ -117,11 +120,14 @@ dual-regress: fw
 		$(call no_fail,i1d$${d}_dual); \
 	done
 
-# the out-of-order core (OOO=1): block-RAM fetch, both data memory styles
+# the out-of-order core (OOO=1): block-RAM fetch, both data memory styles, each also with the IO
+# registers as memory-like IO (IOMEM=1: early and wrong-path IO loads under wait states)
 ooo-regress: fw
 	@for d in 0 1; do \
 		$(MAKE) --no-print-directory sim OOO=1 IMEM_SYNC=1 DMEM_SYNC=$$d || exit 1; \
 		$(call no_fail,i1d$${d}_ooo); \
+		$(MAKE) --no-print-directory sim OOO=1 IOMEM=1 IMEM_SYNC=1 DMEM_SYNC=$$d || exit 1; \
+		$(call no_fail,i1d$${d}_ooo_iom); \
 	done
 
 cov-regress: fw

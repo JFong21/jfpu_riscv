@@ -40,7 +40,11 @@ module rv32i_tb_top #(
     parameter int DCACHE_SETS = 0,
     parameter bit DC_WB = 1,
     parameter int ISSUE = 1,        // 2: the dual-issue core (make -C dv ISSUE=2)
-    parameter bit OOO = 0           // the out-of-order core (make -C dv OOO=1)
+    parameter bit OOO = 0,          // the out-of-order core (make -C dv OOO=1)
+    // OOO: the testbench's IO registers read like memory (no side effect on a read), so with
+    // IOMEM = 1 the core may load them early, on paths it throws away too (IOMEM_LO/HI over
+    // 0x10xx_xxxx; the timer at 0x1F00_0000 stays IO with side effects). make -C dv IOMEM=1
+    parameter bit IOMEM = 0
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -123,7 +127,9 @@ module rv32i_tb_top #(
         .CACHE_MASK   (32'h0),
         .CACHE_ABITS  (12),
         .ISSUE        (ISSUE),
-        .OOO          (OOO)
+        .OOO          (OOO),
+        .IOMEM_LO     (IOMEM ? 32'h1000_0000 : 32'h0),
+        .IOMEM_HI     (IOMEM ? 32'h1100_0000 : 32'h0)
     ) u_core (
         .clk        (clk),
         .rst_n      (rst_n),
@@ -167,7 +173,7 @@ module rv32i_tb_top #(
         // except an IO load's, which is the cycle it was sent (it can't be interrupted after
         // that, and it reads the device in the next cycle, as an in-order load in MEM does)
         wire stall      = u_core.mem_stall;
-        wire io_issue   = u_core.g_ooo.dp.mem_ld && (u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].io ||
+        wire io_issue   = u_core.g_ooo.dp.mem_ld && !stall && (u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].io ||
                                                      u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].tm) &&
                           !u_core.g_ooo.dp.lq[u_core.g_ooo.dp.ld_i].sp;
         assign tb_rf       = u_core.g_ooo.dp.arf;

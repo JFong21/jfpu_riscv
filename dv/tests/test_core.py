@@ -74,7 +74,8 @@ class BaseTest(uvm_test):
         self.env = RV32IEnv("env", self)
         self.failures = []
         self.cfg = f"i{(os.environ.get('IMEM_SYNC') or '0')}d{(os.environ.get('DMEM_SYNC') or '0')}" \
-                   + (os.environ.get("CACHE_CFG") or "") + ("_dual" if DUAL else "") + ("_ooo" if OOO else "")
+                   + (os.environ.get("CACHE_CFG") or "") + ("_dual" if DUAL else "") + ("_ooo" if OOO else "") \
+                   + ("_iom" if (os.environ.get("IOMEM") or "0") == "1" else "")
         self.cov = Coverage(self.cfg)
         self.ran = 0
 

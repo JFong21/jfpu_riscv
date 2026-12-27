@@ -1077,12 +1077,29 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign mem_dr = dr_v;
     assign mem_ld = !dr_v && ld_v;
 
+    // A load killed while the bus holds M and W (only memory-like IO loads can be: everything
+    // else there is committed or the head) stays put until the bus lets go, and by then the
+    // kill (a one-cycle pulse) is over and its tag may belong to a new instruction. m_k / w_k
+    // remember the kill so the load finishes on the bus but never reaches the CDB
+    logic        m_k, w_k;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            m_k <= 1'b0;
+            w_k <= 1'b0;
+        end else if (!mem_stall) begin
+            m_k <= 1'b0;
+            w_k <= 1'b0;
+        end else begin
+            m_k <= m_k || (m_v && m_ld && kill(m_tag));
+            w_k <= w_k || (w_v && w_ld && kill(w_tag));
+        end
+    end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             m_v <= 1'b0; m_ld <= 1'b0; m_io <= 1'b0;
             w_v <= 1'b0; w_ld <= 1'b0; w_io <= 1'b0;
         end else if (!mem_stall) begin
-            w_v  <= m_v && !(m_ld && kill(m_tag));
+            w_v  <= m_v && !(m_ld && (m_k || kill(m_tag)));
             w_ld <= m_ld;
             w_io <= m_io;
             m_v  <= mem_go;
@@ -1114,11 +1131,11 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [31:0] io1_val;
     logic ld_cdb_v;
     assign wk_v[2]   = (m_v && m_ld && !m_io && !kill(m_tag)) ||
-                       (w_v && w_ld && w_io && !mem_stall);
+                       (w_v && w_ld && w_io && !w_k && !mem_stall);
     assign wk_tag[2] = (m_v && m_ld && !m_io) ? m_tag : w_tag;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) io1_v <= 1'b0;
-        else        io1_v <= w_v && w_ld && w_io && !mem_stall;
+        else        io1_v <= w_v && w_ld && w_io && !w_k && !mem_stall && !kill(w_tag);
     end
     always_ff @(posedge clk) begin
         io1_tag <= w_tag;
@@ -1147,6 +1164,19 @@ module rv32i_ooo import rv32i_pkg::*; #(
         cdb_tag[3] <= md1_tag;    cdb_val[3] <= md1_val;
         cdb_exc[3] <= 1'b0;       cdb_tval[3] <= '0;
     end
+
+`ifndef SYNTHESIS
+    // simulation check: every result on the CDB belongs to an instruction in flight that hasn't
+    // finished. A stale tag here (a killed load finishing an instruction that reused its
+    // reorder-buffer entry) would otherwise show only as a wrong value, if anything
+    always_ff @(posedge clk) if (rst_n) begin
+        for (int k = 0; k < 4; k++)
+            if (cdb_v[k] && !kill(cdb_tag[k]) &&
+                ({1'b0, pos(cdb_tag[k])} >= cnt || rob_done[cdb_tag[k]]))
+                $error("rv32i_ooo: CDB lane %0d has a result for tag %0d, which isn't in flight or is done already",
+                       k, cdb_tag[k]);
+    end
+`endif
 
     // mispredict: registered, acted on next cycle
     logic        bu_v, bu_free;
@@ -1239,7 +1269,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) io_pend <= 1'b0;
-        else if (mem_ld && (lq[ld_i].io || lq[ld_i].tm) && !lq[ld_i].sp) io_pend <= 1'b1;
+        else if (mem_ld && !mem_stall && (lq[ld_i].io || lq[ld_i].tm) && !lq[ld_i].sp) io_pend <= 1'b1;
         else if (c0) io_pend <= 1'b0;
     end
 

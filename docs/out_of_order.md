@@ -193,7 +193,9 @@ What made the paths long, and what fixed them (18.2 ns -> 13.5 ns raw, zero cycl
 
 - `make fwsim PARAMS=-GOOO=1 IMEM_SYNC=1` (32 firmware tests; the core passes `+slow` so
   `CYCLE_CHECK` skips the few cycle-exact checks), both `DMEM_SYNC`.
-- `make -C dv ooo-regress` (cocotb/pyuvm, both `DMEM_SYNC`): firmware, constrained-random
+- `make -C dv ooo-regress` (cocotb/pyuvm, both `DMEM_SYNC`, each also with `IOMEM=1`, where the
+  testbench's IO registers are memory-like IO, so IO loads go early and on wrong paths under the
+  random wait states): firmware, constrained-random
   programs with interrupts checked against the ISS, resets. The trace (`dv/tb/rv32i_tb_top.sv`
   `g_tro`) is taken at commit, two a cycle; an IO load's timing point is the cycle it was sent.
   The random programs found: a committed store killed by a mispredict (stale tag), loads
@@ -205,6 +207,17 @@ What made the paths long, and what fixed them (18.2 ns -> 13.5 ns raw, zero cycl
   accesses could go back to back, an IO store could leave the queue while the access before it
   was held by the bus, and was lost: the SoC never stalled at that moment, the testbench's
   random wait states did in most programs.
+  The independent review's `IOMEM=1` config then found two more on the memory-like IO path,
+  which the testbench had never set: a memory-like IO load killed (mispredict or trap) while
+  the bus held it in M or W stayed there after the one-cycle kill, then went on the CDB with
+  its old tag, by then a new instruction's (fixed with `m_k`/`w_k`; in the SoC this needs
+  the detector build, whose accelerator-buffer reads take a wait state); and `io_pend` could
+  be set by an IO load picked in a stalled cycle and never sent, which with an interrupt due
+  the next cycle blocks both the load and the interrupt for good (now set only when the load
+  really enters M).
+- An `ifndef SYNTHESIS` check in `rv32i_ooo` stops any simulation (dv, fwsim, the SoC) if a CDB
+  result's tag isn't in flight or is finished already: the stale-tag bug above trips it
+  before any wrong value shows.
 - `tests/asm/irq.S` reads stores back before checking their effect (subtests 23-25): a store can
   still be on its way to the device after it retires. Never count instructions to wait for
   hardware.
