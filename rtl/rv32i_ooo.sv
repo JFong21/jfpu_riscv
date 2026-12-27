@@ -971,6 +971,10 @@ module rv32i_ooo import rv32i_pkg::*; #(
         return ahi ? hi : lo;
     endfunction
 
+    // each entry's kill, worked out beside the picks (not on the picked entry's tag after them)
+    logic [LQ_N-1:0] lq_kill;
+    always_comb for (int i = 0; i < LQ_N; i++) lq_kill[i] = kill(lq[i].tag);
+
     // the address unit: an entry without an address whose operands are here, the lowest-numbered
     // (not the oldest: the order addresses are worked out in doesn't matter, and age would put
     // the head pointer in front of the address adder)
@@ -979,7 +983,8 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [LB-1:0]   ag_i;
     always_comb begin
         for (int i = 0; i < LQ_N; i++)
-            ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt));
+            ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt)) &&
+                      !lq_kill[i];
         ag_i = lq_first(ag_c, '0, ag_v);
     end
     logic [31:0] ag_base, ag_addr, ag_data;
@@ -991,7 +996,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign ag_io   = (ag_addr & IO_MASK) == IO_BASE;
     assign ag_tm   = TIMER_EN && ag_addr[31:16] == TIMER_BASE[31:16];
     assign ag_sp   = ag_io && ag_addr[31:16] >= IOMEM_LO[31:16] && ag_addr[31:16] < IOMEM_HI[31:16];
-    assign ag_go   = ag_v && !kill(lq[ag_i].tag);
+    assign ag_go   = ag_v;
     // to the reorder buffer: a store is finished (or misaligned); a misaligned load traps
     // (registered: the reorder buffer hears it a cycle later, which keeps the address adder
     // off its write enables)
@@ -1056,7 +1061,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                         blk = 1'b1;
                     end
                 end
-            ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
+            ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk && !lq_kill[i] &&
                        (!lq[i].io ? !io_busy :
                         lq[i].sp  ? !ram_busy :
                                     !anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending);
@@ -1066,9 +1071,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
     // a committed store at the head drains first
     assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (lq[lh].io ? !ram_busy : !io_busy);
     logic mem_go, mem_dr, mem_ld;
-    assign mem_go = dr_v || (ld_v && !kill(lq[ld_i].tag));
+    assign mem_go = dr_v || ld_v;
     assign mem_dr = dr_v;
-    assign mem_ld = !dr_v && ld_v && !kill(lq[ld_i].tag);
+    assign mem_ld = !dr_v && ld_v;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
