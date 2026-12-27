@@ -170,7 +170,7 @@ written and whose field 1 then faulted on the next page stopped with `vstart` un
 stayed Clean though a register had changed. The unit now reports `wrote` to the CSRs.
 
     sby -f vls.sby ld_seg2_xl     # one shape
-    ./run_all.sh 1 vls            # all 15 + cover, one at a time (two tasks of one .sby at once
+    ./run_all.sh 1 vls            # all 15 + 4 cover tasks, one at a time (two tasks of one .sby at once
                                   # crashed sby here on its shared status database; copy the .sby per
                                   # worker to run several)
 

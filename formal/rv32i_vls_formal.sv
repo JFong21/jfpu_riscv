@@ -41,7 +41,8 @@ module rv32i_vls_formal #(
     parameter logic [31:0] P_INSTR = 32'h0000_0407,   // vle8.v v8, (x1), v0.t
     parameter logic [7:0]  P_VT    = 8'h00,
     parameter logic [7:0]  P_VL    = 8'd7,
-    parameter bit          XLOK    = 1'b0             // translated (the TLB answers freely)
+    parameter bit          XLOK    = 1'b0,            // translated (the TLB answers freely)
+    parameter logic [4:0]  P_COV   = 5'b0             // which covers this shape can reach
 )(
     input logic        clk,
     input logic        hold_in,
@@ -201,7 +202,9 @@ module rv32i_vls_formal #(
     // reads as IX* in every column whose row is vs2 (the other rows are free)
     assign wb_we = 1'b0; assign wb_tag = '0; assign wb_data = '0;
     always @(posedge clk) begin
-        assume (u_vec.v0q == {96'd0, V0W0});
+        // (not at cycle 0: v0q's `initial` value stays on the cut wire, and smtbmc would hold
+        // it to 0 there, which forces V0W0 = 0, every element masked off)
+        if (cyc != 6'd0) assume (u_vec.v0q == {96'd0, V0W0});
         for (int c = 0; c < 16; c++)
             if ((c < int'(u_vec.pb_g[3:0]) ? u_vec.pb_b1 : u_vec.pb_b) == vs2)
                 assume (u_vec.pb_w[8*c +: 8] == {IX3, IX2, IX1, IX0}[8*c +: 8]);
@@ -345,10 +348,10 @@ module rv32i_vls_formal #(
 
     // ---- covers
     always @(posedge clk) if (rst_n) begin
-        cover (fin && stop && vk > VS && cov != '0);
-        cover (fin && exc && is_ld && pf[ptr] != 3'd0 && cov != '0);
-        cover (iss && wordop && mbytes > 1);
-        cover (fin && kind == K_FF && set_vl);
-        cover (fin && !exc && !stop && kind == K_WHOLE && nf == 3'd1 && is_ld);
+        if (P_COV[0]) cover (fin && stop && vk > VS && cov != '0);
+        if (P_COV[1]) cover (fin && exc && is_ld && pf[ptr] != 3'd0 && cov != '0);
+        if (P_COV[2]) cover (iss && wordop && mbytes > 1);
+        if (P_COV[3]) cover (fin && kind == K_FF && set_vl);
+        if (P_COV[4]) cover (fin && !exc && !stop && kind == K_WHOLE && nf == 3'd1 && is_ld && VS == 7'd0);
     end
 endmodule
