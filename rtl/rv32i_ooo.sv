@@ -423,7 +423,8 @@ module rv32i_ooo import rv32i_pkg::*; #(
         logic        Sret_u, Sfence_u, CsrFl_u, Amo_u, Fpu_u, FpWr_u, FpLd_u, FpSt_u, FpAny_u, FpDyn_u;
         logic [4:0]  FpOp_u;
         logic [31:0] imm;
-        assign ins = sl_v[k] ? sl[k].instr : NOP;
+        assign ins = sl[k].instr;      // (not gated by sl_v: that is queue arithmetic, and
+                                        // everything decode makes is used only when valid)
         rv32i_control_unit #(.M_EXT(M_EXT), .NN_EXT(NN_EXT), .FENCEI(1'b0), .MMU(1'b0),
                              .A_EXT(1'b0), .F_EXT(1'b0)) u_ctrl (
             .opcode   (ins[6:0]), .funct3 (ins[14:12]), .funct7 (ins[31:25]),
@@ -454,7 +455,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
         assign bp_ok = (ins[6:0] == OP_BRANCH && ins[14:13] != 2'b01 && bimm[20:2] == sl[k].bp_off && !bimm[1]) ||
                        (ins[6:0] == OP_JAL && jimm[20:2] == sl[k].bp_off && !jimm[1]);
         assign p4   = sl[k].pc + 32'd4;
-        assign jt   = sl[k].pc + imm;
+        assign jt   = sl[k].pc + {{11{jimm[20]}}, jimm, 1'b0};
         assign jmis = isj && jimm[1];
         // calls and returns (the spec's hints: rd / rs1 = x1 or x5)
         assign call = Jump && (ins[11:7] == 5'd1 || ins[11:7] == 5'd5);
@@ -733,7 +734,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
 
     // ---- dispatch: resources, all counted from flops
     logic        iqn0, iqn1, lqn0, lqn1, brn0, brn1;
-    logic [IB:0] iq_free;
+    logic        iq_f1, iq_f2;      // at least one / two issue-queue entries free
     logic [IB-1:0] if0, if1;        // the lowest and the highest free issue-queue entry
     logic        ck_any;
     logic [CB-1:0] ck_f;
@@ -744,12 +745,13 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign brn0 = r_q[0].cls == C_BR;
     assign brn1 = r_q[1].cls == C_BR;
     always_comb begin
-        iq_free = '0;
         if0 = '0;
         if1 = '0;
+        iq_f1 = 1'b0;
         for (int i = IQ_N - 1; i >= 0; i--) if (!iq[i].v) if0 = IB'(i);
         for (int i = 0; i < IQ_N; i++)      if (!iq[i].v) if1 = IB'(i);
-        for (int i = 0; i < IQ_N; i++)      iq_free = iq_free + (IB+1)'(!iq[i].v);
+        for (int i = 0; i < IQ_N; i++)      iq_f1 = iq_f1 || !iq[i].v;
+        iq_f2 = iq_f1 && if0 != if1;
         ck_any = 1'b0;
         ck_f   = '0;
         for (int c = NCK - 1; c >= 0; c--) if (!ck_v[c]) begin ck_any = 1'b1; ck_f = CB'(c); end
@@ -762,10 +764,10 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic stop;                     // nothing dispatches: a flush or a redirect from ALU0
     assign stop = fl_q || mp_q;
     assign dsp0 = r_q[0].v && !stop && rob_free >= (RB+1)'(1) &&
-                  (!iqn0 || iq_free >= (IB+1)'(1)) && (!lqn0 || lq_free >= (LB+1)'(1)) &&
+                  (!iqn0 || iq_f1) && (!lqn0 || lq_free >= (LB+1)'(1)) &&
                   (!brn0 || ck_any);
     assign dsp1 = dsp0 && r_q[1].v && rob_free >= (RB+1)'(2) &&
-                  iq_free >= (IB+1)'(iqn0) + (IB+1)'(iqn1) &&
+                  (iqn0 && iqn1 ? iq_f2 : !(iqn0 || iqn1) || iq_f1) &&
                   lq_free >= (LB+1)'(lqn0) + (LB+1)'(lqn1) &&
                   !(brn1 && (brn0 || !ck_any));
     assign r_acc = !stop && (!r_q[0].v || (dsp0 && (!r_q[1].v || dsp1)));
@@ -943,22 +945,34 @@ module rv32i_ooo import rv32i_pkg::*; #(
     end
 
     // ------------------------------------------------------------------ load/store queue
-    // the address unit: the oldest entry without an address whose operands are here
-    function automatic logic [LB-1:0] lpos(input logic [LB-1:0] i);
-        return i - lh;
+    // Age in the queue without rotating it by the head (an adder and a mux on every pick):
+    // an entry at or above the head is older than one below it, else the lower index is older
+    logic [LQ_N-1:0] lq_up;         // entry i is at or above the head
+    always_comb for (int i = 0; i < LQ_N; i++) lq_up[i] = LB'(i) >= lh;
+    function automatic logic lq_older(input int j, input int i);    // j is older than i
+        return lq_up[j] == lq_up[i] ? j < i : lq_up[j];
     endfunction
+    // the oldest of a set of entries: the lowest at or above the head, else the lowest
+    function automatic logic [LB-1:0] lq_first(input logic [LQ_N-1:0] c, input logic [LQ_N-1:0] up,
+                                               output logic any);
+        automatic logic [LB-1:0] lo = '0, hi = '0;
+        automatic logic          alo = 1'b0, ahi = 1'b0;
+        for (int i = LQ_N - 1; i >= 0; i--) begin
+            if (c[i])          begin alo = 1'b1; lo = LB'(i); end
+            if (c[i] && up[i]) begin ahi = 1'b1; hi = LB'(i); end
+        end
+        any = alo;
+        return ahi ? hi : lo;
+    endfunction
+
+    // the address unit: the oldest entry without an address whose operands are here
     logic [LQ_N-1:0] ag_c;
     logic            ag_v;
     logic [LB-1:0]   ag_i;
     always_comb begin
         for (int i = 0; i < LQ_N; i++)
             ag_c[i] = lq[i].v && !lq[i].av && src_avail(lq[i].b) && (!lq[i].st || src_avail(lq[i].dt));
-        ag_v = 1'b0;
-        ag_i = '0;
-        for (int j = LQ_N - 1; j >= 0; j--) begin
-            automatic logic [LB-1:0] i = lh + LB'(j);
-            if (ag_c[i]) begin ag_v = 1'b1; ag_i = i; end
-        end
+        ag_i = lq_first(ag_c, lq_up, ag_v);
     end
     logic [31:0] ag_base, ag_addr, ag_data;
     logic        ag_mis, ag_io, ag_tm, ag_go;
@@ -970,13 +984,23 @@ module rv32i_ooo import rv32i_pkg::*; #(
     assign ag_tm   = TIMER_EN && ag_addr[31:16] == TIMER_BASE[31:16];
     assign ag_go   = ag_v && !kill(lq[ag_i].tag);
     // to the reorder buffer: a store is finished (or misaligned); a misaligned load traps
-    logic        ar_v, ar_exc;
+    // (registered: the reorder buffer hears it a cycle later, which keeps the address adder
+    // off its write enables)
+    logic        ar_q, ar_v, ar_exc;
     tag_t        ar_tag;
     logic [3:0]  ar_cause;
-    assign ar_v     = ag_go && (lq[ag_i].st || ag_mis);
-    assign ar_exc   = ag_mis;
-    assign ar_tag   = lq[ag_i].tag;
-    assign ar_cause = lq[ag_i].st ? EXC_SMISALIGN : EXC_LMISALIGN;
+    logic [31:0] ar_addr;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) ar_q <= 1'b0;
+        else        ar_q <= ag_go && (lq[ag_i].st || ag_mis);
+    end
+    always_ff @(posedge clk) begin
+        ar_exc   <= ag_mis;
+        ar_tag   <= lq[ag_i].tag;
+        ar_cause <= lq[ag_i].st ? EXC_SMISALIGN : EXC_LMISALIGN;
+        ar_addr  <= ag_addr;
+    end
+    assign ar_v = ar_q && !kill(ar_tag);
 
     // memory: M (request on the bus) and W (its data). An IO access goes alone
     logic        m_v, m_ld, m_io, m_tm, w_v, w_ld, w_io;
@@ -1002,19 +1026,14 @@ module rv32i_ooo import rv32i_pkg::*; #(
             automatic logic blk = 1'b0;
             automatic logic anyst = 1'b0;
             for (int j = 0; j < LQ_N; j++)
-                if (lq[j].v && lq[j].st && lpos(LB'(j)) < lpos(LB'(i))) begin
+                if (lq[j].v && lq[j].st && lq_older(j, i)) begin
                     anyst = 1'b1;
                     if (!lq[j].av || lq[j].io || lq[j].addr[11:2] == lq[i].addr[11:2]) blk = 1'b1;
                 end
             ld_ok[i] = lq[i].v && !lq[i].st && lq[i].av && !lq[i].mis && !lq[i].iss && !blk &&
                        (!lq[i].io || (!anyst && lq[i].tag == head && cnt != '0 && !m_v && !w_v && !irq_pending));
         end
-        ld_v = 1'b0;
-        ld_i = '0;
-        for (int j = LQ_N - 1; j >= 0; j--) begin
-            automatic logic [LB-1:0] i = lh + LB'(j);
-            if (ld_ok[i]) begin ld_v = 1'b1; ld_i = i; end
-        end
+        ld_i = lq_first(ld_ok, lq_up, ld_v);
     end
     // a committed store at the head drains first
     assign dr_v = lc != '0 && lq[lh].st && lq[lh].cm && (!lq[lh].io || (!m_v && !w_v));
@@ -1242,7 +1261,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
                 rob_done[e]  <= 1'b1;
                 rob_exc[e]   <= ar_exc;
                 rob_cause[e] <= ar_cause;
-                rob_val[e]   <= ag_addr;
+                rob_val[e]   <= ar_addr;
             end
         end
         if (dsp0) begin
@@ -1387,11 +1406,9 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [1:0]    lq_pop;
     logic [LB+1:0] lq_hn, lq_mk;    // the head after this cycle's pops; checkpoint tail - lq_hn
     always_comb begin
-        lq_keep = (LB+1)'(LQ_N);
-        for (int j = LQ_N - 1; j >= 0; j--) begin
-            automatic logic [LB-1:0] i = lh + LB'(j);
-            if (!((LB+1)'(j) < lc && lq[i].cm)) lq_keep = (LB+1)'(j);
-        end
+        // (committed entries are always a run from the head, so counting them is enough)
+        lq_keep = '0;
+        for (int i = 0; i < LQ_N; i++) lq_keep = lq_keep + (LB+1)'(lq[i].v && lq[i].cm);
         // the head leaves once a load has gone to memory (or never will) or a store drained
         // (only entries that stay: a killed one is dropped by the new tail instead)
         lq_pop = 2'd0;
@@ -1605,7 +1622,7 @@ module rv32i_ooo import rv32i_pkg::*; #(
         else if (!r_q[0].v) st_r_empty <= st_r_empty + 1;
         else if (!stop) begin
             if (rob_free == '0) st_rob_full <= st_rob_full + 1;
-            else if (iqn0 && iq_free == '0) st_iq_full <= st_iq_full + 1;
+            else if (iqn0 && !iq_f1) st_iq_full <= st_iq_full + 1;
             else if (lqn0 && lq_free == '0) st_lq_full <= st_lq_full + 1;
             else if (brn0 && !ck_any) st_ck_full <= st_ck_full + 1;
         end
