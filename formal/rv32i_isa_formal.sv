@@ -689,6 +689,15 @@ module rv32i_isa_formal #(
     always @(*) if (rst_n && dut.ex_v) fwd_flags: assert(dut.fwd_a == dut.fwd_a_ref && dut.fwd_b == dut.fwd_b_ref);
     // and the late-check flag (lcn_q, worked out in ID) equals its direct form in EX
     always @(*) if (rst_n && dut.ex_v) lcn_flag: assert(dut.lcn_q == dut.lcn_ref);
+    // and in a late check's second cycle the flops it decides from (lc_br_q, lc_dt_q) hold what
+    // the live compares give now: the held operands were kept fresh, so the trap, the redirect
+    // and a watchpoint all see one answer. (No trigger is ever armed here, but lc_dt_q is
+    // registered on every late check, so this still checks it was taken on fresh operands)
+    always @(*) if (rst_n && dut.ex_v && dut.lc_q) begin
+        lc_br_fresh: assert(dut.lc_br_q == dut.bp_redirect);
+        lc_dt_fresh: assert(dut.lc_dt_q == {dut.op_a == dut.id_ex_q.dbg_base[1],
+                                            dut.op_a == dut.id_ex_q.dbg_base[0]});
+    end
     // and so does F's fp_pend, whenever EX holds an F instruction or fsw (all it is used for)
     always @(*) if (F_EXT && rst_n && dut.id_ex_q.valid && (dut.idf_q.Fpu || dut.idf_q.FpSt))
         fp_pend_ok: assert(dut.fp_pend == dut.fp_pend_ref);

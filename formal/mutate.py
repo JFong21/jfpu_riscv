@@ -101,6 +101,11 @@ MUTANTS = {
     "lc_no_refresh": ("rv32i_datapath.sv",
         "assign upd1  = (load_use || fp_hold || lc_hold) && wb_wr", "assign upd1  = (load_use || fp_hold) && wb_wr", "trap_i0d0"),
     # ... or that traps from the second cycle's flop without having been held (taken never registered)
+    # ... or that marks its compare taken while a load-use stall still holds stale operands
+    # (the flops keep the old answer; lc_br_fresh/lc_dt_fresh see it at once)
+    "lc_flag_early": ("rv32i_datapath.sv",
+        "else if (lc_hold && !load_use && !fp_hold && !mem_stall) lc_q <= 1'b1;",
+        "else if (lc_hold && !fp_hold && !mem_stall) lc_q <= 1'b1;", "pc_i0d0"),
     "lc_no_hold": ("rv32i_datapath.sv",
         "                     v_csr_wait || lc_hold;", "                     v_csr_wait;", "trap_i0d0"),
     # forwarding selects from flops (guide 64): ID/EX's next rs1 taken from ID even while EX holds
