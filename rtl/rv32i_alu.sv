@@ -14,6 +14,13 @@ module rv32i_alu import rv32i_pkg::*; (
     assign slt        = $signed(a) < $signed(b);
     assign sltu       = a < b;
 
+`ifdef RV32I_ALU_ALTOPS
+    // formal only (formal/ooo.sby): a cheap stand-in for every operation, so the out-of-order
+    // core's checks are about where operands and results go, not arithmetic. It tells a from b
+    // (b is rotated) and one op from another. The real ALU is proved in formal/isa.sby, which
+    // checks this same module in the in-order core
+    assign result = a ^ {b[7:0], b[31:8]} ^ {28'd0, alu_op};
+`else
     assign result = alu_op == ALU_ADD  ? a + b :
                 alu_op == ALU_SUB  ? a - b :
                 alu_op == ALU_SLL  ? a << b[4:0] :
@@ -24,5 +31,6 @@ module rv32i_alu import rv32i_pkg::*; (
                 alu_op == ALU_SRA  ? sra_result :
                 alu_op == ALU_OR   ? a | b :
                 alu_op == ALU_AND  ? a & b : '0;
+`endif
 
 endmodule

@@ -1,0 +1,65 @@
+# Formal check of the out-of-order core (rv32i_ooo, OOO=1) on a small configuration:
+# ROB 4, IQ 2, LSQ 2, 2 checkpoints, RAS 2, fetch queue 4, no BTB, no NN unit. The harness is
+# rv32i_ooo_formal.sv; formal/README.md says what each task proves and what it doesn't.
+#   prove  k-induction: the internal invariants (CHK_INV) hold in every reachable state, any
+#          depth, with bus wait states, any instruction words, traps and interrupts (CHK_IND
+#          adds the invariants that make them inductive)
+#   inv    the same internal invariants as a BMC to depth 16, with wait states (finds the
+#          IO-path bugs the core's review found, see mutate.py ooo_*)
+#   insn / pc / st / trap   the commit-point ISA checks, bounded (depth 10)
+# sby -f ooo.sby <task>   (prove ~22 min, inv ~25 min, the rest 1-4 minutes each)
+
+[tasks]
+prove
+inv
+insn
+pc
+st
+trap
+
+[options]
+prove: mode prove
+prove: depth 3
+inv: mode bmc
+inv: depth 16
+insn: mode bmc
+insn: depth 10
+pc: mode bmc
+pc: depth 10
+st: mode bmc
+st: depth 10
+trap: mode bmc
+trap: depth 10
+
+[engines]
+prove: smtbmc yices
+inv: abc bmc3
+insn: abc bmc3
+pc: abc bmc3
+st: abc bmc3
+trap: abc bmc3
+
+[script]
+prove: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=0 -G CHK_PC=0 -G CHK_IMEM=0 -G CHK_ST=0 -G CHK_IO=0 -G CHK_TRAP=0 -G CHK_INV=1 -G CHK_IND=1 -G STALLS=1 -G TRAPS=1
+inv: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=0 -G CHK_PC=0 -G CHK_IMEM=0 -G CHK_ST=0 -G CHK_IO=0 -G CHK_TRAP=0 -G CHK_INV=1 -G CHK_IND=0 -G STALLS=1
+insn: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=1 -G CHK_PC=0 -G CHK_IMEM=0 -G CHK_ST=0 -G CHK_IO=0 -G CHK_TRAP=0 -G CHK_INV=0 -G CHK_IND=0
+pc: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=0 -G CHK_PC=1 -G CHK_IMEM=1 -G CHK_ST=0 -G CHK_IO=0 -G CHK_TRAP=0 -G CHK_INV=0 -G CHK_IND=0
+st: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=0 -G CHK_PC=0 -G CHK_IMEM=0 -G CHK_ST=1 -G CHK_IO=1 -G CHK_TRAP=0 -G CHK_INV=0 -G CHK_IND=0 -G STALLS=1
+trap: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_ALU_ALTOPS -F files_ooo.f rv32i_ooo_formal.sv --top rv32i_ooo_formal -G ROB_N=4 -G IQ_N=2 -G LQ_N=2 -G NCK=2 -G RAS_N=2 -G QDEPTH=4 -G BTB_ENTRIES=0 -G NN_EXT=0 -G CHK_INSN=0 -G CHK_PC=0 -G CHK_IMEM=0 -G CHK_ST=0 -G CHK_IO=0 -G CHK_TRAP=1 -G CHK_INV=0 -G CHK_IND=0 -G TRAPS=1
+prep -top rv32i_ooo_formal
+
+[files]
+rv32i_ooo_formal.sv
+files_ooo.f
+../rtl/rv32i_pkg.sv
+../rtl/rv32i_csr.sv
+../rtl/rv32i_control_unit.sv
+../rtl/rv32i_imm_gen.sv
+../rtl/rv32i_target_adder.sv
+../rtl/rv32i_alu.sv
+../rtl/rv32i_branch_unit.sv
+../rtl/rv32i_mdu.sv
+../rtl/rv32i_nnu.sv
+../rtl/rv32i_btb.sv
+../rtl/rv32i_ooo.sv
+

@@ -1183,7 +1183,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // fence.i is a jump to pc + 4 here, but not a jal: bp_ok would never accept it
     assign ex_fencei = FENCEI && id_ex_q.Jump && id_ex_q.instr[6:0] == OP_FENCE;
 
-    // the walker's bus slot (rv32i_core): from flops only, so its grant can be a flop too and
+    // the walker's bus slot (rv32i_core, used only with MMU; driven here for every build, once):
+    // from flops only, so its grant can be a flop too and
     // the data bus's address mux needs no logic in front of it. EX sends nothing to MEM when it
     // holds no memory instruction or fence.i, or while its multi-cycle path is still working
     // (X_ADDR, X_LOOK, X_WALK: MemRead/MemWrite are gated by xm_busy, no micro-op). Conservative:
@@ -1674,7 +1675,6 @@ module rv32i_datapath import rv32i_pkg::*; #(
             assign d_flt  = 2'd0;
             assign w_req  = 1'b0;
             assign w_addr = '0;
-            assign w_slot = 1'b0;
         end
     endgenerate
 

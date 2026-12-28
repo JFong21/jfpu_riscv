@@ -691,6 +691,8 @@ module rv32i_ooo import rv32i_pkg::*; #(
     logic [LB+1:0] lhw, ltw;        // head and tail with wrap bits: lh/lt are their low bits
     assign lh = lhw[LB-1:0];
     assign lt = ltw[LB-1:0];
+    logic [1:0]    lq_pop;          // entries leaving at the head this cycle
+    logic [LB+1:0] lq_hn, lq_mk;    // the head after this cycle's pops; checkpoint tail - lq_hn
 
     // ---- rename: operands of the two slots
     tag_t tg [2];
@@ -1416,6 +1418,15 @@ module rv32i_ooo import rv32i_pkg::*; #(
         end
     end
     always_ff @(posedge clk) begin
+        // a checkpoint's queue tail never falls behind the head: once loads younger than the
+        // branch have left past it (they go as soon as they issue), it moves along with the
+        // head. Left behind, it would fall further back with every younger load that leaves
+        // while the branch waits (wrong-path loads come and go as younger branches mispredict),
+        // and past 2*LQ_N its wrap bits no longer tell behind from ahead: a mispredict on the
+        // branch then restored a tail ahead of the head and a count larger than the queue
+        // (found by the k-induction in formal/ooo.sby; tests/asm/ooo_ckwrap.S)
+        for (int c = 0; c < NCK; c++)
+            if ((LB+2)'(ck_lt[c] - lhw) < (LB+2)'(lq_pop)) ck_lt[c] <= lq_hn;
         if ((dsp0 && brn0) || (dsp1 && brn1)) begin
             ck_own[ck_f] <= (dsp0 && brn0) ? tg[0] : tg[1];
             ck_sp[ck_f]  <= ras_spn;
@@ -1432,6 +1443,16 @@ module rv32i_ooo import rv32i_pkg::*; #(
             end
         end
     end
+`ifndef SYNTHESIS
+    // simulation check (formal/ooo.sby's ind_ck_lt, at every size): a live checkpoint's saved
+    // queue tail is never behind the head and never past the tail
+    always_ff @(posedge clk) if (rst_n) begin
+        for (int c = 0; c < NCK; c++)
+            if (ck_v[c] && (LB+2)'(ck_lt[c] - lhw) > (LB+2)'(lc))
+                $error("rv32i_ooo: checkpoint %0d's queue tail is %0d past the head, the queue holds %0d",
+                       c, (LB+2)'(ck_lt[c] - lhw), lc);
+    end
+`endif
 
     // issue queue
     function automatic iq_t mk_iq(input r_t r, input tag_t t, input src_t a, input src_t b,
@@ -1477,8 +1498,6 @@ module rv32i_ooo import rv32i_pkg::*; #(
     // (commit is in order); after a mispredict, the tail the branch's checkpoint kept, or the
     // head if the queue has already moved past it (a younger load issued and left)
     logic [LB:0]   lq_keep;         // after a flush: committed entries at the head
-    logic [1:0]    lq_pop;
-    logic [LB+1:0] lq_hn, lq_mk;    // the head after this cycle's pops; checkpoint tail - lq_hn
     always_comb begin
         // (committed entries are always a run from the head, so counting them is enough)
         lq_keep = '0;

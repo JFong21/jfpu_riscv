@@ -5,6 +5,16 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- out-of-order formal check (formal/README.md, "The out-of-order core"): new `formal/ooo.sby`
+  and `formal/rv32i_ooo_formal.sv` (k-induction of internal invariants + bounded ISA checks on a
+  small configuration), nine `ooo_` mutants in `formal/mutate.py`. `RV32I_ALU_ALTOPS` define
+  (formal only) in `rv32i_alu`. **Fix** in `rv32i_ooo`: a checkpoint's saved load/store queue tail
+  could fall more than 2 x LQ_N behind the head while its branch waited (wrong-path loads coming
+  and going), and a mispredict on that branch then lost a committed store; the saved tail now
+  moves with the head (`tests/asm/ooo_ckwrap.S`). `OOO = 0` unchanged (`formal/equiv.sh`).
+  `rv32i_datapath` no longer drives `w_slot` twice in builds without the MMU (Vivado warning;
+  the value was unused there, equivalence-checked unchanged).
+
 - out of order (docs/out_of_order.md): **new parameters `OOO`** (default 0: the core as before,
   and the dual-issue core as before, both proven by `formal/equiv.sh`) **and `IOMEM_LO` /
   `IOMEM_HI`** (IO whose reads have no side effects, default empty). `OOO = 1` builds
