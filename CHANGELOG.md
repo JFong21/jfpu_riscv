@@ -5,6 +5,35 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- shorter commit paths for the 100 MHz board builds (JFPU-CNN-SOC guide 64). Vivado's failing
+  paths in the language-model, DDR2 detector, keyword-spotter and graphics boards all ran
+  `ex_mem RegWrite` -> forward select -> operands -> branch compare (or a debug load/store
+  trigger compare) -> `trap` -> `retire` -> the `minstret`, `mepc`/`mcause`/`mtval` and NNU
+  accumulator enables, or forward select -> ALU -> `ex_result`. `rv32i_datapath`:
+  - **late checks** (`lc_hold`, part of `ex_busy`): a branch whose target has bit 1 set
+    (`pc[1] ^ imm[1]`, known from flops) and, while the debugger has a load/store trigger set, a
+    load or store, wait one cycle in EX. That cycle registers the branch compare (`lc_br_q`) and
+    the trigger compares (`lc_dt_q`); the next commits from the flops. Operands are refreshed
+    meanwhile the load-use way (`upd1`/`upd2`). Whether an instruction needs it (`lcn_q`) is
+    worked out in ID and loaded with ID/EX like `xm_q`, so the hold is one LUT from flops
+    (`lcn_ref`, the direct form, is checked equal in formal `lcn_flag`, dv and `tb_sys`). Cost: one cycle for such a branch (no compiler
+    emits one: `rv32mi/rv32si-p-ma_fetch` +2 cycles, every other riscv-test unchanged) and one
+    per load/store only while a data trigger is armed.
+  - **forwarding selects from flops**: the register-number compares (EX's rs1/rs2 against
+    MEM's and WB's rd, rd != 0) are made a cycle ahead on what the pipeline registers are about
+    to take (`fm1_q`/`fm2_q`/`fw1_q`/`fw2_q`); only the RegWrite bits are left in the cycle.
+    The bus freeze (`mem_stall`) only reaches their enables. A debugger's register write is
+    left out (it happens only while halted), so they equal the direct compare whenever EX is
+    valid, which is what the checkers check.
+    `fwd_a_ref`/`fwd_b_ref` (the old `rv32i_forwarding_unit`) are checked equal every cycle by
+    formal (`fwd_flags`), the dv testbench and `tb_sys`. Zero cycles.
+  - the debugger's abstract register answer (ack, err, read data) comes from flops, a cycle
+    after the access (`dbg_ack_q`, `dbg_err_q`, `dbg_rdata_q`): `rd2`'s write-first bypass
+    carried a peripheral RAM read into the debug module. Abstract register accesses take one
+    cycle more.
+  New mutants `lc_no_refresh`, `lc_no_hold`, `fwd_rs_from_id`, `fwd_rd_in_stall`; three mutants'
+  text updated (`ld_held_load`, `mis_branch_not_taken`, `bp_replay_loads`).
+
 - shorter debug paths for the 100 MHz board builds (JFPU-CNN-SOC guide 58), cycle counts of
   programs unchanged, `DEBUG = 0` proven unchanged (`formal/equiv.sh`: default, sync memories,
   MMU + caches). `rv32i_datapath`: a load/store trigger's `tdata2 - imm` is subtracted from the

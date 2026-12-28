@@ -74,14 +74,20 @@ like any result. CSRs have their own debug read mux and share the write decode w
 `csrrw` family. Writing a read-only CSR or a missing one fails with `cmderr` 3, as the spec
 says. The "no such CSR" answer comes from a flop, a cycle after the address (its decode in front
 of every CSR's write enable was one of the board builds' longest paths), so an access is granted
-the cycle after the request shows up: two cycles per register access instead of one.
+the cycle after the request shows up: two cycles per register access instead of one. The answer
+(ack, error, read data) then goes back to the debug module from flops a cycle later still
+(JFPU-CNN-SOC guide 64): the register file's read carries WB's data through its write-first
+bypass, and in the board builds a peripheral RAM read ran through it into `data0`. Three cycles.
 
 **Hardware triggers** are compared in ID, a cycle early: an execute trigger compares the
 pc in ID, and a load/store trigger precomputes `tdata2 - imm` there, so EX only compares
 `rs1` (after forwarding) to that. The subtraction starts from the instruction bits, not from
 `imm_gen`: both candidate immediates (I-type for loads, S-type for stores; an amo's is 0) are
-subtracted in parallel and the opcode picks one, which keeps the decode out of the adder's way. Both come out as flops or as a single compare that only
-feeds the halt, not the redirect. A load/store trigger fires before the access (the
+subtracted in parallel and the opcode picks one, which keeps the decode out of the adder's way.
+The `rs1` compare used to reach the halt in the same cycle, and through it every commit enable.
+Since guide 64 a load or store waits one cycle in EX while any load/store trigger is set
+(`lc_hold`): that cycle registers the compare, and the next halts or commits from the flop. So a
+watchpoint costs one cycle per load or store while it is set, and nothing once GDB removes it. A load/store trigger fires before the access (the
 instruction does not run); GDB knows this from `timing = 0` and steps over it.
 
 **System bus access** shares the core's data port: `rv32i_core` puts the debugger's access on

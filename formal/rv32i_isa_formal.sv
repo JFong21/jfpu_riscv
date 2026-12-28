@@ -684,6 +684,11 @@ module rv32i_isa_formal #(
                                    (fbusy == 4'hf ? fbusy : fbusy + 4'd1);
     // the hazard unit's load-use flags (computed a cycle ahead) agree with the direct compare
     always @(*) if (rst_n) ld_flags: assert(dut.load_use == dut.load_use_ref);
+    // and so do the forwarding selects (register-number compares made a cycle ahead), whenever
+    // EX holds a valid instruction (a debugger's register write is left out of them)
+    always @(*) if (rst_n && dut.ex_v) fwd_flags: assert(dut.fwd_a == dut.fwd_a_ref && dut.fwd_b == dut.fwd_b_ref);
+    // and the late-check flag (lcn_q, worked out in ID) equals its direct form in EX
+    always @(*) if (rst_n && dut.ex_v) lcn_flag: assert(dut.lcn_q == dut.lcn_ref);
     // and so does F's fp_pend, whenever EX holds an F instruction or fsw (all it is used for)
     always @(*) if (F_EXT && rst_n && dut.id_ex_q.valid && (dut.idf_q.Fpu || dut.idf_q.FpSt))
         fp_pend_ok: assert(dut.fp_pend == dut.fp_pend_ref);

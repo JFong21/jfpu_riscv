@@ -237,6 +237,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic             dbg_early, dbg_dtrig, dbg_take, ebreak_dbg, resume_take;
     logic             resume_go_q, step_armed_q, step_done_q;
     logic [NTRIG-1:0] dtrig_hit, dbg_hit;
+    logic              lc_need, lc_hold, lc_q, lc_br_q;   // late checks (see there)
+    logic [NTRIG-1:0]  lc_dt_q;
     logic [2:0]       dbg_cause;
 
     // MMU state from rv32i_csr (all flops), and the instruction TLB's lookup in IF
@@ -673,8 +675,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // F: also while an F instruction waits for an flw (fp_hold, see the header)
     logic wb_wr, upd1, upd2, fp_hold;
     assign wb_wr = mem_wb_q.RegWrite && !mem_stall && (mem_wb_q.rd != 5'd0);
-    assign upd1  = (load_use || fp_hold) && wb_wr && (mem_wb_q.rd == id_ex_q.rs1);
-    assign upd2  = (load_use || fp_hold) && wb_wr && (mem_wb_q.rd == id_ex_q.rs2);
+    assign upd1  = (load_use || fp_hold || lc_hold) && wb_wr && (mem_wb_q.rd == id_ex_q.rs1);
+    assign upd2  = (load_use || fp_hold || lc_hold) && wb_wr && (mem_wb_q.rd == id_ex_q.rs2);
 
     // while halted: bubbles, so EX stays quiet. A missed fetch goes in as a bubble too
     logic id_ex_bub;
@@ -698,6 +700,14 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic [31:0] op_a, op_b;
     logic [31:0] alu_op_a, alu_op_b, alu_result, ex_result;
 
+    // forwarding selects from flops. The register-number compares (EX's rs1/rs2 against MEM's
+    // and WB's rd, and rd != 0) are made a cycle ahead, on the values those pipeline registers
+    // are about to take, the same way as the load-use flags. Only the RegWrite bits are left
+    // for this cycle, so ex_mem RegWrite -> select -> op_a/op_b is one LUT shorter. That select
+    // sat at the start of every failing path in the Vivado 100 MHz board builds. fwd_a_ref and
+    // fwd_b_ref are the direct compare (rv32i_forwarding_unit), for checking only: the
+    // testbenches and formal check the two agree every cycle
+    logic [1:0] fwd_a_ref, fwd_b_ref;
     rv32i_forwarding_unit  u_forwarding_unit (
         .ex_rs1        (id_ex_q.rs1      ),
         .ex_rs2        (id_ex_q.rs2      ),
@@ -705,9 +715,46 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .mem_RegWrite  (ex_mem_q.RegWrite),
         .wb_rd         (mem_wb_q.rd      ),
         .wb_RegWrite   (mem_wb_q.RegWrite),
-        .fwd_a         (fwd_a            ),
-        .fwd_b         (fwd_b            )
+        .fwd_a         (fwd_a_ref        ),
+        .fwd_b         (fwd_b_ref        )
     );
+
+    // what ID/EX, EX/MEM and MEM/WB hold next cycle. While the bus freezes the pipe (mem_stall)
+    // none of them moves, so the flags just keep their value (mem_stall only reaches their four
+    // enables: it is late, and its fanout is on every commit path). Otherwise ID/EX loads when EX
+    // isn't held (id_ex_en; a flush clears its control bits but still loads rs1/rs2), EX/MEM's rd
+    // is ID/EX's, and MEM/WB's is EX/MEM's. (Or a debugger's register write, which the flags
+    // leave out: it only happens while halted, when EX runs nothing, and WB has written it long
+    // before the resume refills EX. So the flags equal the direct compare whenever EX is valid,
+    // ex_v, which is all the checkers ask)
+    // Both cases are compared, and whether ID/EX loads (fw_ld: EX isn't held) only picks
+    // between the results, so the late hold reaches four flops and not ten muxes
+    logic [4:0] fw_mrd_n, fw_wrd_n;
+    logic       fm1_q, fm2_q, fw1_q, fw2_q;     // EX's rs1/rs2 is MEM's (m) / WB's (w) rd, not x0
+    logic       fw_ld;                          // ID/EX loads, if the pipe isn't frozen
+    logic [1:0] fmd, fwd_d, fmq, fwq;           // the compares for rs1/rs2 from ID (d) or kept (q)
+    assign fw_ld    = !(ex_busy || load_use);
+    assign fw_mrd_n = ex_mem_d.rd;
+    assign fw_wrd_n = ex_mem_q.rd;
+    assign fmd   = {fw_mrd_n != 5'd0 && fw_mrd_n == id_ex_d.rs2, fw_mrd_n != 5'd0 && fw_mrd_n == id_ex_d.rs1};
+    assign fwd_d = {fw_wrd_n != 5'd0 && fw_wrd_n == id_ex_d.rs2, fw_wrd_n != 5'd0 && fw_wrd_n == id_ex_d.rs1};
+    assign fmq   = {fw_mrd_n != 5'd0 && fw_mrd_n == id_ex_q.rs2, fw_mrd_n != 5'd0 && fw_mrd_n == id_ex_q.rs1};
+    assign fwq   = {fw_wrd_n != 5'd0 && fw_wrd_n == id_ex_q.rs2, fw_wrd_n != 5'd0 && fw_wrd_n == id_ex_q.rs1};
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fm1_q <= 1'b0;
+            fm2_q <= 1'b0;
+            fw1_q <= 1'b0;
+            fw2_q <= 1'b0;
+        end else if (!mem_stall) begin
+            fm1_q <= fw_ld ? fmd[0]  : fmq[0];
+            fm2_q <= fw_ld ? fmd[1]  : fmq[1];
+            fw1_q <= fw_ld ? fwd_d[0] : fwq[0];
+            fw2_q <= fw_ld ? fwd_d[1] : fwq[1];
+        end
+    end
+    assign fwd_a = (ex_mem_q.RegWrite && fm1_q) ? 2'b01 : (mem_wb_q.RegWrite && fw1_q) ? 2'b10 : 2'b00;
+    assign fwd_b = (ex_mem_q.RegWrite && fm2_q) ? 2'b01 : (mem_wb_q.RegWrite && fw2_q) ? 2'b10 : 2'b00;
 
     // what WB forwards. With DMEM_SYNC the hazard unit never lets a load's consumer
     // into EX while that load sits in WB, so WB only ever forwards a non-load. Its value
@@ -1056,7 +1103,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     assign irq_take    = ex_go && irq_pending && !dbg_early && !amo_lock && !v_lock;
     assign early_take  = ex_go && !irq_pending && !dbg_early && !bp_rp && exc_early;
-    assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis && bp_redirect;
+    assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && lc_q && lc_br_q;
     assign exc_take    = early_take || br_mis_take;
     assign trap        = irq_take || exc_take;
     assign mret_take   = ex_go && id_ex_q.Mret && !irq_pending && !dbg_early && !bp_rp;
@@ -1104,6 +1151,58 @@ module rv32i_datapath import rv32i_pkg::*; #(
                                                                          redirect_target;
     assign retire              = ex_go && !trap && !replay_take && !dbg_take && !v_rep;
 
+    // ---- late checks: one more cycle in EX for the two 32-bit compares behind the forwarding mux
+    // that used to reach the commit enables (retire, trap: minstret, mepc/mcause/mtval, the NNU
+    // accumulators, the BTB update, the EX/MEM valid bit). In Vivado (100 MHz board builds) every
+    // failing path ran ex_mem RegWrite -> forward select -> op_a/op_b -> one of them -> trap ->
+    // those enables. The two compares:
+    //   - a branch to a target with bit 1 set: it traps only if taken, so the trap waited for the
+    //     branch compare. Whether the target is misaligned is known from flops (pc[1] ^ imm[1];
+    //     without C the pc is 4-aligned and the target adder's bit 1 is just that)
+    //   - a load or store while a debug load/store trigger is armed (DEBUG): rs1 == tdata2 - imm
+    // Such an instruction holds EX for one cycle first (lc_hold, part of ex_busy, so IF/ID/EX
+    // hold and EX/MEM gets a bubble, as for an M instruction). That cycle registers the compare
+    // (lc_br_q: the branch is taken, lc_dt_q: which triggers hit) once its operands are in (not
+    // load_use, not fp_hold); the next cycle commits from those flops. Meanwhile the operands are
+    // kept fresh the load-use way (upd1/upd2), so the branch compare in the second cycle, which
+    // still steers the redirect, gives the same answer as the flop.
+    // br_mis_take is then just lc_q && lc_br_q: lc_br_q is the redirect, which only a branch
+    // (or jump) gives, and the only branch that gets lc_q is a misaligned one. So neither the
+    // compare nor the target adder reaches the trap.
+    // Cost: one cycle for a branch whose offset has bit 1 set (no compiler emits one: a branch
+    // always goes to a 4-aligned instruction without C), and one per load/store only while the
+    // debugger has a load/store trigger set. Every other instruction is unchanged
+    // lcn_q: worked out in ID and loaded, held and flushed with ID/EX like xm_q, so the hold is
+    // one LUT from flops (it feeds ex_busy, and from there every enable). The triggers only
+    // change while the core is halted, and a resume refetches everything after
+    logic lcn_q, lcn_d, lcn_ref;
+    assign lcn_d = (id_ex_d.Branch && (id_ex_d.pc[1] ^ id_ex_d.imm[1])) ||
+                   (DEBUG && !((MMU || A_EXT) && (id_ex_d.MemRead || id_ex_d.MemWrite) && (xl_d_q || Amo)) &&
+                    ((id_ex_d.MemRead && |trig_ld) || (id_ex_d.MemWrite && |trig_st)));
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) lcn_q <= 1'b0;
+        else begin
+            if (id_ex_en)  lcn_q <= lcn_d;
+            if (id_ex_bub) lcn_q <= 1'b0;
+        end
+    end
+    // the direct form, for the testbenches and formal (equal whenever EX is valid)
+    assign lcn_ref = (id_ex_q.Branch && (id_ex_q.pc[1] ^ id_ex_q.imm[1])) ||
+                     (DEBUG && !xm_q && ((id_ex_q.MemRead  && |trig_ld) ||
+                                         (id_ex_q.MemWrite && |trig_st)));
+    assign lc_need = ex_v && !bp_rp && lcn_q;
+    assign lc_hold = lc_need && !lc_q;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)                                        lc_q <= 1'b0;
+        else if (id_ex_en || id_ex_flush)                  lc_q <= 1'b0;    // EX takes something new
+        else if (lc_hold && !load_use && !fp_hold && !mem_stall) lc_q <= 1'b1;
+    end
+    always_ff @(posedge clk)
+        if (lc_hold && !load_use && !fp_hold && !mem_stall) begin
+            lc_br_q <= bp_redirect;
+            for (int i = 0; i < NTRIG; i++) lc_dt_q[i] <= op_a == id_ex_q.dbg_base[i];
+        end
+
     // ---- debug (DEBUG, docs/debug.md)
     // Debug entry kills the instruction in EX like a trap, but it neither traps nor redirects:
     // dpc = its pc, and EX runs nothing more (ex_v) until resume. Priority (dcsr.cause): a
@@ -1125,7 +1224,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         for (int i = 0; i < NTRIG; i++)
             dtrig_hit[i] = ((id_ex_q.MemRead && trig_ld[i]) || (id_ex_q.MemWrite && trig_st[i])) &&
                            // the multi-cycle path compares the address it latched
-                           (xmem ? va_q == trig_addr[i] : op_a == id_ex_q.dbg_base[i]);
+                           (xmem ? va_q == trig_addr[i] : lc_dt_q[i]);
     assign dbg_dtrig  = DEBUG && (|dtrig_hit) && !ls_mis && !xm_exc && !irq_pending && !bp_rp;
     assign dbg_take   = ex_go && (dbg_early || dbg_dtrig) && !amo_lock && !v_lock;
     // a load/store trigger that matches outranks ebreak, haltreq and step too, even when one
@@ -1187,14 +1286,29 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // such CSR" (dbg_csr_err) from a flop, a cycle after the address (see there). dbg_seen_q:
     // the request was up last cycle and wasn't granted then. One more cycle per abstract
     // register access, which only the debugger notices
-    logic dbg_seen_q;
+    // The answer (ack, err, read data) goes back to rv32i_dm from flops, the cycle after the
+    // access (dbg_go): rd2 is the register file's read, whose write-first bypass carries WB's
+    // data, and in the 100 MHz board builds a peripheral RAM read ran through it into the debug
+    // module's data0 (guide 64). The debug module holds the request until the ack, and a second
+    // dbg_go can't follow the first: dbg_seen_q is low the cycle after a grant
+    logic dbg_seen_q, dbg_ack_q, dbg_err_q;
+    logic [31:0] dbg_rdata_q;
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) dbg_seen_q <= 1'b0;
-        else        dbg_seen_q <= DEBUG && dbg_reg_req && !dbg_go;
+        else        dbg_seen_q <= DEBUG && dbg_reg_req && !dbg_go && !dbg_ack_q;
     assign dbg_go        = DEBUG && dbg_reg_req && dbg_seen_q && dbg_halted_q && !mem_stall;
-    assign dbg_reg_ack   = dbg_go;
-    assign dbg_reg_err   = !(dbg_is_gpr || dbg_is_fpr || (dbg_is_csr && !dbg_csr_err));
-    assign dbg_reg_rdata = dbg_is_gpr ? rd2 : dbg_is_fpr ? dbg_fpr_rdata : dbg_csr_rdata;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) dbg_ack_q <= 1'b0;
+        else        dbg_ack_q <= dbg_go;
+    // loaded every cycle (an enable would hang 33 more loads on dbg_go, which is late): the
+    // cycle dbg_ack_q is up they hold what was read with dbg_go
+    always_ff @(posedge clk) begin
+        dbg_err_q   <= !(dbg_is_gpr || dbg_is_fpr || (dbg_is_csr && !dbg_csr_err));
+        dbg_rdata_q <= dbg_is_gpr ? rd2 : dbg_is_fpr ? dbg_fpr_rdata : dbg_csr_rdata;
+    end
+    assign dbg_reg_ack   = dbg_ack_q;
+    assign dbg_reg_err   = dbg_err_q;
+    assign dbg_reg_rdata = dbg_rdata_q;
 
     // the table update (rv32i_btb registers it): at retire, a branch or jal that hit with the
     // offset it was made with moves its counter; any other taken branch or jal is put in,
@@ -1631,7 +1745,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign fn_busy = COH && ex_v && id_ex_q.instr[6:0] == OP_FENCE && id_ex_q.funct3 == 3'b000 &&
                      !dr_ok;
     assign ex_busy = mdu_busy || nnu_busy || xm_busy || fn_busy || fpu_busy || fsw_busy || v_busy ||
-                     v_csr_wait;
+                     v_csr_wait || lc_hold;
     // (only a store to the cached region goes through the data cache: one to the on-chip memory
     // lets the lock go as it retires)
     assign lk_st   = COH && retire && xmem && xs == X_FIN &&
@@ -1740,7 +1854,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     logic mr_out;   // the load goes down to MEM
     assign emf_d  = idf_q.FpLd && mr_out;   // F: an flw going down to MEM
     assign mr_out = (x_mop && x_rmw) || v_mo_re ||
-                    (id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+                    (id_ex_q.MemRead  && !trap && !load_use && !lc_hold && !bp_rp && !dbg_take && !dbg_mq &&
                      !xm_busy && !(xmem && xs == X_FIN));
     assign ex_mem_d = '{
         ex_result:  ex_result,
@@ -1755,7 +1869,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
                     (id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
                      !(xmem && xs == X_FIN)),
         MemRead:    mr_out,
-        MemWrite:   (id_ex_q.MemWrite && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&
+        MemWrite:   (id_ex_q.MemWrite && !trap && !load_use && !lc_hold && !bp_rp && !dbg_take && !dbg_mq &&
                     (!xm_busy && !(xmem && x_sc && xs == X_CHK) && !fsw_busy)) || v_mo_we,
         Fence:      ex_fencei && retire,
         valid:      retire

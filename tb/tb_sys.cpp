@@ -136,6 +136,14 @@ static void tick(Vrv32i_core* dut) {
                dp->xmem, dp->xmem_ref, dp->xm_busy, dp->xm_busy_ref);
         flop_fail = true;
     }
+    // and so must the forwarding selects (register-number compares made a cycle ahead), while EX
+    // holds a valid instruction
+    if (!flop_fail && dp->ex_v && (dp->fwd_a != dp->fwd_a_ref || dp->fwd_b != dp->fwd_b_ref ||
+                                   dp->lcn_q != dp->lcn_ref)) {
+        printf("  cycle %llu: fwd_a %d/%d fwd_b %d/%d lcn %d/%d (flop/direct)\n", (unsigned long long)cycles,
+               dp->fwd_a, dp->fwd_a_ref, dp->fwd_b, dp->fwd_b_ref, dp->lcn_q, dp->lcn_ref);
+        flop_fail = true;
+    }
     dut->clk = 0;
     dut->eval();
     if (tfp) tfp->dump(sim_time);
