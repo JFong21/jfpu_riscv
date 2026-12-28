@@ -72,11 +72,15 @@ are masked while `dcsr.step` is set.
 is idle), a GPR write goes into the MEM/WB register (MEM is empty), and the WB stage writes it
 like any result. CSRs have their own debug read mux and share the write decode with the
 `csrrw` family. Writing a read-only CSR or a missing one fails with `cmderr` 3, as the spec
-says.
+says. The "no such CSR" answer comes from a flop, a cycle after the address (its decode in front
+of every CSR's write enable was one of the board builds' longest paths), so an access is granted
+the cycle after the request shows up: two cycles per register access instead of one.
 
 **Hardware triggers** are compared in ID, a cycle early: an execute trigger compares the
 pc in ID, and a load/store trigger precomputes `tdata2 - imm` there, so EX only compares
-`rs1` (after forwarding) to that. Both come out as flops or as a single compare that only
+`rs1` (after forwarding) to that. The subtraction starts from the instruction bits, not from
+`imm_gen`: both candidate immediates (I-type for loads, S-type for stores; an amo's is 0) are
+subtracted in parallel and the opcode picks one, which keeps the decode out of the adder's way. Both come out as flops or as a single compare that only
 feeds the halt, not the redirect. A load/store trigger fires before the access (the
 instruction does not run); GDB knows this from `timing = 0` and steps over it.
 
