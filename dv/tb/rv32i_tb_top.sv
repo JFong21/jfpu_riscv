@@ -332,6 +332,18 @@ module rv32i_tb_top #(
         always_ff @(posedge clk)
             if (rst_n && u_core.g_single.dp.load_use != u_core.g_single.dp.load_use_ref)
                 $error("load-use flags say %0d, the direct compare %0d", u_core.g_single.dp.load_use, u_core.g_single.dp.load_use_ref);
+        // the forwarding selects (register-number compares a cycle ahead) against the direct
+        // compare, whenever EX holds a valid instruction
+        always_ff @(posedge clk)
+            if (rst_n && u_core.g_single.dp.ex_v &&
+                (u_core.g_single.dp.fwd_a != u_core.g_single.dp.fwd_a_ref ||
+                 u_core.g_single.dp.fwd_b != u_core.g_single.dp.fwd_b_ref))
+                $error("forwarding selects %0d/%0d, the direct compare %0d/%0d",
+                       u_core.g_single.dp.fwd_a, u_core.g_single.dp.fwd_b,
+                       u_core.g_single.dp.fwd_a_ref, u_core.g_single.dp.fwd_b_ref);
+        always_ff @(posedge clk)
+            if (rst_n && u_core.g_single.dp.ex_v && u_core.g_single.dp.lcn_q != u_core.g_single.dp.lcn_ref)
+                $error("late-check flag %0d, the direct form %0d", u_core.g_single.dp.lcn_q, u_core.g_single.dp.lcn_ref);
         // a load-use stall that holds for two cycles of its own; a bus freeze doesn't count
         logic       lu_q;
         always_ff @(posedge clk or negedge rst_n)

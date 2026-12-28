@@ -45,7 +45,7 @@ MUTANTS = {
     # check (ld_flags) no longer sees it: ex_reads_mem counts only valid loads, because an AMO's
     # read micro-op is a valid = 0 load that EX waits for itself
     "ld_held_load": ("rv32i_datapath.sv",
-        "id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&", "id_ex_q.MemRead  && !trap && !bp_rp && !dbg_take && !dbg_mq &&", "pc_i0d0"),
+        "id_ex_q.MemRead  && !trap && !load_use && !lc_hold && !bp_rp && !dbg_take && !dbg_mq &&", "id_ex_q.MemRead  && !trap && !lc_hold && !bp_rp && !dbg_take && !dbg_mq &&", "pc_i0d0"),
     "ld_held_regwrite": ("rv32i_datapath.sv",
         "id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&",
         "id_ex_q.RegWrite && !trap && !ex_busy && !bp_rp && !dbg_take && !dbg_mq &&", "reg_i0d0"),
@@ -94,8 +94,29 @@ MUTANTS = {
     "mis_word_bit1_only": ("rv32i_datapath.sv",
         "id_ex_q.funct3[1:0] == 2'b10 ? |ea   : 1'b0);", "id_ex_q.funct3[1:0] == 2'b10 ? ea[1] : 1'b0);", "trap_i0d0"),
     "mis_branch_not_taken": ("rv32i_datapath.sv",
-        "assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis && bp_redirect;",
-        "assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && br_mis;", "trap_i0d0"),
+        "assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && lc_q && lc_br_q;",
+        "assign br_mis_take = ex_go && !irq_pending && !dbg_early && !bp_rp && lc_q;", "trap_i0d0"),
+    # guide 64 (late checks): a misaligned branch held a cycle in EX whose operands aren't kept
+    # fresh meanwhile, so the second cycle's compare (the redirect) can use a stale one
+    "lc_no_refresh": ("rv32i_datapath.sv",
+        "assign upd1  = (load_use || fp_hold || lc_hold) && wb_wr", "assign upd1  = (load_use || fp_hold) && wb_wr", "trap_i0d0"),
+    # ... or that traps from the second cycle's flop without having been held (taken never registered)
+    # ... or that marks its compare taken while a load-use stall still holds stale operands
+    # (the flops keep the old answer; lc_br_fresh/lc_dt_fresh see it at once)
+    "lc_flag_early": ("rv32i_datapath.sv",
+        "else if (lc_hold && !load_use && !fp_hold && !mem_stall) lc_q <= 1'b1;",
+        "else if (lc_hold && !fp_hold && !mem_stall) lc_q <= 1'b1;", "pc_i0d0"),
+    "lc_no_hold": ("rv32i_datapath.sv",
+        "                     v_csr_wait || lc_hold;", "                     v_csr_wait;", "trap_i0d0"),
+    # forwarding selects from flops (guide 64): ID/EX's next rs1 taken from ID even while EX holds
+    # (the WB flag: on the first held cycle WB gets EX/MEM's instruction, which really writes. The
+    # MEM flag's version of this mutant isn't caught: a held EX sends EX/MEM a bubble, so the stale
+    # flag meets RegWrite = 0, except an AMO/sc result in X_CHK, which these configs don't build),
+    # and EX/MEM's next rd taken while the bus freezes everything
+    "fwd_rs_from_id": ("rv32i_datapath.sv",
+        "fw1_q <= fw_ld ? fwd_d[0] : fwq[0];", "fw1_q <= fwd_d[0];", "stall_reg_i0d0"),
+    "fwd_rd_in_stall": ("rv32i_datapath.sv",
+        "        end else if (!mem_stall) begin\n            fm1_q <=", "        end else begin\n            fm1_q <=", "stall_reg_i0d0"),
     "mis_jump_unchecked": ("rv32i_datapath.sv",
         "assign jmp_mis = id_ex_q.Jump   && redirect_target[1];",
         "assign jmp_mis = id_ex_q.Jump   && redirect_target[0];", "trap_i0d0"),
@@ -203,8 +224,8 @@ MUTANTS = {
         "id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !bp_rp && !dbg_take && !dbg_mq &&",
         "id_ex_q.RegWrite && !trap && !ex_busy && !load_use && !dbg_take && !dbg_mq &&", "regtrap_i0d0"),
     "bp_replay_loads": ("rv32i_datapath.sv",
-        "id_ex_q.MemRead  && !trap && !load_use && !bp_rp && !dbg_take && !dbg_mq &&",
-        "id_ex_q.MemRead  && !trap && !load_use && !dbg_take && !dbg_mq &&", "trap_i0d0"),
+        "id_ex_q.MemRead  && !trap && !load_use && !lc_hold && !bp_rp && !dbg_take && !dbg_mq &&",
+        "id_ex_q.MemRead  && !trap && !load_use && !lc_hold && !dbg_take && !dbg_mq &&", "trap_i0d0"),
     "bp_replay_csr": ("rv32i_datapath.sv",
         ".csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early && !bp_rp),",
         ".csr_en      (ex_go && id_ex_q.Csr && !irq_pending && !dbg_early),", "trap_i0d0"),

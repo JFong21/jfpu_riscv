@@ -163,8 +163,12 @@ The misaligned checks are cheap: a load/store or `jalr` needs only the low two b
 `rs1 + imm` (a two-bit add after the forwarding mux), `jal` and branches bit 1 of the target
 adder. A misaligned *branch* only traps if taken, which is the latest signal in EX, so it is
 kept out of the early trap redirect: a taken branch redirects anyway, and an early flag only
-switches that redirect's target to the trap vector. The late part reaches the trap's CSR
-writes and the EX/MEM valid bit, not the pc mux select. A CSR write that enables interrupts takes
+switches that redirect's target to the trap vector. The late part used to reach the trap's CSR
+writes, `minstret` and the EX/MEM valid bit, and in Vivado that was the board builds' longest
+path (JFPU-CNN-SOC guide 64). So now a branch whose target has bit 1 set (known from flops:
+`pc[1] ^ imm[1]`) waits one cycle in EX (`lc_hold`), which registers whether it is taken, and
+traps or retires the next cycle from that flop. No compiler emits such a branch, so the cycle is
+only spent by tests like riscv-tests' `ma_fetch`. A CSR write that enables interrupts takes
 effect for the very next instruction.
 
 Cost, counted from the RTL: the CSR file is about 260 flops (128 of them are

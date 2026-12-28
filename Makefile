@@ -75,7 +75,8 @@ FW_HEX     := $(patsubst $(FW_DIR)/asm/%.S,$(FW_BUILD)/%.hex,$(FW_ASM_SRC)) \
 # TEST=<name> narrows the run to one program; unset means all of them
 FW_RUN     := $(if $(TEST),$(FW_BUILD)/$(TEST).hex,$(FW_HEX))
 # what an M_EXT=0 core can run: everything but the programs that need mul/div
-FW_HEX_NOM := $(filter-out $(FW_BUILD)/muldiv.hex %_m.hex,$(FW_HEX))
+# (ooo_ckwrap uses div for its slow instructions)
+FW_HEX_NOM := $(filter-out $(FW_BUILD)/muldiv.hex $(FW_BUILD)/ooo_ckwrap.hex %_m.hex,$(FW_HEX))
 
 MODULE   ?= rv32i_alu
 PARAMS   ?=
