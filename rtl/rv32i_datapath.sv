@@ -497,12 +497,24 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // debug triggers (DEBUG): an execute trigger fires on its pc, before the instruction runs.
     // A load/store trigger fires before the access, on its address rs1 + imm: tdata2 - imm is
     // worked out here, so EX only has to compare it with rs1 (see "debug" in EX)
+    // Only loads and stores read dbg_base (EX gates the compare by MemRead/MemWrite), and their
+    // immediate is the I-type one (loads, flw), the S-type one (stores, fsw) or zero (lr/sc/amo,
+    // IMM_Z). So each candidate is subtracted straight from the instruction's bits and the opcode
+    // picks one afterwards: the adders start at the instruction memory's output instead of after
+    // the control unit and imm_gen, which was the longest path in the DEBUG builds (about 11.4 ns
+    // estimated). opcode[5] splits loads (0) from stores and amos (1); opcode[3] is set only for
+    // the amo. id_raw skips the valid gate: a bubble has neither MemRead nor MemWrite
     logic [NTRIG-1:0]       id_xhit;
     logic [NTRIG-1:0][31:0] id_base;
+    logic [31:0]            imm_ld, imm_st;
+    assign imm_ld = {{20{id_raw[31]}}, id_raw[31:20]};
+    assign imm_st = {{20{id_raw[31]}}, id_raw[31:25], id_raw[11:7]};
     always_comb begin
         for (int i = 0; i < NTRIG; i++) begin
             id_xhit[i] = DEBUG && trig_x[i] && if_id_q.pc == trig_addr[i];
-            id_base[i] = DEBUG ? trig_addr[i] - imm : 32'd0;
+            id_base[i] = !DEBUG     ? 32'd0 :
+                         !id_raw[5] ? trig_addr[i] - imm_ld :
+                         id_raw[3]  ? trig_addr[i] : trig_addr[i] - imm_st;
         end
     end
 
@@ -1171,7 +1183,15 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign dbg_is_gpr    = dbg_reg_addr[15:5] == 11'h080;        // 0x1000-0x101f
     assign dbg_is_fpr    = F_EXT && dbg_reg_addr[15:5] == 11'h081; // 0x1020-0x103f
     assign dbg_is_csr    = dbg_reg_addr[15:12] == 4'h0;
-    assign dbg_go        = DEBUG && dbg_reg_req && dbg_halted_q && !mem_stall;
+    // granted no earlier than the cycle after the request first shows: rv32i_csr answers "no
+    // such CSR" (dbg_csr_err) from a flop, a cycle after the address (see there). dbg_seen_q:
+    // the request was up last cycle and wasn't granted then. One more cycle per abstract
+    // register access, which only the debugger notices
+    logic dbg_seen_q;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) dbg_seen_q <= 1'b0;
+        else        dbg_seen_q <= DEBUG && dbg_reg_req && !dbg_go;
+    assign dbg_go        = DEBUG && dbg_reg_req && dbg_seen_q && dbg_halted_q && !mem_stall;
     assign dbg_reg_ack   = dbg_go;
     assign dbg_reg_err   = !(dbg_is_gpr || dbg_is_fpr || (dbg_is_csr && !dbg_csr_err));
     assign dbg_reg_rdata = dbg_is_gpr ? rd2 : dbg_is_fpr ? dbg_fpr_rdata : dbg_csr_rdata;

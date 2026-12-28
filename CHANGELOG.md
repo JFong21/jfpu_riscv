@@ -5,6 +5,15 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- shorter debug paths for the 100 MHz board builds (JFPU-CNN-SOC guide 58), cycle counts of
+  programs unchanged, `DEBUG = 0` proven unchanged (`formal/equiv.sh`: default, sync memories,
+  MMU + caches). `rv32i_datapath`: a load/store trigger's `tdata2 - imm` is subtracted from the
+  instruction's I- and S-type immediate bits in parallel and picked by opcode, instead of after
+  the control unit and `imm_gen` (the longest path in the DEBUG builds, ~11.4 ns estimated);
+  an abstract register access is granted the cycle after its request shows (`dbg_seen_q`).
+  `rv32i_csr`: `dbg_csr_err` is now a flop (one cycle after the address), off the CSR write
+  enables. Abstract register accesses take one cycle more.
+
 - out-of-order formal check (formal/README.md, "The out-of-order core"): new `formal/ooo.sby`
   and `formal/rv32i_ooo_formal.sv` (k-induction of internal invariants + bounded ISA checks on a
   small configuration), nine `ooo_` mutants in `formal/mutate.py`. `RV32I_ALU_ALTOPS` define

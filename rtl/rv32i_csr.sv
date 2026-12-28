@@ -733,9 +733,17 @@ module rv32i_csr import rv32i_pkg::*; #(
             logic [1:0]             prv_r;     // dcsr.prv: always M without MMU
             assign dbg_prv = prv_r;
 
-            // what a debugger can read: everything an instruction can, and the debug CSRs
+            // what a debugger can read: everything an instruction can, and the debug CSRs.
+            // dbg_csr_err leaves as a flop (err_c a cycle late): the "no such CSR" decode of the
+            // address is a deep tree, and with it in front of dw it reached every CSR's write
+            // enable (about 11 ns estimated). The debugger's address and write flag hold still
+            // from its request to its ack, and rv32i_datapath grants the access (dbg_csr_go) no
+            // earlier than the cycle after the request first shows, so the flop holds this
+            // request's answer by then
+            logic err_c;
+            always_ff @(posedge clk) dbg_csr_err <= err_c;
             always_comb begin
-                dbg_csr_err = 1'b0;
+                err_c = 1'b0;
                 case (dbg_csr_addr)
                     CSR_MSTATUS:   dbg_csr_rdata = mstatus_r;
                     CSR_MISA:      dbg_csr_rdata = MISA;
@@ -753,9 +761,9 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_TIME:      dbg_csr_rdata = mtime[31:0];
                     CSR_TIMEH:     dbg_csr_rdata = mtime[63:32];
                     CSR_MHARTID:   dbg_csr_rdata = 32'(HART_ID);
-                    CSR_FFLAGS:    begin dbg_csr_rdata = {27'd0, fflags_r};       dbg_csr_err = !F_EXT; end
-                    CSR_FRM:       begin dbg_csr_rdata = {29'd0, frm_r};          dbg_csr_err = !F_EXT; end
-                    CSR_FCSR:      begin dbg_csr_rdata = {24'd0, frm_r, fflags_r}; dbg_csr_err = !F_EXT; end
+                    CSR_FFLAGS:    begin dbg_csr_rdata = {27'd0, fflags_r};       err_c = !F_EXT; end
+                    CSR_FRM:       begin dbg_csr_rdata = {29'd0, frm_r};          err_c = !F_EXT; end
+                    CSR_FCSR:      begin dbg_csr_rdata = {24'd0, frm_r, fflags_r}; err_c = !F_EXT; end
                     CSR_DCSR:      dbg_csr_rdata = {4'd4, 12'd0, ebreakm_r, 6'd0, cause_r, 3'd0,
                                                     step_r, prv_r};
                     CSR_DPC:       dbg_csr_rdata = {dpc_r, 2'b00};
@@ -769,12 +777,12 @@ module rv32i_csr import rv32i_pkg::*; #(
                     end else begin
                         dbg_csr_rdata = MMU ? mmu_rdata(dbg_csr_addr) : 32'd0;
                         // the read-zero ones are fine
-                        dbg_csr_err   = !csr_exists(dbg_csr_addr) &&
+                        err_c         = !csr_exists(dbg_csr_addr) &&
                                         !(MMU && csr_exists_mmu(dbg_csr_addr));
                     end
                 endcase
                 // read-only (address bits 11:10 = 11): only reads
-                if (dbg_csr_addr[11:10] == 2'b11 && dbg_csr_wr) dbg_csr_err = 1'b1;
+                if (dbg_csr_addr[11:10] == 2'b11 && dbg_csr_wr) err_c = 1'b1;
             end
 
             always_ff @(posedge clk or negedge rst_n) begin
