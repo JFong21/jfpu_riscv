@@ -784,7 +784,6 @@ module rv32i_ooo_formal #(
             // its branch waits in the issue queue or is in ALU0, or resolved last cycle
             ind_ck_where: assert(ck_in_iq[c] || (dut.ir[0].v && dut.ir[0].br && dut.ir[0].tag == dut.ck_own[c] && dut.ir[0].ck == CB'(c)) ||
                                  (dut.bu_free && dut.bu_ck == CB'(c)) || (dut.mp_q && dut.mp_ck == CB'(c)));
-            // (behind the head by at most the number of younger instructions in flight)
             // never behind the head (rv32i_ooo moves it along as younger loads leave), never
             // past the tail
             ind_ck_lt:   assert(d >= 0 && d <= $signed((LB+2)'(dut.lc)));

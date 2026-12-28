@@ -1443,6 +1443,16 @@ module rv32i_ooo import rv32i_pkg::*; #(
             end
         end
     end
+`ifndef SYNTHESIS
+    // simulation check (formal/ooo.sby's ind_ck_lt, at every size): a live checkpoint's saved
+    // queue tail is never behind the head and never past the tail
+    always_ff @(posedge clk) if (rst_n) begin
+        for (int c = 0; c < NCK; c++)
+            if (ck_v[c] && (LB+2)'(ck_lt[c] - lhw) > (LB+2)'(lc))
+                $error("rv32i_ooo: checkpoint %0d's queue tail is %0d past the head, the queue holds %0d",
+                       c, (LB+2)'(ck_lt[c] - lhw), lc);
+    end
+`endif
 
     // issue queue
     function automatic iq_t mk_iq(input r_t r, input tag_t t, input src_t a, input src_t b,
