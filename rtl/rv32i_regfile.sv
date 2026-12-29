@@ -23,15 +23,20 @@ module rv32i_regfile #(
 
     logic [WIDTH-1:0] reg_list [1:DEPTH-1] /* verilator public */;
 
-    always_ff @(posedge clk) begin
-        if (RESET && !rst_n) begin
-            for(int i=1; i<DEPTH; i++) begin
-                reg_list[i] <= '0;
-            end
-        end else begin
-            if (we && rd != 5'h00) begin
+    // the reset choice is a generate branch, not "if (RESET && !rst_n)" in one block: Vivado
+    // 2023.2 keeps that reset loop even with RESET = 0 and builds 992 flip-flops; with no reset
+    // in the block at all it builds 12 RAM32M. Either way reg_list keeps its name (debug, tbs)
+    if (RESET) begin : g_rst
+        always_ff @(posedge clk) begin
+            if (!rst_n) begin
+                for (int i = 1; i < DEPTH; i++) reg_list[i] <= '0;
+            end else if (we && rd != 5'h00) begin
                 reg_list[rd] <= wd;
             end
+        end
+    end else begin : g_ram
+        always_ff @(posedge clk) begin
+            if (we && rd != 5'h00) reg_list[rd] <= wd;
         end
     end
 
