@@ -95,7 +95,11 @@ module rv32i_core import rv32i_pkg::*; #(
     // loads there may go before they are the oldest instruction, even on a path thrown away, so
     // a read there must have no side effect at any time. Empty by default
     parameter logic [31:0] IOMEM_LO     = 32'h0,
-    parameter logic [31:0] IOMEM_HI     = 32'h0
+    parameter logic [31:0] IOMEM_HI     = 32'h0,
+    // 0: the integer registers aren't cleared at reset (their reset values are undefined, as
+    // the RISC-V spec allows; crt0 sets sp and gp). Without the reset they fit in distributed
+    // RAM: about 1,100 fewer LUTs and 990 fewer flip-flops (single issue only)
+    parameter bit          RF_RESET     = 1'b1
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -578,7 +582,7 @@ module rv32i_core import rv32i_pkg::*; #(
                          .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
                          .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
                          .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
-                         .F_EXT(F_EXT), .V_EXT(V_EXT), .VLANES(VLANES)) dp (
+                         .F_EXT(F_EXT), .V_EXT(V_EXT), .VLANES(VLANES), .RF_RESET(RF_RESET)) dp (
             .clk        (clk),
             .rst_n      (rst_n),
             .imem_addr  (imem_addr),

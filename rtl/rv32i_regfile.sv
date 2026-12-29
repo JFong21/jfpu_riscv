@@ -3,7 +3,12 @@
 
 module rv32i_regfile #(
     parameter WIDTH   = 32,
-    parameter DEPTH  = 32
+    parameter DEPTH  = 32,
+    // 1: every register clears at reset, which makes them flip-flops (31 x 32) with 31-to-1 read
+    // muxes. 0: no reset, so synthesis builds distributed RAM (LUTRAM) instead, about 1,100
+    // fewer LUTs and 990 fewer flip-flops on a 7-series part; the values after reset are then
+    // whatever was there (undefined, as the RISC-V spec allows)
+    parameter bit RESET  = 1'b1
 )(
     input  logic         clk,
     input  logic         rst_n,     // neg edge sync reset
@@ -19,7 +24,7 @@ module rv32i_regfile #(
     logic [WIDTH-1:0] reg_list [1:DEPTH-1] /* verilator public */;
 
     always_ff @(posedge clk) begin
-        if(!rst_n) begin
+        if (RESET && !rst_n) begin
             for(int i=1; i<DEPTH; i++) begin
                 reg_list[i] <= '0;
             end
