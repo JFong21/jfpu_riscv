@@ -103,6 +103,7 @@ interrupt, tie to 0 if unused), a Wishbone B4 pipelined master, and the JTAG deb
 | `ISSUE` | 1 | 2 = dual-issue (`rv32i_dual`: two instructions a cycle, in order). Needs `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = V_EXT = 0`, `HARTS = 1`, `docs/dual_issue.md` |
 | `OOO` | 0 | 1 = out of order (`rv32i_ooo`). Needs `ISSUE = 1`, `IMEM_SYNC = 1`, `DEBUG = 0`, no caches, `MMU = A_EXT = F_EXT = V_EXT = 0`, `HARTS = 1`, `docs/out_of_order.md` |
 | `IOMEM_LO` / `IOMEM_HI` | 0 / 0 | `OOO = 1`: IO addresses whose reads have no side effects (bits 31:24 in `[LO, HI)`); loads there may go early |
+| `RF_RESET` | 1 | clear the integer registers at reset. 0: no reset, so they fit in LUT RAM (~1,100 fewer LUTs, 990 fewer flip-flops; their values after reset are undefined, as the spec allows). Single issue only |
 | `DEBUG` / `JTAG_IDCODE` | 0 / `0x1DEB_0001` | JTAG debug module (`rv32i_dm`, `rv32i_dtm`), `docs/debug.md` |
 | `ICACHE_SETS` / `DCACHE_SETS` | 0 / 0 | cache lines (16 bytes each, a power of two), 0 = no cache; both or neither; need `IMEM_SYNC = DMEM_SYNC = 1`, `docs/caches.md` |
 | `MMU` | 0 | S and U modes, delegation, Sv32 paging (needs both caches, `ICACHE_SETS` <= 256), `docs/mmu.md` |
