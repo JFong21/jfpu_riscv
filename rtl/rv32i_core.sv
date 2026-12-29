@@ -177,6 +177,10 @@ module rv32i_core import rv32i_pkg::*; #(
         // itself, so ISSUE stays 1
         if (OOO && (ISSUE != 1 || !IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH))
             $fatal(1, "rv32i_core: OOO = 1 needs ISSUE = 1 and IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
+        // RF_RESET reaches rv32i_regfile only: rv32i_dual and rv32i_ooo keep their resets, so
+        // asking them for RF_RESET = 0 would quietly save nothing
+        if (!RF_RESET && (ISSUE != 1 || OOO))
+            $fatal(1, "rv32i_core: RF_RESET = 0 is for the single-issue core only (ISSUE = 1, OOO = 0)");
     end
     // the same ISSUE checks again at elaboration: a $fatal in an initial block only stops a
     // simulation when it starts, while synthesis may skip it, so these stop the build itself
@@ -190,6 +194,9 @@ module rv32i_core import rv32i_pkg::*; #(
     end
     if (OOO && (ISSUE != 1 || !IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH)) begin : g_ooo_bad
         $fatal(1, "rv32i_core: OOO = 1 needs ISSUE = 1 and IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
+    end
+    if (!RF_RESET && (ISSUE != 1 || OOO)) begin : g_rf_reset_bad
+        $fatal(1, "rv32i_core: RF_RESET = 0 is for the single-issue core only (ISSUE = 1, OOO = 0)");
     end
 
     logic  [31:0]   imem_addr;
