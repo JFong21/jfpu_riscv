@@ -733,6 +733,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
     // between the results, so the late hold reaches four flops and not ten muxes
     logic [4:0] fw_mrd_n, fw_wrd_n;
     logic       fm1_q, fm2_q, fw1_q, fw2_q;     // EX's rs1/rs2 is MEM's (m) / WB's (w) rd, not x0
+    logic       am1_q, am2_q, aw1_q, aw2_q;     // the same for the ALU's inputs (below)
     logic       fw_ld;                          // ID/EX loads, if the pipe isn't frozen
     logic [1:0] fmd, fwd_d, fmq, fwq;           // the compares for rs1/rs2 from ID (d) or kept (q)
     assign fw_ld    = !(ex_busy || load_use);
@@ -748,11 +749,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
             fm2_q <= 1'b0;
             fw1_q <= 1'b0;
             fw2_q <= 1'b0;
+            am1_q <= 1'b0;
+            am2_q <= 1'b0;
+            aw1_q <= 1'b0;
+            aw2_q <= 1'b0;
         end else if (!mem_stall) begin
             fm1_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[0]  : fmq[0]);
             fm2_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[1]  : fmq[1]);
             fw1_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[0] : fwq[0]);
             fw2_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[1] : fwq[1]);
+            am1_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[0]  && !id_ex_d.ALUSrcA : fmq[0] && !id_ex_q.ALUSrcA);
+            am2_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[1]  && !id_ex_d.ALUSrcB : fmq[1] && !id_ex_q.ALUSrcB);
+            aw1_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[0] && !id_ex_d.ALUSrcA : fwq[0] && !id_ex_q.ALUSrcA);
+            aw2_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[1] && !id_ex_d.ALUSrcB : fwq[1] && !id_ex_q.ALUSrcB);
         end
     end
     // the RegWrite bits are in the flags too (guide 68): EX/MEM's next one (ex_mem_d.RegWrite,
@@ -783,8 +792,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
         endcase
     end
 
-    assign alu_op_a = id_ex_q.ALUSrcA ? id_ex_q.pc  : op_a;
-    assign alu_op_b = id_ex_q.ALUSrcB ? id_ex_q.imm : op_b;
+    // the ALU's inputs have their own copy of the selects (am*/aw*, guide 68), with the ALUSrc
+    // muxes folded in: a forward is only selected when the ALU takes the register (ALUSrc low),
+    // and the third source is pc/imm or the register, picked from flops. So alu_op_a/b is one LUT
+    // from its sources, not the forwarding LUT and then the ALUSrc LUT, and the op_a selects
+    // lose half their fanout (Vivado, drone build: fm1_q fanout 66 -> op_a -> alu_op_a -> adder
+    // -> ex_result missed by 0.38 ns). alu_a_ref/alu_b_ref, the old form, for formal
+    logic [31:0] alu_a_ref, alu_b_ref, alu_a_reg, alu_b_reg;
+    assign alu_a_reg = id_ex_q.ALUSrcA ? id_ex_q.pc  : id_ex_q.rs1_val;
+    assign alu_b_reg = id_ex_q.ALUSrcB ? id_ex_q.imm : id_ex_q.rs2_val;
+    assign alu_op_a  = am1_q ? ex_mem_q.ex_result : aw1_q ? wb_fwd : alu_a_reg;
+    assign alu_op_b  = am2_q ? ex_mem_q.ex_result : aw2_q ? wb_fwd : alu_b_reg;
+    assign alu_a_ref = id_ex_q.ALUSrcA ? id_ex_q.pc  : op_a;
+    assign alu_b_ref = id_ex_q.ALUSrcB ? id_ex_q.imm : op_b;
 
     rv32i_alu  u_alu (
         .a          (alu_op_a  ),

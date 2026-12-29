@@ -24,7 +24,13 @@ means a minor bump while this is still 0.x.
     (`ex_mem_d.RegWrite`), `fw1_q`/`fw2_q` MEM/WB's next (EX/MEM's), so `fwd_a`/`fwd_b` are
     flops and `op_a`/`op_b` are one LUT from their sources. Still checked against
     `fwd_a_ref`/`fwd_b_ref` (formal `fwd_flags`, dv, `tb_sys`).
-  New mutants `mis_jalr_carry`, `instret_pend_lost`, `instret_own_counted`, `fwd_mem_we_stale`;
+  - **the ALU's inputs have their own selects** (`am1_q`/`am2_q`/`aw1_q`/`aw2_q`) with the
+    ALUSrc muxes folded in: a forward is only selected when the ALU takes the register, and the
+    third source (`pc`/`imm` or the register) is picked from flops. `alu_op_a`/`alu_op_b` are one
+    LUT from their sources and the `op_a`/`op_b` selects lose half their fanout (the drone build
+    missed by 0.38 ns on `fm1_q` (fanout 66) -> `op_a` -> `alu_op_a` -> adder -> `ex_result`).
+    Formal `alu_ops` (and the dv testbench, `tb_sys`) check them against the old form.
+  New mutants `mis_jalr_carry`, `instret_pend_lost`, `instret_own_counted`, `fwd_mem_we_stale`, `alu_fwd_srca`;
   `mis_jump_unchecked` and `fwd_rs_from_id` follow the new text.
 
 - shorter commit paths for the 100 MHz board builds (JFPU-CNN-SOC guide 64). Vivado's failing

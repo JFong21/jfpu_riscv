@@ -118,6 +118,9 @@ MUTANTS = {
     # guide 68: the RegWrite bits folded into the flags. EX/MEM's current one instead of its next
     "fwd_mem_we_stale": ("rv32i_datapath.sv",
         "fm1_q <= ex_mem_d.RegWrite && (", "fm1_q <= ex_mem_q.RegWrite && (", "alu_i0d0"),
+    # ... and the ALU's own copy: a forward selected although the ALU takes pc (auipc, jal)
+    "alu_fwd_srca": ("rv32i_datapath.sv",
+        "fmd[0]  && !id_ex_d.ALUSrcA :", "fmd[0] :", "alu_i0d0"),
     "fwd_rd_in_stall": ("rv32i_datapath.sv",
         "        end else if (!mem_stall) begin\n            fm1_q <=", "        end else begin\n            fm1_q <=", "stall_reg_i0d0"),
     # guide 68: the misaligned-jump check from the low bits (jal from ID, jalr from op_a[1:0])

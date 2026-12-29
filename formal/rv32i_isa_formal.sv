@@ -699,6 +699,7 @@ module rv32i_isa_formal #(
     // EX holds a valid instruction (a debugger's register write is left out of them)
     always @(*) if (rst_n && dut.ex_v) fwd_flags: assert(dut.fwd_a == dut.fwd_a_ref && dut.fwd_b == dut.fwd_b_ref);
     // guide 68: the misaligned-jump check from the low bits equals the target adder's bit 1
+    always @(*) if (rst_n && dut.ex_v) alu_ops: assert(dut.alu_op_a == dut.alu_a_ref && dut.alu_op_b == dut.alu_b_ref);
     always @(*) if (rst_n && dut.ex_v) jmp_flag: assert(dut.jmp_mis == dut.jmp_ref);
     // and minstret, which now counts a cycle after retire, always reads what the old counter
     // (counting in the cycle of retire, a write instead of the writer's own count) would hold
