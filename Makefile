@@ -21,7 +21,10 @@
 #                              # over each other
 #   make test                 # every module testbench, then rv32i_datapath,
 #                              # rv32i_core and the firmware suite under all
-#                              # four memory configs; non-zero exit on any fail
+#                              # four memory configs; non-zero exit on any fail.
+#                              # Also rv32i_regfile with RESET=0, and the firmware
+#                              # on a core with RF_RESET=0 whose registers are made
+#                              # random before each program (tb_firmware TB_RF_RAND)
 #   make sys-coh-test         # sys-test on the core built as one of two harts (bus lock)
 #   make sys-ftest            # riscv-tests with the F extension (rv32uf p and v too)
 #   make sys-vtest            # sys-test with the vector unit + tests/vec (traps, autovec, vs Spike)
@@ -167,6 +170,7 @@ test:
 	run "rv32i_data_mem sync" data_mem_sync sim MODULE=rv32i_data_mem PARAMS=-GSYNCHRONOUS=1 SIM_ARGS=1 VARIANT=_sync; \
 	run "rv32i_dbus sync"     dbus_sync     sim MODULE=rv32i_dbus     PARAMS=-GDMEM_SYNC=1   SIM_ARGS=1 VARIANT=_sync; \
 	run "rv32i_hazard_unit late" hazard_late sim MODULE=rv32i_hazard_unit PARAMS=-GLATE_LOAD=1 SIM_ARGS=1 VARIANT=_late; \
+	run "rv32i_regfile no reset" regfile_rf0 sim MODULE=rv32i_regfile PARAMS="-GRESET=0 -CFLAGS -DTB_RF_RESET=0" VARIANT=_rf0; \
 	for c in $(MEM_CFGS); do \
 		i=$${c%?}; d=$${c#?}; cfg=i$${i}d$$d; \
 		echo; echo "IMEM_SYNC=$$i DMEM_SYNC=$$d"; \
@@ -189,6 +193,13 @@ test:
 		run firmware firmware_f_$$c fwsim PARAMS=-GF_EXT=1 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_f_i$${i}d$$d \
 			IMEM_SYNC=$$i DMEM_SYNC=$$d; \
 		grep -h '  FAIL' $(SIM_DIR)/firmware_f_$$c.log; \
+	done; \
+	for c in 00 11; do \
+		i=$${c%?}; d=$${c#?}; \
+		echo; echo "RF_RESET=0, registers random before every program's reset (IMEM_SYNC=$$i DMEM_SYNC=$$d)"; \
+		run firmware firmware_rf0_$$c fwsim PARAMS="-GRF_RESET=0 -CFLAGS -DTB_RF_RAND" \
+			FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_rf0_i$${i}d$$d IMEM_SYNC=$$i DMEM_SYNC=$$d; \
+		grep -h '  FAIL' $(SIM_DIR)/firmware_rf0_$$c.log; \
 	done; \
 	echo; echo "BTB_ENTRIES=0, no branch predictor (IMEM_SYNC=1 DMEM_SYNC=1)"; \
 	run firmware firmware_nobtb fwsim PARAMS=-GBTB_ENTRIES=0 FW_OBJ_DIR=$(SIM_DIR)/firmware_obj_nobtb \
