@@ -73,7 +73,7 @@ wants to carry on after it.
 | `mtval` | 0x343 | |
 | `mip` | 0x344 | MSIP, MTIP, MEIP: read-only, they follow their sources |
 | `mcycle`, `mcycleh` | 0xB00, 0xB80 | every clock |
-| `minstret`, `minstreth` | 0xB02, 0xB82 | every instruction that retires (a trapped one doesn't) |
+| `minstret`, `minstreth` | 0xB02, 0xB82 | every instruction that retires (a trapped one doesn't; the counter itself adds a cycle after `retire`, reads include the pending count, JFPU-CNN-SOC guide 68) |
 | `cycle`, `time`, `instret` (+`h`) | 0xC00-0xC02, 0xC80-0xC82 | read-only views; `time` is the timer's mtime |
 | `mvendorid`, `marchid`, `mimpid`, `mhartid`, `mconfigptr` | 0xF11-0xF15 | read 0 |
 
@@ -160,8 +160,9 @@ built from flops only, so it is early in the cycle; the only late signal in the 
 still the branch decision, which it is OR'd with.
 
 The misaligned checks are cheap: a load/store or `jalr` needs only the low two bits of
-`rs1 + imm` (a two-bit add after the forwarding mux), `jal` and branches bit 1 of the target
-adder. A misaligned *branch* only traps if taken, which is the latest signal in EX, so it is
+`rs1 + imm` (a two-bit add after the forwarding mux; for `jalr` written out as
+`rs1[1] ^ imm[1] ^ (rs1[0] & imm[0])`, so synthesis can't take it from the target adder's carry
+chain, guide 68), `jal` and branches bit 1 of the target, `pc[1] ^ imm[1]`, from flops. A misaligned *branch* only traps if taken, which is the latest signal in EX, so it is
 kept out of the early trap redirect: a taken branch redirects anyway, and an early flag only
 switches that redirect's target to the trap vector. The late part used to reach the trap's CSR
 writes, `minstret` and the EX/MEM valid bit, and in Vivado that was the board builds' longest

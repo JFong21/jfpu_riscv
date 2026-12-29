@@ -114,12 +114,24 @@ MUTANTS = {
     # flag meets RegWrite = 0, except an AMO/sc result in X_CHK, which these configs don't build),
     # and EX/MEM's next rd taken while the bus freezes everything
     "fwd_rs_from_id": ("rv32i_datapath.sv",
-        "fw1_q <= fw_ld ? fwd_d[0] : fwq[0];", "fw1_q <= fwd_d[0];", "stall_reg_i0d0"),
+        "fw1_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[0] : fwq[0]);", "fw1_q <= ex_mem_q.RegWrite && fwd_d[0];", "stall_reg_i0d0"),
+    # guide 68: the RegWrite bits folded into the flags. EX/MEM's current one instead of its next
+    "fwd_mem_we_stale": ("rv32i_datapath.sv",
+        "fm1_q <= ex_mem_d.RegWrite && (", "fm1_q <= ex_mem_q.RegWrite && (", "alu_i0d0"),
     "fwd_rd_in_stall": ("rv32i_datapath.sv",
         "        end else if (!mem_stall) begin\n            fm1_q <=", "        end else begin\n            fm1_q <=", "stall_reg_i0d0"),
+    # guide 68: the misaligned-jump check from the low bits (jal from ID, jalr from op_a[1:0])
     "mis_jump_unchecked": ("rv32i_datapath.sv",
-        "assign jmp_mis = id_ex_q.Jump   && redirect_target[1];",
-        "assign jmp_mis = id_ex_q.Jump   && redirect_target[0];", "trap_i0d0"),
+        "assign jmp_mis = jmj_q || (", "assign jmp_mis = (", "trap_i0d0"),
+    "mis_jalr_carry": ("rv32i_datapath.sv",
+        "(op_a[1] ^ id_ex_q.imm[1] ^ (op_a[0] & id_ex_q.imm[0])));", "(op_a[1] ^ id_ex_q.imm[1]));", "trap_i0d0"),
+    # guide 68: minstret counts a cycle late. A write that drops an earlier instruction's pending
+    # count from the half it doesn't write, or a writing instruction counted after its own write
+    "instret_pend_lost": ("rv32i_csr.sv",
+        "if (w_minstret)       minstret <= {minstret_a[63:32], wd};",
+        "if (w_minstret)       minstret <= {minstret[63:32], wd};", "trap_i0d0"),
+    "instret_own_counted": ("rv32i_csr.sv",
+        "ret_q  <= retire  && !w_minstret && !w_minstreth;", "ret_q  <= retire;", "trap_i0d0"),
     "mis_tval_pc": ("rv32i_datapath.sv",
         "xm_exc              ? va_q            : alu_result;",
         "xm_exc              ? va_q            : id_ex_q.pc;", "trap_i0d0"),

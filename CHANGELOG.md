@@ -5,6 +5,28 @@ means a minor bump while this is still 0.x.
 
 ## Unreleased
 
+- more margin on the commit paths for the 100 MHz board builds (JFPU-CNN-SOC guide 68). After
+  guide 64 the DDR2 detector's failing paths (all 20) were `ex_mem RegWrite` -> forward select
+  -> `op_a` -> jalr target adder -> misaligned-target check -> `trap` -> `retire` -> the
+  `minstret` enables. Zero cycles, nothing software can see changes:
+  - **`minstret` counts a cycle late** (`rv32i_csr`): `retire` (and `retire2`) only load
+    `ret_q`/`ret2_q`, and `minstret` adds them the next cycle. Reads (CSR instructions and the
+    debugger) see `minstret_a` = `minstret` + the pending count, a mux selected by the flop
+    between two increments made from the flop, so every read gives exactly what the old
+    counter gave. A write still replaces the writer's own count; the half not written keeps
+    the pending count. Formal `instret_eq` checks `minstret_a` against the old counter every
+    cycle.
+  - **misaligned-jump check from the low bits** (`rv32i_datapath`): jal's bit 1 is
+    `pc[1] ^ imm[1]`, worked out in ID (`jmj_q`); jalr's is `rs1[1] ^ imm[1] ^ (rs1[0] & imm[0])`,
+    one LUT from `op_a[1:0]` (`jmr_q`), instead of the target adder's carry chain. Formal
+    `jmp_flag` checks it against the adder's bit 1.
+  - **RegWrite folded into the forwarding flags**: `fm1_q`/`fm2_q` take EX/MEM's next RegWrite
+    (`ex_mem_d.RegWrite`), `fw1_q`/`fw2_q` MEM/WB's next (EX/MEM's), so `fwd_a`/`fwd_b` are
+    flops and `op_a`/`op_b` are one LUT from their sources. Still checked against
+    `fwd_a_ref`/`fwd_b_ref` (formal `fwd_flags`, dv, `tb_sys`).
+  New mutants `mis_jalr_carry`, `instret_pend_lost`, `instret_own_counted`, `fwd_mem_we_stale`;
+  `mis_jump_unchecked` and `fwd_rs_from_id` follow the new text.
+
 - shorter commit paths for the 100 MHz board builds (JFPU-CNN-SOC guide 64). Vivado's failing
   paths in the language-model, DDR2 detector, keyword-spotter and graphics boards all ran
   `ex_mem RegWrite` -> forward select -> operands -> branch compare (or a debug load/store

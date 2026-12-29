@@ -703,9 +703,10 @@ module rv32i_datapath import rv32i_pkg::*; #(
 
     // forwarding selects from flops. The register-number compares (EX's rs1/rs2 against MEM's
     // and WB's rd, and rd != 0) are made a cycle ahead, on the values those pipeline registers
-    // are about to take, the same way as the load-use flags. Only the RegWrite bits are left
-    // for this cycle, so ex_mem RegWrite -> select -> op_a/op_b is one LUT shorter. That select
-    // sat at the start of every failing path in the Vivado 100 MHz board builds. fwd_a_ref and
+    // are about to take, the same way as the load-use flags, and since guide 68 the RegWrite
+    // bits are folded in as well (below), so nothing is left for this cycle: op_a/op_b's select
+    // is flops. That select sat at the start of every failing path in the Vivado 100 MHz board
+    // builds (guides 64, 65). fwd_a_ref and
     // fwd_b_ref are the direct compare (rv32i_forwarding_unit), for checking only: the
     // testbenches and formal check the two agree every cycle
     logic [1:0] fwd_a_ref, fwd_b_ref;
@@ -748,14 +749,19 @@ module rv32i_datapath import rv32i_pkg::*; #(
             fw1_q <= 1'b0;
             fw2_q <= 1'b0;
         end else if (!mem_stall) begin
-            fm1_q <= fw_ld ? fmd[0]  : fmq[0];
-            fm2_q <= fw_ld ? fmd[1]  : fmq[1];
-            fw1_q <= fw_ld ? fwd_d[0] : fwq[0];
-            fw2_q <= fw_ld ? fwd_d[1] : fwq[1];
+            fm1_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[0]  : fmq[0]);
+            fm2_q <= ex_mem_d.RegWrite && (fw_ld ? fmd[1]  : fmq[1]);
+            fw1_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[0] : fwq[0]);
+            fw2_q <= ex_mem_q.RegWrite && (fw_ld ? fwd_d[1] : fwq[1]);
         end
     end
-    assign fwd_a = (ex_mem_q.RegWrite && fm1_q) ? 2'b01 : (mem_wb_q.RegWrite && fw1_q) ? 2'b10 : 2'b00;
-    assign fwd_b = (ex_mem_q.RegWrite && fm2_q) ? 2'b01 : (mem_wb_q.RegWrite && fw2_q) ? 2'b10 : 2'b00;
+    // the RegWrite bits are in the flags too (guide 68): EX/MEM's next one (ex_mem_d.RegWrite,
+    // late: it waits for the trap decision, but it only adds four flop inputs to the many it
+    // already has) and MEM/WB's next one, which is EX/MEM's (the debugger's write is left out
+    // as above). So the selects are flops and op_a/op_b is one LUT from its three sources. In
+    // Vivado ex_mem RegWrite -> select (fanout 33) -> op_a began every failing path
+    assign fwd_a = fm1_q ? 2'b01 : fw1_q ? 2'b10 : 2'b00;
+    assign fwd_b = fm2_q ? 2'b01 : fw2_q ? 2'b10 : 2'b00;
 
     // what WB forwards. With DMEM_SYNC the hazard unit never lets a load's consumer
     // into EX while that load sits in WB, so WB only ever forwards a non-load. Its value
@@ -1098,7 +1104,30 @@ module rv32i_datapath import rv32i_pkg::*; #(
     assign ls_mis  = !xmem && (id_ex_q.MemRead || id_ex_q.MemWrite) &&
                      (id_ex_q.funct3[1:0] == 2'b01 ? ea[0] :        // lh, lhu, sh
                       id_ex_q.funct3[1:0] == 2'b10 ? |ea   : 1'b0); // lw, sw
-    assign jmp_mis = id_ex_q.Jump   && redirect_target[1];
+    // jmp_mis: not the target adder's bit 1 (Vivado built that out of the adder's carry chain,
+    // on the path from the forwarding select to the trap and every commit enable, guide 68), but
+    // the same bit from the two low bits alone. jal's target is pc + imm, so bit 1 is
+    // pc[1] ^ imm[1], all flops: worked out in ID (jmj_q). jalr's is rs1 + imm, bit 1 is
+    // rs1[1] ^ imm[1] ^ (rs1[0] & imm[0]): one LUT from op_a's two low bits (jmr_q says it is a
+    // jalr). jmp_ref is the old form, for formal (equal whenever EX is valid)
+    logic jmj_q, jmr_q, jmp_ref;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            jmj_q <= 1'b0;
+            jmr_q <= 1'b0;
+        end else begin
+            if (id_ex_en) begin
+                jmj_q <= id_ex_d.Jump && !id_ex_d.JumpSrc && (id_ex_d.pc[1] ^ id_ex_d.imm[1]);
+                jmr_q <= id_ex_d.Jump &&  id_ex_d.JumpSrc;
+            end
+            if (id_ex_bub) begin
+                jmj_q <= 1'b0;
+                jmr_q <= 1'b0;
+            end
+        end
+    end
+    assign jmp_mis = jmj_q || (jmr_q && (op_a[1] ^ id_ex_q.imm[1] ^ (op_a[0] & id_ex_q.imm[0])));
+    assign jmp_ref = id_ex_q.Jump && redirect_target[1];
     assign br_mis  = id_ex_q.Branch && redirect_target[1];
     assign exc_early = id_ex_q.Trap || fp_ill || ls_mis || jmp_mis || xm_exc || v_xill || v_exc;
 

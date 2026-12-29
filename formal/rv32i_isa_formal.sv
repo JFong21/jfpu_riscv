@@ -698,6 +698,17 @@ module rv32i_isa_formal #(
     // and so do the forwarding selects (register-number compares made a cycle ahead), whenever
     // EX holds a valid instruction (a debugger's register write is left out of them)
     always @(*) if (rst_n && dut.ex_v) fwd_flags: assert(dut.fwd_a == dut.fwd_a_ref && dut.fwd_b == dut.fwd_b_ref);
+    // guide 68: the misaligned-jump check from the low bits equals the target adder's bit 1
+    always @(*) if (rst_n && dut.ex_v) jmp_flag: assert(dut.jmp_mis == dut.jmp_ref);
+    // and minstret, which now counts a cycle after retire, always reads what the old counter
+    // (counting in the cycle of retire, a write instead of the writer's own count) would hold
+    logic [63:0] instret_ref;
+    always @(posedge clk)
+        if (!rst_n)                     instret_ref <= 64'd0;
+        else if (dut.u_csr.w_minstret)  instret_ref[31:0]  <= dut.u_csr.wd;
+        else if (dut.u_csr.w_minstreth) instret_ref[63:32] <= dut.u_csr.wd;
+        else if (dut.retire)            instret_ref <= instret_ref + 64'd1;
+    always @(*) if (rst_n) instret_eq: assert(dut.u_csr.minstret_a == instret_ref);
     // and the late-check flag (lcn_q, worked out in ID) equals its direct form in EX
     always @(*) if (rst_n && dut.ex_v) lcn_flag: assert(dut.lcn_q == dut.lcn_ref);
     // and in a late check's second cycle the flops it decides from (lc_br_q, lc_dt_q) hold what
