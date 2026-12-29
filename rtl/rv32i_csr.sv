@@ -180,6 +180,8 @@ module rv32i_csr import rv32i_pkg::*; #(
     logic        mcause_irq;
     logic [3:0]  mcause_code;
     logic [63:0] mcycle, minstret;
+    logic [63:0] minstret_p1, minstret_p2, minstret_a;   // minstret counts a cycle late, see below
+    logic        ret_q, ret2_q;
 
     // MMU state (tied off without it, so the reads and the interrupt logic below come out as
     // they were for an M-only core)
@@ -306,8 +308,8 @@ module rv32i_csr import rv32i_pkg::*; #(
             CSR_MIP:       csr_rdata = mip_r;
             CSR_MCYCLE,   CSR_CYCLE:    csr_rdata = mcycle[31:0];
             CSR_MCYCLEH,  CSR_CYCLEH:   csr_rdata = mcycle[63:32];
-            CSR_MINSTRET, CSR_INSTRET:  csr_rdata = minstret[31:0];
-            CSR_MINSTRETH, CSR_INSTRETH: csr_rdata = minstret[63:32];
+            CSR_MINSTRET, CSR_INSTRET:  csr_rdata = minstret_a[31:0];
+            CSR_MINSTRETH, CSR_INSTRETH: csr_rdata = minstret_a[63:32];
             CSR_TIME:      csr_rdata = mtime[31:0];
             CSR_TIMEH:     csr_rdata = mtime[63:32];
             CSR_MHARTID:   csr_rdata = 32'(HART_ID);
@@ -375,11 +377,20 @@ module rv32i_csr import rv32i_pkg::*; #(
     assign w_mcen      = MMU && wr_a && wa == CSR_MCOUNTEREN;
     assign w_mip       = MMU && wr_a && wa == CSR_MIP;      // M-mode's SSIP, STIP, SEIP
 
-    // both increments ready from the flop, so the late retire signals only pick one (ISSUE = 2:
-    // otherwise the 64-bit carry chain would follow them; with retire2 tied low this is + 1)
-    logic [63:0] minstret_p1, minstret_p2;
+    // minstret counts a cycle late. retire comes from the trap decision, the last thing EX
+    // knows, and it used to drive the 64 clock enables of minstret directly: in the Vivado
+    // 100 MHz builds that was the end of every failing path (guide 68). Now retire only loads
+    // ret_q, and minstret adds what ret_q holds the next cycle. Software never sees the delay:
+    // what it reads (minstret_a) is minstret plus the pending count, a mux whose select is a
+    // flop, with both increments ready from the flop (ISSUE = 2: retire2 and ret2_q; tied low
+    // in the single-issue core, so this is + 1). minstret_a is always exactly what the old
+    // counter (count in the cycle of retire) held, which formal checks (rv32i_isa_formal
+    // instret_ref). A write replaces the writing instruction's own count (as before, the spec's
+    // "the write is done instead of the increment"), but not a pending one from an earlier
+    // instruction: the half that isn't written keeps minstret_a's
     assign minstret_p1 = minstret + 64'd1;
     assign minstret_p2 = minstret + 64'd2;
+    assign minstret_a  = !ret_q ? minstret : ret2_q ? minstret_p2 : minstret_p1;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -397,6 +408,8 @@ module rv32i_csr import rv32i_pkg::*; #(
             mtval        <= '0;
             mcycle       <= '0;
             minstret     <= '0;
+            ret_q        <= 1'b0;
+            ret2_q       <= 1'b0;
         end else begin
             // a trap and a CSR write never land together: the trap kills the CSR instruction
             if (trap && !t_s) begin
@@ -437,9 +450,11 @@ module rv32i_csr import rv32i_pkg::*; #(
             else if (w_mcycleh) mcycle[63:32] <= wd;
             else                mcycle        <= mcycle + 64'd1;
 
-            if (w_minstret)       minstret[31:0]  <= wd;
-            else if (w_minstreth) minstret[63:32] <= wd;
-            else if (retire)      minstret        <= retire2 ? minstret_p2 : minstret_p1;
+            if (w_minstret)       minstret <= {minstret_a[63:32], wd};
+            else if (w_minstreth) minstret <= {wd, minstret_a[31:0]};
+            else                  minstret <= minstret_a;
+            ret_q  <= retire  && !w_minstret && !w_minstreth;
+            ret2_q <= retire2 && !w_minstret && !w_minstreth;
         end
     end
 
@@ -756,8 +771,8 @@ module rv32i_csr import rv32i_pkg::*; #(
                     CSR_MIP:       dbg_csr_rdata = mip_r;
                     CSR_MCYCLE,   CSR_CYCLE:    dbg_csr_rdata = mcycle[31:0];
                     CSR_MCYCLEH,  CSR_CYCLEH:   dbg_csr_rdata = mcycle[63:32];
-                    CSR_MINSTRET, CSR_INSTRET:  dbg_csr_rdata = minstret[31:0];
-                    CSR_MINSTRETH, CSR_INSTRETH: dbg_csr_rdata = minstret[63:32];
+                    CSR_MINSTRET, CSR_INSTRET:  dbg_csr_rdata = minstret_a[31:0];
+                    CSR_MINSTRETH, CSR_INSTRETH: dbg_csr_rdata = minstret_a[63:32];
                     CSR_TIME:      dbg_csr_rdata = mtime[31:0];
                     CSR_TIMEH:     dbg_csr_rdata = mtime[63:32];
                     CSR_MHARTID:   dbg_csr_rdata = 32'(HART_ID);

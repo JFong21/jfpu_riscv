@@ -342,6 +342,13 @@ module rv32i_tb_top #(
                        u_core.g_single.dp.fwd_a, u_core.g_single.dp.fwd_b,
                        u_core.g_single.dp.fwd_a_ref, u_core.g_single.dp.fwd_b_ref);
         always_ff @(posedge clk)
+            if (rst_n && u_core.g_single.dp.ex_v &&
+                (u_core.g_single.dp.alu_op_a != u_core.g_single.dp.alu_a_ref ||
+                 u_core.g_single.dp.alu_op_b != u_core.g_single.dp.alu_b_ref))
+                $error("ALU inputs %h/%h, the old form %h/%h",
+                       u_core.g_single.dp.alu_op_a, u_core.g_single.dp.alu_op_b,
+                       u_core.g_single.dp.alu_a_ref, u_core.g_single.dp.alu_b_ref);
+        always_ff @(posedge clk)
             if (rst_n && u_core.g_single.dp.ex_v && u_core.g_single.dp.lcn_q != u_core.g_single.dp.lcn_ref)
                 $error("late-check flag %0d, the direct form %0d", u_core.g_single.dp.lcn_q, u_core.g_single.dp.lcn_ref);
         // a load-use stall that holds for two cycles of its own; a bus freeze doesn't count
