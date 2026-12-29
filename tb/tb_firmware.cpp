@@ -137,9 +137,27 @@ static const char* basename_of(const char* path) {
     return slash ? slash + 1 : path;
 }
 
+// TB_RF_RAND (make fwsim-rf0: the core built with RF_RESET = 0): before each program's reset,
+// x1..x31 get random words, so a program or crt0 that reads a register it never wrote sees
+// junk, the way it would on a register file with no reset. The suite runs back to back, so
+// this is also a reset in the middle of a running program
+#ifdef TB_RF_RAND
+static uint32_t rf_seed = 1;
+static void scramble_regs(Vrv32i_core* dut) {
+    auto& rf = dut->rootp->rv32i_core->g_single__DOT__dp->u_regfile->reg_list;
+    for (int i = 0; i < 31; i++) {
+        rf_seed = rf_seed * 1664525u + 1013904223u;
+        rf[i] = rf_seed ^ (rf_seed >> 13);
+    }
+}
+#endif
+
 static void run_test(Vrv32i_core* dut, VerilatedVcdC* tfp, const char* path) {
     const char* name = basename_of(path);
 
+#ifdef TB_RF_RAND
+    scramble_regs(dut);
+#endif
     dut->rst_n = 0;
     dut->wb_ack_i = 0; dut->wb_dat_i = 0; dut->wb_stall_i = 0; dut->irq_ext_i = 0;
     tick(dut, tfp);
@@ -182,6 +200,12 @@ static void run_test(Vrv32i_core* dut, VerilatedVcdC* tfp, const char* path) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     slow = Verilated::commandArgsPlusMatch("slow")[0] != 0;
+#ifdef TB_RF_RAND
+    {
+        const char* m = Verilated::commandArgsPlusMatch("rfseed=");
+        if (m[0]) rf_seed = static_cast<uint32_t>(strtoul(m + 8, nullptr, 10));
+    }
+#endif
     Verilated::traceEverOn(true);
 
     const char* vcd_path = (argc > 1) ? argv[1] : "waves/firmware.vcd";

@@ -104,7 +104,8 @@ module rv32i_isa_formal #(
     parameter bit DEBUG         = 0,    // debug halts: the debugger halts and resumes at will
     parameter bit ICACHE        = 0,    // instruction cache misses: any fetch may miss
     parameter bit F_EXT         = 0,    // the F extension (see the header)
-    parameter bit CHK_INSN_FP   = 0     // insn, for F instructions, plus fflags and FS
+    parameter bit CHK_INSN_FP   = 0,    // insn, for F instructions, plus fflags and FS
+    parameter bit RF_RESET      = 1     // 0: the x registers have no reset (rv32i_core RF_RESET)
 )(
     input logic        clk,
     input logic [31:0] imem_rdata,
@@ -129,7 +130,7 @@ module rv32i_isa_formal #(
     logic        stall;
     assign stall = STALLS && stall_in;
     rv32i_datapath #(.IMEM_SYNC(IMEM_SYNC), .DMEM_SYNC(DMEM_SYNC), .DEBUG(DEBUG),
-                     .ICACHE(ICACHE), .F_EXT(F_EXT)) dut (
+                     .ICACHE(ICACHE), .F_EXT(F_EXT), .RF_RESET(RF_RESET)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_re(dmem_re), .dmem_we(dmem_we),
@@ -609,16 +610,26 @@ module rv32i_isa_formal #(
 
     // ---- reg: operands are what the register file holds, architecturally -------------------
     // One register is watched, chosen by the solver (a free constant: a flop that keeps its
-    // unconstrained initial value). The register file resets to zero.
+    // unconstrained initial value). The register file resets to zero; with RF_RESET = 0 it
+    // starts with anything in it (the solver picks), so the watched register is checked once
+    // written (sh_v), like the f registers below; x0 is known (0) from the start. (Also making
+    // the first read of an unwritten register the reference took ABC from ~6 minutes to over
+    // 20 without reaching depth 14, so that consistency is left to the simulations.)
     logic [4:0]  wr;
     always @(posedge clk) wr <= wr;
     logic [31:0] shadow;
+    logic        sh_v;
     always @(posedge clk) begin
-        if (!rst_n)                                  shadow <= 32'd0;
-        else if (rvfi_valid && rd_we && rd == wr)    shadow <= (wr == 5'd0) ? 32'd0 : rd_wdata;
+        if (!rst_n) begin
+            shadow <= 32'd0;
+            sh_v   <= RF_RESET || wr == 5'd0;
+        end else if (rvfi_valid && rd_we && rd == wr) begin
+            shadow <= (wr == 5'd0) ? 32'd0 : rd_wdata;
+            sh_v   <= 1'b1;
+        end
     end
     always @(*) begin
-        if (CHK_REG && rvfi_valid) begin
+        if (CHK_REG && rvfi_valid && sh_v) begin
             if (uses_rs1(wb_insn) && rs1 == wr) reg_rs1: assert(wb_rs1 == shadow);
             if (uses_rs2(wb_insn) && rs2 == wr) reg_rs2: assert(wb_rs2 == shadow);
         end
@@ -867,6 +878,12 @@ module rv32i_isa_formal #(
         c_bp_jal:   cover(rst_n && dut.ex_go && dut.bp_pt && dut.id_ex_q.Jump);
         c_bp_rp:    cover(rst_n && dut.replay_take);
         c_jalr_dep: cover(rst_n && rvfi_valid && wb_insn[6:0] == 7'b1100111 && rs1 == wr && wr != 0);
+        // RF_RESET = 0: an instruction retires reading junk (not 0) from a register nothing
+        // wrote (task rf0_cover; without this the rf0 reg checks could be vacuous)
+        if (!RF_RESET) begin
+            c_rf_junk: cover(rst_n && rvfi_valid && !sh_v && uses_rs1(wb_insn) && rs1 == wr
+                             && wr != 0 && wb_rs1 != 32'd0);
+        end
         // M: a divide whose operand was forwarded from MEM as it started, and one whose result
         // goes straight on to the next instruction
         c_mdu_fwd:  cover(rst_n && dut.g_mdu.u_mdu.start && dut.id_ex_q.funct3[2] && dut.fwd_a == 2'b01);

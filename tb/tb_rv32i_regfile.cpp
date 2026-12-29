@@ -5,7 +5,15 @@
 #include <verilated.h>
 #include <verilated_vcd_c.h>
 #include "Vrv32i_regfile.h"
+#include "Vrv32i_regfile___024root.h"
+#include "Vrv32i_regfile_rv32i_regfile.h"
 #include "regfile_model.hpp"
+
+// the RESET parameter the DUT was built with (make test runs both: -GRESET=0 comes with
+// -CFLAGS -DTB_RF_RESET=0). RESET=0 has no reset: whatever the registers held stays there
+#ifndef TB_RF_RESET
+#define TB_RF_RESET 1
+#endif
 
 static int pass_count = 0;
 static int fail_count = 0;
@@ -76,6 +84,32 @@ static void run_random(Vrv32i_regfile* dut, VerilatedVcdC* tfp, RefModel& model,
     }
 }
 
+// fill x1..x31 with random words, the way a register file without a reset may power up
+static void scramble(Vrv32i_regfile* dut, RefModel& before, std::mt19937& rng) {
+    for (uint32_t r = 1; r < 32; r++) {
+        uint32_t v = rng();
+        dut->rootp->rv32i_regfile->reg_list[r - 1] = v;   // reg_list is [1:31]
+        before.regs[r] = v;
+    }
+    dut->eval();
+}
+
+// a reset (two cycles, rst_n low): RESET=1 must clear every register; RESET=0 must leave
+// them exactly as they were. Either way x0 reads 0. `model` follows what the DUT should hold
+static void reset_and_check(Vrv32i_regfile* dut, VerilatedVcdC* tfp, RefModel& model,
+                            const char* when) {
+    dut->rst_n = 0;
+    dut->we = 0; dut->rs1 = 0; dut->rs2 = 0; dut->rd = 0; dut->wd = 0;
+    tick(dut, tfp);
+    tick(dut, tfp);
+    dut->rst_n = 1;
+    tick(dut, tfp);
+    if (TB_RF_RESET) model.reset();
+    int before = fail_count;
+    check_all(dut, model, -1);
+    if (fail_count != before) printf("  (after the %s reset)\n", when);
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Verilated::traceEverOn(true);
@@ -87,12 +121,14 @@ int main(int argc, char** argv) {
     dut->trace(tfp, 99);
     tfp->open(vcd_path);
 
-    // Reset
-    dut->rst_n = 0;
-    dut->we = 0; dut->rs1 = 0; dut->rs2 = 0; dut->rd = 0; dut->wd = 0;
-    tick(dut, tfp);
-    dut->rst_n = 1;
-    tick(dut, tfp);
+    std::mt19937 rng(argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 1);
+
+    // power-up: random contents, then reset (cleared with RESET=1, kept with RESET=0)
+    RefModel model;
+    scramble(dut, model, rng);
+    reset_and_check(dut, tfp, model, "power-up");
+    // the directed tests below expect what follows a clearing reset; with RESET=0 their
+    // registers are written before they are read, so the random contents don't matter
 
     // Directed test vectors 
 
@@ -140,16 +176,13 @@ int main(int argc, char** argv) {
     check(dut->rd1, 0x5A5A5A5A, "we=0 does not bypass");
 
 
-    // Randomized self-checking testing
-    dut->rst_n = 0;
-    dut->we = 0; dut->rs1 = 0; dut->rs2 = 0; dut->rd = 0; dut->wd = 0;
-    tick(dut, tfp);
-    dut->rst_n = 1;
-    tick(dut, tfp);
-
-    RefModel model;
-    std::mt19937 rng(argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 1);
+    // Randomized self-checking testing, from random contents again: a reset in the middle of a
+    // run (RESET=0: the registers keep what they held), more random traffic, and a second reset
+    scramble(dut, model, rng);
+    reset_and_check(dut, tfp, model, "mid-run");
     run_random(dut, tfp, model, rng, 1000);
+    reset_and_check(dut, tfp, model, "second");
+    run_random(dut, tfp, model, rng, 200);
 
     tfp->close();
     delete tfp;

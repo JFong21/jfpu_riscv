@@ -95,7 +95,11 @@ module rv32i_core import rv32i_pkg::*; #(
     // loads there may go before they are the oldest instruction, even on a path thrown away, so
     // a read there must have no side effect at any time. Empty by default
     parameter logic [31:0] IOMEM_LO     = 32'h0,
-    parameter logic [31:0] IOMEM_HI     = 32'h0
+    parameter logic [31:0] IOMEM_HI     = 32'h0,
+    // 0: the integer registers aren't cleared at reset (their reset values are undefined, as
+    // the RISC-V spec allows; crt0 sets sp and gp). Without the reset they fit in distributed
+    // RAM: about 1,100 fewer LUTs and 990 fewer flip-flops (single issue only)
+    parameter bit          RF_RESET     = 1'b1
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -173,6 +177,10 @@ module rv32i_core import rv32i_pkg::*; #(
         // itself, so ISSUE stays 1
         if (OOO && (ISSUE != 1 || !IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH))
             $fatal(1, "rv32i_core: OOO = 1 needs ISSUE = 1 and IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
+        // RF_RESET reaches rv32i_regfile only: rv32i_dual and rv32i_ooo keep their resets, so
+        // asking them for RF_RESET = 0 would quietly save nothing
+        if (!RF_RESET && (ISSUE != 1 || OOO))
+            $fatal(1, "rv32i_core: RF_RESET = 0 is for the single-issue core only (ISSUE = 1, OOO = 0)");
     end
     // the same ISSUE checks again at elaboration: a $fatal in an initial block only stops a
     // simulation when it starts, while synthesis may skip it, so these stop the build itself
@@ -186,6 +194,9 @@ module rv32i_core import rv32i_pkg::*; #(
     end
     if (OOO && (ISSUE != 1 || !IMEM_SYNC || DEBUG || CACHED || MMU || A_EXT || F_EXT || V_EXT || COH)) begin : g_ooo_bad
         $fatal(1, "rv32i_core: OOO = 1 needs ISSUE = 1 and IMEM_SYNC = 1, and has no DEBUG, caches, MMU, A_EXT, F_EXT, V_EXT or HARTS > 1");
+    end
+    if (!RF_RESET && (ISSUE != 1 || OOO)) begin : g_rf_reset_bad
+        $fatal(1, "rv32i_core: RF_RESET = 0 is for the single-issue core only (ISSUE = 1, OOO = 0)");
     end
 
     logic  [31:0]   imem_addr;
@@ -578,7 +589,7 @@ module rv32i_core import rv32i_pkg::*; #(
                          .IO_BASE(IO_BASE), .IO_MASK(IO_MASK),
                          .CACHE_BASE(CACHE_BASE), .CACHE_MASK(CACHE_MASK),
                          .HART_ID(HART_ID), .COH(COH), .SNP_ABITS(CACHE_ABITS),
-                         .F_EXT(F_EXT), .V_EXT(V_EXT), .VLANES(VLANES)) dp (
+                         .F_EXT(F_EXT), .V_EXT(V_EXT), .VLANES(VLANES), .RF_RESET(RF_RESET)) dp (
             .clk        (clk),
             .rst_n      (rst_n),
             .imem_addr  (imem_addr),

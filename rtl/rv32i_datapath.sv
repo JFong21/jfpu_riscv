@@ -114,7 +114,8 @@ module rv32i_datapath import rv32i_pkg::*; #(
     parameter int SNP_ABITS = 27,   // COH: address bits of a snooped line (rv32i_core CACHE_ABITS)
     parameter bit F_EXT     = 1'b0, // F extension: single-precision floating point (rv32i_fpu)
     parameter bit V_EXT     = 1'b0, // vectors, Zve32x (rv32i_vec)
-    parameter int VLANES    = 4     // V_EXT: elements a cycle
+    parameter int VLANES    = 4,    // V_EXT: elements a cycle
+    parameter bit RF_RESET  = 1'b1  // clear the registers at reset (0: distributed RAM, rv32i_core)
 )(
     input  logic         clk,
     input  logic         rst_n,
@@ -461,7 +462,7 @@ module rv32i_datapath import rv32i_pkg::*; #(
         .Illegal     (Illegal  )
     );
 
-    rv32i_regfile  u_regfile (
+    rv32i_regfile #(.RESET(RF_RESET)) u_regfile (
         .clk    (clk              ),
         .rst_n  (rst_n            ),
         .we     (mem_wb_q.RegWrite && !mem_stall),   // once, as WB leaves

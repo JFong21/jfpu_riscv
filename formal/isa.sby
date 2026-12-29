@@ -16,6 +16,9 @@
 # and FS; f_reg the f registers (fp_pend, held operands, killed writes) next to the x ones;
 # f_alu/f_mem/f_pc the base checks with F instructions in the mix; f_regtrap with traps and
 # interrupts (one may kill an F instruction waiting in EX). The unit's own math is fpu.sby
+# rf0_*: the core built with RF_RESET=0 (no register-file reset: the x registers start with
+# whatever the solver picks). reg checks a watched register once it has been written; the
+# others check results from the operands as read. rf0_cover reaches a read of junk
 [tasks]
 alu_i0d0 bmc alu i0d0
 alu_i0d1 bmc alu i0d1
@@ -98,6 +101,15 @@ f_stall_reg_i1d1 bmc reg abc stall i1d1
 f_stall_insn_i1d1 bmc finsn stall i1d1
 fcover fcov
 fcovertrap ctrap
+rf0_reg_i0d0 bmc reg abc i0d0
+rf0_reg_i1d1 bmc reg abc i1d1
+rf0_regtrap_i0d0 bmc reg regtrap abc i0d0
+rf0_stall_reg_i1d1 bmc reg abc stall i1d1
+rf0_alu_i0d0 bmc alu i0d0
+rf0_ctrl_i1d1 bmc ctrl i1d1
+rf0_mem_i0d0 bmc mem i0d0
+rf0_pc_i0d0 bmc pc i0d0
+rf0_cover crf0
 
 [options]
 bmc: mode bmc
@@ -123,6 +135,8 @@ nntrap: depth 14
 finsn: depth 14
 fcov: mode cover
 fcov: depth 16
+crf0: mode cover
+crf0: depth 16
 
 [engines]
 # The register checks are slow word-level problems for an SMT solver (an hour or more at
@@ -217,6 +231,15 @@ f_stall_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALT
 f_stall_insn_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G CHK_INSN_FP=1 -G STALLS=1
 fcover: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=0 -G DMEM_SYNC=1
 fcovertrap: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -D RV32I_FPU_ALTOPS -D RV32I_FORMAL_FS_INIT -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G F_EXT=1 -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G TRAPS=1
+rf0_reg_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G RF_RESET=0
+rf0_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G RF_RESET=0
+rf0_regtrap_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G CHK_TRAP=0 -G TRAPS=1 -G RF_RESET=0
+rf0_stall_reg_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=1 -G CHK_PC=0 -G STALLS=1 -G RF_RESET=0
+rf0_alu_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=1 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G RF_RESET=0
+rf0_ctrl_i1d1: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=1 -G DMEM_SYNC=1 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=1 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=0 -G RF_RESET=0
+rf0_mem_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=1 -G CHK_REG=0 -G CHK_PC=0 -G RF_RESET=0
+rf0_pc_i0d0: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=0 -G CHK_INSN_ALU=0 -G CHK_INSN_CTRL=0 -G CHK_INSN_MEM=0 -G CHK_REG=0 -G CHK_PC=1 -G RF_RESET=0
+rf0_cover: read_slang -j 1 -D FORMAL -D RV32I_MDU_ALTOPS -D RV32I_NNU_ALTOPS -F files.f rv32i_isa_formal.sv --top rv32i_isa_formal -G IMEM_SYNC=0 -G DMEM_SYNC=1 -G RF_RESET=0
 prep -top rv32i_isa_formal
 
 [files]

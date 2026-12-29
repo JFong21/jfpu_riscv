@@ -12,6 +12,7 @@ TEST_BEGIN
         li      s3, 0
         li      s5, 0
         li      s6, 0
+        li      s7, 0                   // the timer handler reads it (registers needn't reset: RF_RESET=0)
         li      a5, IRQ_RAISE
         li      a6, MSIP
         li      a7, MTIMECMP
